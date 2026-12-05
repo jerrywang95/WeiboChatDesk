@@ -41,6 +41,12 @@
         <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M6.9 1.1h2.2l.3 1.7c.3.1.7.3 1 .5l1.5-.9 1.5 1.6-.9 1.4c.1.3.2.7.2 1.1l1.5.8-.8 2.1-1.7-.1c-.2.3-.5.6-.8.8l.1 1.7-2 .8-.9-1.4a5 5 0 0 1-1.1 0l-.9 1.4-2-.8.1-1.7c-.3-.2-.6-.5-.8-.8l-1.7.1-.8-2.1 1.5-.8c0-.4.1-.8.2-1.1l-.9-1.4L3 2.4l1.5.9c.3-.2.7-.4 1-.5l.3-1.7ZM8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z"/></svg>
         <span>监控群设置</span>
       </button>
+      <button id="btn-about" class="side-settings side-about" type="button"
+              title="版本与更新：检查 GitHub 上的新版本">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 1.4a6.6 6.6 0 1 0 0 13.2A6.6 6.6 0 0 0 8 1.4Zm0 2.1a1.05 1.05 0 1 1 0 2.1 1.05 1.05 0 0 1 0-2.1Zm1.1 8.1H6.9v-1h.8V7.5h-.8v-1h2v4.1h.8v1Z"/></svg>
+        <span>版本 <b id="about-version">—</b></span>
+        <span class="side-update-dot hidden" id="about-dot" aria-hidden="true"></span>
+      </button>
       <div class="live-badge" id="live-badge" title="点击查看实时通道状态">
         <span class="live-dot" id="live-dot"></span>
         <span id="live-text">连接中…</span>
@@ -62,6 +68,10 @@
         <button id="btn-group-notify" class="chat-notify" type="button" title="本群提醒规则" aria-label="本群提醒规则" hidden>
           <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 15a2 2 0 0 0 2-2H6a2 2 0 0 0 2 2Zm5.3-4.7-.9-.9V6.5a4.5 4.5 0 0 0-3.5-4.4V1.5a1 1 0 1 0-2 0v.6A4.5 4.5 0 0 0 3.6 6.5v3l-.9.8A1 1 0 0 0 3.4 12h9.2a1 1 0 0 0 .7-1.7Z"/></svg>
           <span id="cg-notify-dot" class="cg-dot hidden" aria-hidden="true"></span>
+        </button>
+        <button id="btn-group-block" class="chat-notify" type="button" title="本群黑名单" aria-label="本群黑名单" hidden>
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+          <span id="cg-block-dot" class="cg-dot hidden" aria-hidden="true"></span>
         </button>
       </div>
       <div class="chat-actions">
@@ -181,16 +191,6 @@
         </label>
         <button type="button" id="cp-quote-cancel" class="cpq-x" title="取消引用（Esc）" aria-label="取消引用">✕</button>
       </div>
-      <!-- 本地收藏选中后的预览/确认：不会一点就发，必须点「发送图片」 -->
-      <div id="cp-fav-preview" class="cp-fav-preview hidden" role="note" aria-label="待发送的收藏图片">
-        <img id="cp-fav-preview-img" alt="">
-        <div class="cpf-main">
-          <div class="cpf-title">待发送 · 本地收藏</div>
-          <div id="cp-fav-preview-name" class="cpf-name"></div>
-        </div>
-        <button type="button" id="cp-fav-cancel" class="cpq-x" title="取消（Esc）" aria-label="取消">✕</button>
-        <button type="button" id="cp-fav-send" class="primary-btn cpf-send">发送图片</button>
-      </div>
       <div class="cp-row">
         <div class="cp-tools">
           <button type="button" id="cp-emoji" class="cp-btn" title="表情" aria-label="表情" aria-expanded="false">
@@ -220,6 +220,8 @@
         </div>
       </div>
       <div id="cp-target-menu" class="cp-target-menu" role="listbox" aria-label="选择发送目标"></div>
+      <!-- @ 群成员联想：在输入框里打 @ 后按输入内容过滤；↑↓ 选择、Enter/Tab 确认、Esc 关闭 -->
+      <div id="cp-mention-menu" class="cp-mention-menu hidden" role="listbox" aria-label="群成员"></div>
       <div id="cp-emoji-panel" class="cp-emoji-panel hidden" role="dialog" aria-label="表情">
         <!-- DOM 里页签放在面板前面（键盘/读屏顺序先到页签），视觉上由 CSS order 放到最下面 -->
         <div class="cp-emoji-foot">
@@ -397,6 +399,62 @@
   </div>
 </dialog>
 
+<!-- 关于与更新：显示当前版本，检查 GitHub Releases 上的最新正式版 -->
+<dialog id="about-dialog" class="gs-dialog about-dialog" aria-labelledby="about-title">
+  <div class="gs-box">
+    <div class="gs-head">
+      <div class="gs-head-text">
+        <div id="about-title" class="gs-title">关于与更新</div>
+        <div class="gs-sub">当前版本的编号来自发布包；检查更新只访问公开仓库，不上传任何本机信息。</div>
+      </div>
+      <button id="about-close" type="button" class="gs-x" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+    <div class="gs-body">
+      <section class="gs-section" aria-labelledby="about-current-title">
+        <div class="gs-section-head">
+          <h3 id="about-current-title" class="gs-section-title">当前版本</h3>
+          <span id="about-source" class="gs-section-note"></span>
+        </div>
+        <div class="about-version-line">
+          <b id="about-current">—</b>
+          <span id="about-commit" class="about-commit"></span>
+        </div>
+      </section>
+
+      <section class="gs-section" aria-labelledby="about-update-title">
+        <div class="gs-section-head">
+          <h3 id="about-update-title" class="gs-section-title">更新</h3>
+          <span id="about-checked" class="gs-section-note"></span>
+        </div>
+        <div id="about-status" class="gs-status" role="status" aria-live="polite"></div>
+
+        <div id="about-latest" class="about-latest hidden">
+          <div class="about-new">发现新版本 <b id="about-latest-version"></b>
+            <span id="about-latest-date" class="about-date"></span></div>
+          <div class="about-actions">
+            <button id="about-notes-btn" type="button" class="mini-btn">查看更新说明</button>
+            <a id="about-download" class="primary-btn about-download" href="#"
+               target="_blank" rel="noopener noreferrer">下载新版</a>
+          </div>
+          <pre id="about-notes" class="about-notes hidden"></pre>
+          <p class="about-hint">下载后解压，双击 <code>upgrade.bat</code>（Windows）或
+            <code>upgrade.command</code>（macOS），选择旧版目录即可升级。聊天记录、配置和
+            外部数据库都会保留；升级会先备份程序文件，自检失败自动回滚。</p>
+        </div>
+
+        <div class="about-actions">
+          <button id="about-check" type="button" class="mini-btn">检查更新</button>
+          <a id="about-page" class="about-link" href="#" target="_blank" rel="noopener noreferrer">打开发布页</a>
+        </div>
+      </section>
+    </div>
+    <div class="gs-foot">
+      <span id="about-foot" class="gs-selection"></span>
+      <button id="about-ok" type="button" class="primary-btn">关闭</button>
+    </div>
+  </div>
+</dialog>
+
 <!-- 视图级设置：左侧列表显示哪些群（只存本机，即时生效） -->
 <dialog id="list-groups-dialog" class="gs-dialog" aria-labelledby="lg-title" aria-describedby="lg-desc">
   <div class="gs-box">
@@ -540,6 +598,61 @@
   </div>
 </dialog>
 
+<!-- 群聊消息黑名单：本群指定成员的发言默认打码 / 隐藏（只存本机） -->
+<dialog id="blk-dialog" class="gs-dialog blk-dialog" aria-labelledby="blk-title" aria-describedby="blk-desc">
+  <div class="gs-box">
+    <div class="gs-head">
+      <div class="gs-head-text">
+        <div id="blk-title" class="gs-title">本群黑名单</div>
+        <div id="blk-desc" class="gs-sub"></div>
+      </div>
+      <button id="blk-close" type="button" class="gs-x" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="gs-body">
+      <section class="gs-section">
+        <div class="gs-section-head">
+          <h3 class="gs-section-title">默认显示方式</h3>
+          <span id="blk-mode-note" class="gs-section-note"></span>
+        </div>
+        <div class="nf-modes" role="radiogroup" aria-label="黑名单消息显示方式">
+          <label class="nf-mode" id="blk-mode-blur-card">
+            <input type="radio" name="blk-mode" value="blur" id="blk-mode-blur">
+            <span><b>打码</b><small>内容模糊、仍占原位；点一下看原文</small></span>
+          </label>
+          <label class="nf-mode" id="blk-mode-hide-card">
+            <input type="radio" name="blk-mode" value="hide" id="blk-mode-hide">
+            <span><b>直接隐藏</b><small>收成一行「已隐藏」；点一下展开原文</small></span>
+          </label>
+          <label class="nf-mode blk-mode-wide" id="blk-mode-drop-card">
+            <input type="radio" name="blk-mode" value="drop" id="blk-mode-drop">
+            <span><b>完全不显示</b><small>像没收到这条消息一样，不留任何「点开」入口</small></span>
+          </label>
+        </div>
+      </section>
+
+      <section class="gs-section">
+        <div class="gs-section-head">
+          <h3 class="gs-section-title">黑名单成员</h3>
+          <span id="blk-count" class="gs-section-note"></span>
+        </div>
+        <input id="blk-search" class="member-filter" type="text" placeholder="搜索成员（名字 / UID）…" autocomplete="off">
+        <div id="blk-list" class="gs-list nf-members"></div>
+        <div id="blk-note" class="gs-hint"></div>
+      </section>
+
+      <p id="blk-hint" class="gs-hint"></p>
+      <p class="gs-note">只对本群生效；只影响本机显示，消息照常接收并归档。名单里的发言默认打码 / 隐藏 / 完全不显示；前两种点一下即可查看原文，第三种不留入口。</p>
+    </div>
+
+    <div class="gs-foot">
+      <span id="blk-selection" class="gs-selection"></span>
+      <button id="blk-cancel" type="button" class="mini-btn">取消</button>
+      <button id="blk-save" type="button" class="primary-btn">保存</button>
+    </div>
+  </div>
+</dialog>
+
 <!-- 分享图片预览 -->
 <div id="share-modal" class="hidden" role="dialog" aria-modal="true" aria-label="分享图片">
   <div class="shm-box">
@@ -562,6 +675,30 @@
   <button data-ai-act="whole" class="hidden" title="解读这条消息的完整内容">解读整条</button>
   <button data-ai-act="copy" title="复制选中的文字">复制</button>
 </div>
+
+<!-- 表态选择面板：值 = 官方 attitude_config（固定 25 个）；点已有表态 chip 直接 +1 / 取消 -->
+<div id="att-picker" class="att-picker hidden" role="dialog" aria-label="表态">
+  <div id="att-grid" class="att-grid"></div>
+</div>
+
+<!-- 从剪贴板粘贴的图片/文件：先确认再发送（文件选择器/拖拽选中的不询问） -->
+<dialog id="cp-paste-confirm" class="cp-confirm-dialog" aria-labelledby="cpc-title">
+  <div class="cpc-box">
+    <div class="cpc-head">
+      <b id="cpc-title">从剪贴板粘贴</b>
+      <button type="button" id="cpc-x" class="cpc-x" title="关闭（Esc）" aria-label="关闭">✕</button>
+    </div>
+    <div id="cpc-target" class="cpc-target"></div>
+    <div id="cpc-list" class="cpc-list"></div>
+    <p class="cpc-note">粘贴的内容会发送到上面显示的目标群。想再核对，可以取消后改用文件按钮重新选择（从选择器选的文件不会再询问）。</p>
+    <div class="cpc-foot">
+      <span id="cpc-count" class="cpc-count"></span>
+      <span class="cpc-spacer"></span>
+      <button type="button" id="cpc-cancel" class="mini-btn" autofocus>取消</button>
+      <button type="button" id="cpc-ok" class="primary-btn">仍然发送</button>
+    </div>
+  </div>
+</dialog>
 
 <script src="/assets/app.js"></script>
 </body>

@@ -133,7 +133,11 @@ def _normalize_attitudes(alist) -> list[dict] | None:
                 return None
         if not isinstance(c, int) or c < 0:
             return None
-        out.append({"name": name.strip(), "count": int(c)})
+        row = {"name": name.strip(), "count": int(c)}
+        sel = it.get("selected")
+        if sel in (0, 1, True, False, "0", "1", "true", "false", "True", "False"):
+            row["selected"] = 1 if str(sel).lower() in ("1", "true") else 0
+        out.append(row)
     return out
 
 

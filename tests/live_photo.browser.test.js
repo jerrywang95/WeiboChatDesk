@@ -256,16 +256,17 @@ function inside(label, inner, outer) {
       assert.strictEqual(d.displayAfterLeave, "none", "退出悬停后视频没有收起");
     });
 
-    check("favoritePicker: 图片收藏按钮、收藏分页、点选预览和取消", () => {
+    check("favoritePicker: 图片收藏按钮、收藏分页、点选直接发送", () => {
       const d = R.favoritePicker; assert(d, "用例未跑");
       assert.strictEqual(d.star, "★");
       assert.strictEqual(d.calls.length, 1);
       assert.strictEqual(d.calls[0].gid, 111);
-      assert.strictEqual(d.previewVisible, true);
-      assert.strictEqual(d.previewImageLoaded, true);
-      assert(d.previewName.includes("示例.gif"));
-      assert.strictEqual(d.previewCancelled, true);
-      assert.strictEqual(d.imageBefore.w, d.imageAfter.w, "发送栏收藏预览不得改变原图片宽度");
+      assert.strictEqual(d.previewGone, true, "不应再有收藏预览/确认条");
+      assert.strictEqual(d.previewStillGone, true, "点选后也不应出现预览条");
+      assert.strictEqual(d.sent.length, 1, "点选收藏应立即发起上传");
+      assert(d.sent[0].includes("/api/send/upload"), "没有走发送上传接口");
+      assert(d.status.includes("已发送"), `状态栏没有发送成功提示：${d.status}`);
+      assert.strictEqual(d.imageBefore.w, d.imageAfter.w, "收藏发送不得改变原图片宽度");
     });
 
     check("promoteContinuity: 悬停中直接点开＝同一个 <video> 搬进灯箱，不重新加载", () => {

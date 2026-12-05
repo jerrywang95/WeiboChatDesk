@@ -4,7 +4,8 @@
 只做本地检查（读实际配置 / cookie 文件 / 本地库），不联网、不发送任何凭证。
 与后台使用同一份配置：认 WEIBOCHATDESK_DEMO / WEIBOCHATDESK_CONFIG；
 两个启动入口会清掉这两个变量，明确使用本目录的 config.json。
-退出码：0=可以启动；2=配置未完成（启动入口会提示怎么修）；3=内部错误。
+退出码：0=可以启动；2=配置未完成（启动入口会提示怎么修）；3=内部错误；
+        4=上次升级未完成/回滚不完整（必须先恢复，避免启动半新半旧）。
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+PENDING_NAME = ".upgrade-pending.json"
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -40,6 +42,18 @@ def _config_path() -> Path:
 
 
 def check() -> tuple[int, str]:
+    pending = ROOT / PENDING_NAME
+    if pending.is_file() and (os.environ.get("WEIBOCHATDESK_IGNORE_PENDING") or "").strip().lower() not in _TRUTHY:
+        try:
+            data = json.loads(pending.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+        backup = str((data or {}).get("backup") or "")
+        hint = f"（备份：{backup}）" if backup else ""
+        return 4, (
+            "上次升级未完成或回滚不完整，服务没有启动，避免出现半新半旧。"
+            "请运行 upgrade.bat --recover（macOS：upgrade.command --recover）恢复后再启动。"
+            + hint)
     cfg_path = _config_path()
     if not cfg_path.is_file():
         return 2, MSG_NO_CONFIG

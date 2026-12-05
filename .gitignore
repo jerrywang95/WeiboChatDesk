@@ -23,6 +23,9 @@ data/profiles/
 # 本地临时产物
 test.db
 [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*.txt
+# 打包脚本生成（只在分享包里，不随仓库提交）
+version.json
+upgrade-manifest.json
 
 # 数据库与临时文件（任何本地库都不进仓库）
 *.db

@@ -37,7 +37,8 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from . import (aihelper, config_store, favorites, group_settings, linkpreview,
-               profiles, quoting, readstate, send, settings, store, weibo_groups)
+               profiles, quoting, readstate, send, settings, store, update,
+               version, weibo_groups)
 from .imaging import heic_to_jpeg, is_heif
 from weibo_im import crawler as bundled_crawler
 from .live import LiveClient
@@ -76,6 +77,7 @@ QUOTE_CACHE: dict = {}
 QUOTE_NEG_TTL = 600
 QUOTE_POS_TTL = 3600
 LINK_CACHE = CACHE_DIR / "links"
+PROFILE_CARD_CACHE = CACHE_DIR / "profile_cards"   # 微博主页卡片（uid → 基本资料，7 天）
 EMOTIONS_CACHE = CACHE_DIR / "emotions.json"
 # 本地表情收藏：跟数据目录走（演示模式在 data/demo/favorites，正式模式在
 # data/favorites），不进 Git，也不与微博 APP 的收藏互通。
@@ -793,6 +795,9 @@ async def api_bootstrap(request):
                "model": ai.get("model") or ""},
         # 发送能力（没有 cookie / 演示模式 / 未配置群时前端不显示输入框）
         "send": _send_info(),
+        # 版本与更新：version.json 由打包脚本写入；update 是缓存结果（不联网）
+        "version": version.info(),
+        "update": None if DEMO else update.cached(),
         "server_time": int(time.time() * 1000), "started_at": _STARTED_AT,
     })
 
@@ -1673,6 +1678,102 @@ async def api_recall(request):
                          "recalled_by": info.get("own_name") or ""})
 
 
+def _attitude_error(e: Exception) -> JSONResponse:
+    if isinstance(e, send.CookieExpiredError):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=401)
+    if isinstance(e, send.AttitudeError):
+        msg = str(e)
+        status = 400 if ("不合法" in msg) else 502
+        return JSONResponse({"error": msg, "code": e.code, "detail": e.detail},
+                            status_code=status)
+    if isinstance(e, send.SendError):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=502)
+    log.exception("attitude failed")
+    return JSONResponse({"error": f"表态失败：{type(e).__name__}: {e}"}, status_code=500)
+
+
+async def api_attitude(request):
+    """给消息表态 / 取消表态：POST {gid, mid, attitude, type}。
+
+    attitude 是官方表情短语（不带方括号），type=1 表态、2 取消。
+    成功后由微博推 9999 attitude_update 事件（本地链路已支持），前端同时做乐观更新。
+    """
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not CFG.get("send_enabled", True):
+        return JSONResponse({"error": "当前配置下发送功能已关闭", "code": "disabled"},
+                            status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        gid = int(body.get("gid") or 0)
+    except Exception:
+        gid = 0
+    mid = str(body.get("mid") or "").strip()
+    attitude = str(body.get("attitude") or "").strip()
+    try:
+        typ = int(body.get("type") or 1)
+    except Exception:
+        typ = 1
+    if not gid:
+        return JSONResponse({"error": "gid required"}, status_code=400)
+    if not mid.isdigit():
+        return JSONResponse({"error": "消息 ID 不合法", "code": "bad_mid"}, status_code=400)
+    if not attitude:
+        return JSONResponse({"error": "表态表情不能为空", "code": "bad_attitude"}, status_code=400)
+    try:
+        data = await run_in_threadpool(send.send_group_attitude, gid, mid, attitude, typ)
+    except Exception as e:
+        return _attitude_error(e)
+    return JSONResponse({"ok": True, "gid": gid, "mid": mid,
+                         "attitude": attitude, "type": typ,
+                         "result": data.get("result")})
+
+
+ATTITUDES_CACHE: dict = {"at": 0.0, "items": []}
+
+
+async def api_attitudes(request):
+    """官方允许发送的表态值（网页版 `attitude_config.attitudes`），缓存 24 小时。
+
+    接口失败/演示模式返回内置兜底列表：面板不能因为读不到配置就空掉。
+    """
+    now = time.time()
+    if ATTITUDES_CACHE["items"] and now - ATTITUDES_CACHE["at"] < 86400:
+        return JSONResponse({"items": ATTITUDES_CACHE["items"]})
+    if DEMO:
+        return JSONResponse({"items": list(send.ATTITUDE_FALLBACK), "fallback": True, "demo": True})
+    try:
+        items = await run_in_threadpool(send.attitude_values)
+    except Exception:
+        items = list(send.ATTITUDE_FALLBACK)
+    if items:
+        ATTITUDES_CACHE.update({"at": now, "items": items})
+    return JSONResponse({"items": items,
+                         "fallback": items == list(send.ATTITUDE_FALLBACK)})
+
+
+
+
+async def api_update_check(request):
+    """检查 GitHub 上的最新正式版；force=1 绕开 24 小时节流。
+
+    查询失败返回 200 + ok=false：更新提示不可用不能影响本地功能。
+    演示模式只返回本机版本信息，不联网、不读真实缓存。
+    """
+    if DEMO:
+        return JSONResponse(update.local_info())
+    force = str(request.query_params.get("force") or "").strip().lower() in ("1", "true", "yes")
+    try:
+        result = await run_in_threadpool(update.check, force)
+    except Exception as e:
+        log.warning("update check failed: %s", e)
+        result = {"ok": False, "error": f"检查更新失败：{type(e).__name__}: {e}"}
+    return JSONResponse(result)
+
+
 async def api_status(request):
     return JSONResponse({
         "live": LIVE.snapshot() if LIVE else None,
@@ -2387,6 +2488,41 @@ async def api_linkpreview(request):
     return JSONResponse(data)
 
 
+async def api_profile_card(request):
+    """微博个人主页卡片：uid → 基本资料（磁盘缓存 7 天，失败不缓存）。
+
+    只为「单个数字 uid 的主页链接」服务；博文链接仍走 /api/linkpreview。
+    """
+    uid = str(request.query_params.get("uid") or "").strip()
+    if not uid.isdigit() or not (5 <= len(uid) <= 20):
+        return JSONResponse({"ok": False, "error": "bad uid"}, status_code=400)
+    if DEMO:
+        return JSONResponse({"ok": False, "error": "演示模式不访问外部网络", "demo": True},
+                            status_code=403)
+    try:
+        PROFILE_CARD_CACHE.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    f = PROFILE_CARD_CACHE / (uid + ".json")
+    if f.is_file():
+        try:
+            if time.time() - f.stat().st_mtime < 7 * 86400:
+                return JSONResponse(json.loads(f.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    try:
+        data = await run_in_threadpool(linkpreview.weibo_profile, uid)
+    except Exception as e:
+        log.debug("profile card %s: %s", uid, e)
+        data = {"ok": False}
+    if data.get("ok"):
+        try:
+            f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+    return JSONResponse(data)
+
+
 RTVIDEO_CACHE: dict = {}          # u -> (ts, data)；卡片渲染时会「探一下」，别每次都打接口
 RTVIDEO_TTL = 6 * 3600
 
@@ -2845,13 +2981,17 @@ routes = [
     Route("/api/send/upload", api_send_upload, methods=["POST"]),
     Route("/api/send/info", api_send_info),
     Route("/api/recall", api_recall, methods=["POST"]),
+    Route("/api/attitude", api_attitude, methods=["POST"]),
+    Route("/api/attitudes", api_attitudes),
     Route("/api/status", api_status),
+    Route("/api/update/check", api_update_check),
     Route("/api/proxy", api_proxy),
     Route("/api/fileinfo", api_fileinfo),
     Route("/api/video", api_video),
     Route("/api/videoinfo", api_videoinfo),
     Route("/api/audio", api_audio),
     Route("/api/linkpreview", api_linkpreview),
+    Route("/api/profile-card", api_profile_card),
     Route("/api/rtvideo", api_rtvideo),
     Route("/api/bymids", api_bymids),
     Route("/api/ws_kick", api_ws_kick, methods=["POST"]),
@@ -2983,6 +3123,11 @@ def _open_browser_when_started(server, url: str, opener=None) -> threading.Threa
 
 def main():
     import uvicorn
+    pending = settings.TOOL_ROOT / ".upgrade-pending.json"
+    if pending.is_file():
+        print("[错误] 检测到上次升级未完成（或回滚不完整），服务不会启动，避免半新半旧。")
+        print("       请运行 upgrade.bat --recover（macOS：upgrade.command --recover）恢复后再启动。")
+        sys.exit(1)
     host = settings.normalize_host(CFG.get("host"))
     try:
         port = int(CFG.get("port") or 8766)
@@ -3013,6 +3158,12 @@ def main():
 
     if DEMO:
         print(f"[演示模式] 仅展示本机示例数据，不联网、不读取任何真实账号或聊天库。")
+    else:
+        # 后台每 24 小时最多查一次 GitHub Releases；失败只影响更新提示
+        try:
+            update.start_background_check()
+        except Exception as e:
+            log.warning("无法启动更新检查：%s", e)
     url = settings.access_url(host, port)
     print(f"[启动] 服务地址：{url}")
     print(f"[启动] 端口来自 {'demo-config.json（演示）' if DEMO else 'config.json'}；"

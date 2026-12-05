@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import subprocess
 import sys
@@ -29,6 +31,7 @@ INCLUDE_DIRS = {"backend", "frontend", "weibo_im", "docs", "scripts", "tests"}
 INCLUDE_FILES = {
     "start.command", "setup.command", "demo.command",
     "start.bat", "setup.bat", "demo.bat", "demo-config.json",
+    "upgrade.bat", "upgrade.command",
     "backfill.py", "config.example.json", "requirements.txt",
     "README.md", "LICENSE", ".gitignore", ".gitattributes",
 }
@@ -36,11 +39,18 @@ REQUIRED = {
     "backend/tlschain.py",
     "start.command", "setup.command", "demo.command", "scripts/launch_macos.sh",
     "start.bat", "setup.bat", "demo.bat", "demo-config.json",
+    "upgrade.bat", "upgrade.command", "scripts/upgrade.py",
     "backfill.py", "config.example.json", "requirements.txt", "README.md",
     "LICENSE", "backend/main.py", "weibo_im/__init__.py",
     "scripts/first_setup.py", "scripts/check_ready.py", "scripts/check_deps.py",
     "docs/CHANGELOG.md", "tests/test_onboarding.py", "tests/_env.py",
 }
+# 打包时生成、不来自 Git 树：升级助手靠它们识别版本并校验程序文件
+VERSION_ENTRY = "version.json"
+MANIFEST_ENTRY = "upgrade-manifest.json"
+RELEASE_ENTRY = "RELEASE.txt"
+HELP_ENTRY = "首次使用说明.txt"
+
 
 DENY_PARTS = {"data", "dist", "profiles", ".venv", ".snapshots", "__pycache__",
               ".git", ".idea", ".vscode", "media"}
@@ -88,6 +98,8 @@ HELP_TEXT = """WeiboChatDesk · 微博群聊本地工具（分享包）
 说明
   * start/setup/demo 会先检查依赖是否已装齐，已装齐不会重复安装。
   * 配置损坏或未完成时，启动前自检会提示重新运行 setup.bat（Windows）或 setup.command（macOS）。
+  * 升级到新版：解压新分享包后，双击 upgrade.bat（Windows）或 upgrade.command（macOS）；
+    按提示选择旧版目录。只替换程序文件，聊天记录、配置和外部数据库都会保留，失败自动回滚。
   * 数据都在本目录 data/ 下；删除该目录即清空（请先确认不再需要）。
   * 详细功能与配置见 README.md 与 docs/。
 """
@@ -189,9 +201,37 @@ def _zip_info(arc: str, timestamp: int) -> zipfile.ZipInfo:
     return zi
 
 
-def build(ref: str = "HEAD") -> Path:
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+_RELEASE_TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?)$")
+
+
+def resolve_release_version(commit: str, override: str = "") -> tuple[str, str]:
+    """发布版本来自 tag（v0.2.0 → 0.2.0）；没有 tag 时打成开发版，不参与升级比较。"""
+    if override:
+        raw = override.strip()
+        tag = raw if raw[:1] in ("v", "V") else "v" + raw
+        m = _RELEASE_TAG_RE.match(tag)
+        if not m:
+            raise SystemExit(f"[错误] 版本号格式不正确：{override}（示例：v0.3.0）")
+        return m.group(1), tag
+    try:
+        tags = _git("tag", "--points-at", commit).split()
+    except Exception:
+        tags = []          # 没有 git tag（或测试用的假 git）：按开发版打包
+    for tag in tags:
+        m = _RELEASE_TAG_RE.match(tag)
+        if m:
+            return m.group(1), tag
+    return "0.0.0-dev", ""
+
+
+def build(ref: str = "HEAD", version_override: str = "") -> Path:
     commit, commit_ts = resolve_commit(ref)
     short = commit[:7]
+    release_version, release_tag = resolve_release_version(commit, version_override)
     paths = tree_paths(commit)
     # 先对**整棵 Git 树**做敏感检查（不限于白名单），这样即使 config.json / data/
     # 等原本就不会被收录，只要它们被误提交了也会明确报错，而不是静默跳过。
@@ -210,45 +250,69 @@ def build(ref: str = "HEAD") -> Path:
     stamp = time.strftime("%Y%m%d-%H%M")
     zip_path = OUT_DIR / f"WeiboChatDesk-share-{stamp}-{short}.zip"
     # 先全部读出并校验，再创建 ZIP：避免中途失败留下半截包
-    blobs = []
+    entries: list[tuple[str, bytes]] = []
     for p in chosen:
         data = _git("show", f"{commit}:{p}", binary=True)
         if any(m in data for m in PRIVATE_KEY_MARKERS):
             raise SystemExit(f"[错误] 文件内容疑似包含私钥，拒绝打包：{p}")
         if _needs_crlf(p):
             data = _crlf(data)
-        blobs.append((p, data))
-    n = 0
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for p, data in blobs:
-            z.writestr(_zip_info(f"{ZIP_ROOT}/{p}", commit_ts), data)
-            n += 1
+        entries.append((p, data))
 
-        release = (
-            f"WeiboChatDesk 分享包\n"
-            f"源码提交：{commit}\n"
-            f"短提交：{short}\n"
-            f"打包时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"内容来源：git ls-tree 白名单（不包含工作区未跟踪文件/本地配置）\n"
-            f"文件数：{n}\n"
-        )
-        z.writestr(_zip_info(f"{ZIP_ROOT}/RELEASE.txt", commit_ts), release.encode("utf-8"))
-        z.writestr(_zip_info(f"{ZIP_ROOT}/首次使用说明.txt", commit_ts),
-                   HELP_TEXT.encode("utf-8"))
-        n += 2
+    # 版本信息：正式包的版本号和提交号由打包脚本写入，升级助手据此比较
+    version_info = {
+        "version": release_version,
+        "tag": release_tag,
+        "commit": commit,
+        "built_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "source": "release" if release_tag else "dev",
+    }
+    entries.append((VERSION_ENTRY,
+                    (json.dumps(version_info, ensure_ascii=False, indent=2) + "\n").encode("utf-8")))
+
+    release = (
+        f"WeiboChatDesk 分享包\n"
+        f"版本：{release_version}{('（' + release_tag + '）') if release_tag else '（开发构建）'}\n"
+        f"源码提交：{commit}\n"
+        f"短提交：{short}\n"
+        f"打包时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"内容来源：git ls-tree 白名单（不包含工作区未跟踪文件/本地配置）\n"
+        f"升级入口：upgrade.bat（Windows）/ upgrade.command（macOS）\n"
+        f"文件数：{len(entries)}\n"
+    )
+    entries.append((RELEASE_ENTRY, release.encode("utf-8")))
+    entries.append((HELP_ENTRY, HELP_TEXT.encode("utf-8")))
+
+    # 文件清单：升级助手按它校验新版程序文件（不含清单自身）
+    manifest = {
+        "format": 1,
+        "version": release_version,
+        "tag": release_tag,
+        "commit": commit,
+        "files": {p: {"size": len(data), "sha256": _sha256(data)} for p, data in entries},
+    }
+    entries.append((MANIFEST_ENTRY,
+                    (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")))
+
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for p, data in entries:
+            z.writestr(_zip_info(f"{ZIP_ROOT}/{p}", commit_ts), data)
 
     print(f"[完成] 打包完成：{zip_path}")
-    print(f"  基于 commit {commit}")
-    print(f"  文件数 {n} | 压缩包 {zip_path.stat().st_size / 1024:.0f} KB")
-    print("  校验：解压后可运行 start.bat / demo.bat（Windows）或 start.command / demo.command（macOS）；测试见 README.md。")
+    print(f"  版本 {release_version}（{release_tag or '开发构建'}）基于 commit {commit}")
+    print(f"  文件数 {len(entries)} | 压缩包 {zip_path.stat().st_size / 1024:.0f} KB")
+    print("  校验：解压后可运行 start.bat / demo.bat（Windows）或 start.command / demo.command（macOS）；"
+          "升级入口 upgrade.bat / upgrade.command；测试见 README.md。")
     return zip_path
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="从已提交的 Git 树打包分享包")
     ap.add_argument("--ref", default="HEAD", help="要打包的提交/tag/分支（默认 HEAD）")
+    ap.add_argument("--version", default="",
+                    help="覆盖版本号（默认取提交上的 vX.Y.Z 标签；没有标签则为开发版）")
     args = ap.parse_args(argv)
-    build(args.ref)
+    build(args.ref, args.version)
     return 0
 
 

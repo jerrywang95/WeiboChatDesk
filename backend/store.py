@@ -256,7 +256,13 @@ def _parse_attitude_list(alist) -> list[dict]:
                 count = int(it.get("count") or 0)
             except (TypeError, ValueError):
                 count = 0
-            out.append({"name": str(it["name"]), "count": max(0, count)})
+            row = {"name": str(it["name"]), "count": max(0, count)}
+            # 官方表态数据里 selected=1 表示「自己已经表过这一项」；有就透传，
+            # 没有（历史库多数没有）就不加这个键，保持老数据形状不变。
+            sel = it.get("selected")
+            if sel in (0, 1, True, False, "0", "1", "true", "false", "True", "False"):
+                row["selected"] = 1 if str(sel).lower() in ("1", "true") else 0
+            out.append(row)
         elif isinstance(it, str) and it.strip():
             out.append({"name": it.strip(), "count": 0})
     return out

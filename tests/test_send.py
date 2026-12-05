@@ -468,5 +468,77 @@ class SendApiFinalRejectionTest(unittest.TestCase):
         self.assertNotIn("mid", d)
 
 
+class AttitudeSendTest(unittest.TestCase):
+    """表态：POST /webim/groupchat/attitude.json，type=1 表态 / 2 取消。"""
+
+    def _call(self, data, attitude="哈哈", typ=1):
+        seen = {}
+
+        def handler(url, kw):
+            seen["url"] = url
+            seen["data"] = kw.get("data")
+            return data
+
+        fake = FakeSession(handler)
+        with mock.patch.object(send, "_session", return_value=fake):
+            out = send.send_group_attitude(GID, "9000000000000123", attitude, typ)
+        return out, seen
+
+    def test_payload_and_add(self):
+        out, seen = self._call({"result": True})
+        self.assertTrue(out.get("result"))
+        self.assertTrue(seen["url"].endswith("/webim/groupchat/attitude.json"))
+        self.assertEqual(seen["data"]["gid"], str(GID))
+        self.assertEqual(seen["data"]["mid"], "9000000000000123")
+        self.assertEqual(seen["data"]["attitude"], "哈哈")
+        self.assertEqual(seen["data"]["type"], "1")
+        self.assertEqual(seen["data"]["source"], send.SOURCE)
+
+    def test_cancel_type(self):
+        _out, seen = self._call({"result": True}, typ=2)
+        self.assertEqual(seen["data"]["type"], "2")
+
+    def test_result_false_raises(self):
+        with self.assertRaises(send.AttitudeError) as ctx:
+            self._call({"result": False, "error": "停用", "error_code": 20003})
+        self.assertIn("停用", str(ctx.exception))
+
+    def test_bad_inputs_do_not_hit_network(self):
+        fake = FakeSession(lambda url, kw: {"result": True})
+        with mock.patch.object(send, "_session", return_value=fake):
+            for args in [(0, "9000000000000123", "哈哈", 1),
+                         (GID, "abc", "哈哈", 1),
+                         (GID, "9000000000000123", "", 1),
+                         (GID, "9000000000000123", "哈[哈]", 1),
+                         (GID, "9000000000000123", "哈哈", 3)]:
+                with self.assertRaises(send.AttitudeError):
+                    send.send_group_attitude(*args)
+        self.assertEqual(fake.calls, [], "参数不合法时不能发请求")
+
+    def test_cookie_expired(self):
+        fake = FakeSession(lambda url, kw: {"error_code": 21301})
+        with mock.patch.object(send, "_session", return_value=fake):
+            with self.assertRaises(send.CookieExpiredError):
+                send.send_group_attitude(GID, "9000000000000123", "哈哈", 1)
+
+
+class AttitudeValuesTest(unittest.TestCase):
+    """允许的表态值来自 /webim/query_primary_info.json 的 attitude_config。"""
+
+    def test_reads_attitude_config(self):
+        fake = mock.Mock()
+        fake.get.return_value = FakeResp({"attitude_config": {"attitudes": ["哈哈", "鼓掌", "", "哈哈"]}})
+        with mock.patch.object(send, "_session", return_value=fake):
+            self.assertEqual(send.attitude_values(), ["哈哈", "鼓掌"])
+        self.assertTrue(fake.get.call_args[0][0].endswith("/webim/query_primary_info.json"))
+
+    def test_fallback_on_error(self):
+        fake = mock.Mock()
+        fake.get.side_effect = RuntimeError("boom")
+        with mock.patch.object(send, "_session", return_value=fake):
+            self.assertEqual(send.attitude_values(), send.ATTITUDE_FALLBACK)
+        self.assertEqual(len(send.ATTITUDE_FALLBACK), 25, "官方 2026-12 是 5×5 共 25 个")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,66 @@ _WB_BID = (
     re.compile(r"weibo\.(?:com|cn)/(?:status|detail)/([A-Za-z0-9]{5,12})(?![A-Za-z0-9])"),
 )
 
+# 微博「个人主页」链接（必须是单个数字 uid；/uid/<bid> 这种是博文，不算）
+_UID_URL = (
+    re.compile(r"^https?://(?:(?:www|m)\.)?weibo\.com/(?:u/)?(\d{5,20})/?(?:[?#].*)?$", re.I),
+    re.compile(r"^https?://(?:(?:www|m)\.)?weibo\.cn/u/(\d{5,20})/?(?:[?#].*)?$", re.I),
+)
+
+
+def weibo_profile_uid(url: str) -> str:
+    """从主页链接里取 uid；不是个人主页返回空串。"""
+    u = str(url or "").strip()
+    for rx in _UID_URL:
+        m = rx.match(u)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def weibo_profile(uid: str) -> dict:
+    """微博用户基本资料（网页版 profile/info 接口，只读）。
+
+    返回 {ok, uid, name, avatar, desc, followers, friends, statuses, verified,
+          verified_reason, location, gender, profile_url}；失败 ok=False。
+    """
+    uid = str(uid or "").strip()
+    if not uid.isdigit():
+        return {"ok": False, "error": "bad uid"}
+    try:
+        r = requests.get("https://weibo.com/ajax/profile/info", params={"uid": uid},
+                         headers=_headers(), timeout=15, verify=settings.tls_verify())
+        d = r.json()
+    except Exception as e:
+        return {"ok": False, "error": type(e).__name__}
+    data = d.get("data") if isinstance(d, dict) else None
+    user = data.get("user") if isinstance(data, dict) else None
+    if not isinstance(user, dict) or not user.get("id"):
+        return {"ok": False}
+
+    def num(key: str) -> int:
+        try:
+            return int(user.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    return {
+        "ok": True,
+        "uid": uid,
+        "name": str(user.get("screen_name") or ""),
+        "avatar": str(user.get("avatar_large") or user.get("profile_image_url") or ""),
+        "desc": str(user.get("description") or "")[:300],
+        "followers": num("followers_count"),
+        "friends": num("friends_count"),
+        "statuses": num("statuses_count"),
+        "verified": bool(user.get("verified")),
+        "verified_reason": str(user.get("verified_reason") or "")[:120],
+        "location": str(user.get("location") or ""),
+        "gender": str(user.get("gender") or ""),
+        "profile_url": "https://weibo.com/u/%s" % uid,
+    }
+
+
 _PRIVATE_HOST = re.compile(
     r"^(localhost$|127\.|0\.|10\.|169\.254\.|192\.168\.|"
     r"172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?$)", re.I)

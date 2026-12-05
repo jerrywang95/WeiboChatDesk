@@ -47,6 +47,8 @@ def bootstrap(**extra) -> Path:
     CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     ENV_PATH.write_text("WEIBO_COOKIE=SUB=test_cookie_value\n", encoding="utf-8")
     os.environ["WEIBOCHATDESK_CONFIG"] = str(CFG_PATH)
+    # 自动化测试不允许后台更新检查联网（手动接口仍可按需 mock）
+    os.environ["WEIBOCHATDESK_NO_UPDATE_CHECK"] = "1"
     # 别让真实环境变量泄漏进测试
     for k in ("WEIBOCHATDESK_DB_PATH", "WEIBOCHATDESK_MEDIA_ROOT",
               "WEIBOCHATDESK_CRAWLER_PROJECT_DIR"):

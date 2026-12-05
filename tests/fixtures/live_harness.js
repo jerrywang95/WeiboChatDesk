@@ -42,6 +42,12 @@
         return Promise.resolve(jsonResp({ ok: true, item: item, duplicate: false }));
       }
       if (u === "/api/favorites") return Promise.resolve(jsonResp({ items: FIX.favorites }));
+      if (/^\/api\/favorites\/[0-9a-f]{64}\/raw$/.test(u)) {
+        return Promise.resolve({ ok: true, status: 200, blob: function () {
+          return Promise.resolve(new Blob([new Uint8Array([71, 73, 70, 56, 57, 97])],
+                                          { type: "image/gif" }));
+        }});
+      }
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
         return Promise.resolve(jsonResp({ items: [], dir: "", exists: false, configured: false }));
@@ -425,7 +431,7 @@
     return out;
   });
 
-  // 8. 带发送栏时的实况/普通图片收藏入口，使用真实 DOM 验证选择只进入预览。
+  // 8. 带发送栏时的图片收藏入口：点一下直接发送（不再有预览/确认条）。
   def("favoritePicker", async function () {
     FIX.bootstrap.send = { enabled: true, own_uid: 11, max_image: 25 * 1048576 };
     var msg = liveMsg(G1, 1, 1200, 600);
@@ -439,8 +445,6 @@
     var out = { imageBefore: rect(img) };
     var star = grid.querySelector(".m-fav-btn");
     if (!star) throw new Error("图片没有收藏入口");
-    // 该场景永远不能发微博，若意外执行发送路径则直接失败。
-    window.XMLHttpRequest = function () { throw new Error("点选不应创建发送请求"); };
     star.click();
     await wait(150);
     out.star = star.textContent;
@@ -450,14 +454,29 @@
     await wait(200);
     var pick = document.querySelector(".cp-fav-pick");
     if (!pick) throw new Error("收藏列表没有出现新条目");
+    out.pickTitle = pick.title;
+    out.previewGone = !document.getElementById("cp-fav-preview");
+    // 发送走假 XHR（只记录调用，不连后端），避免 file:// 下的网络错误影响断言。
+    var sent = [];
+    window.XMLHttpRequest = function () {
+      var self = this;
+      this.upload = {}; this.status = 200; this.responseText = "";
+      this.open = function (m, u) { self.url = u; };
+      this.setRequestHeader = function () {};
+      this.send = function () {
+        sent.push(self.url);
+        setTimeout(function () {
+          self.responseText = JSON.stringify({ ok: true, name: "示例.gif", url: "https://example.com/x.gif" });
+          if (self.upload.onload) self.upload.onload();
+          if (self.onload) self.onload();
+        }, 0);
+      };
+    };
     pick.click();
-    await wait(150);
-    var preview = document.getElementById("cp-fav-preview");
-    out.previewVisible = !preview.classList.contains("hidden");
-    out.previewName = document.getElementById("cp-fav-preview-name").textContent;
-    out.previewImageLoaded = await imgReady(document.getElementById("cp-fav-preview-img"));
-    document.getElementById("cp-fav-cancel").click();
-    out.previewCancelled = preview.classList.contains("hidden");
+    await wait(400);
+    out.sent = sent;
+    out.previewStillGone = !document.getElementById("cp-fav-preview");
+    out.status = (document.getElementById("cp-status") || {}).textContent || "";
     out.imageAfter = rect(img);
     return out;
   });

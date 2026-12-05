@@ -69,6 +69,8 @@ function makeSandbox(extra) {
   const sandbox = Object.assign({
     S,
     ATT_OV_LIMIT: 400,
+    ATT_OPS: new Map(),
+    ATT_OP_SEQ: 0,
     Number,
     String,
     Array,
@@ -84,11 +86,62 @@ function makeSandbox(extra) {
     scheduleMgSettle: (ms) => calls.push(["layout", ms]),
   }, extra || {});
   vm.createContext(sandbox);
-  for (const fn of ["attKey", "attitudeFor", "rememberAttitude", "applyAttitudeUpdate"]) {
+  for (const fn of ["attKey", "attitudeFor", "rememberAttitude", "attPushReflects",
+                    "attSelectedCovers", "attCountCovers", "attMarkCovered", "applyAttitudeUpdate"]) {
     vm.runInContext(extract(fn), sandbox);
   }
   sandbox.calls = calls;
   return sandbox;
+}
+
+// 表态发送：HTTP 与 9999 推送两条链路，用例自己控制谁先返回。
+function makeSendSandbox(atts, name, type) {
+  const m = msg(111, "9000000000000002", JSON.parse(JSON.stringify(atts)));
+  const calls = [];
+  const S = {
+    items: [m], groupCache: { 111: { items: [m] } }, jumpStack: [],
+    attOv: new Map(), attMine: new Map(), merge: false, mergeGids: [], current: 111, emoji: {},
+  };
+  let pending = [];
+  const sandbox = {
+    S,
+    ATT_OV_LIMIT: 400,
+    ATT_OPS: new Map(),
+    ATT_OP_SEQ: 0,
+    Number, String, Array, Map, Set, Math,
+    CSS: { escape: (s) => String(s) },
+    listEl: { querySelector: () => null },
+    el: (tag, cls) => ({ tag, className: cls || "", innerHTML: "", children: [],
+                         appendChild(n) { this.children.push(n); } }),
+    attChipHtml: (a) => a.name,
+    updateAttitudeDom: (gid, mid) => calls.push(["dom", gid, mid]),
+    scheduleMgSettle: (ms) => calls.push(["layout", ms]),
+    toast: (msg) => calls.push(["toast", msg]),
+    attMineSet(gid, mid, attName, on) {
+      const k = String(gid) + ":" + String(mid);
+      let set = S.attMine.get(k);
+      if (!set) { set = new Set(); S.attMine.set(k, set); }
+      if (on) set.add(String(attName)); else set.delete(String(attName));
+      if (!set.size) S.attMine.delete(k);
+    },
+    api: () => new Promise((resolve, reject) => { pending.push({ resolve, reject }); }),
+  };
+  vm.createContext(sandbox);
+  for (const fn of ["attKey", "attitudeFor", "attMineHas", "rememberAttitude", "attPushReflects",
+                    "attSelectedCovers", "attCountCovers", "attMarkCovered",
+                    "applyAttitudeUpdate", "attitudeSend"]) {
+    vm.runInContext(extract(fn), sandbox);
+  }
+  return {
+    sb: sandbox, m, calls,
+    pending: () => pending,
+    resolveHttp: () => { const p = pending.shift(); assert(p, "没有在途 HTTP 请求"); p.resolve({}); },
+    rejectHttp: () => { const p = pending.shift(); assert(p, "没有在途 HTTP 请求"); p.reject(new Error("boom")); },
+    count: () => {
+      const hit = (sandbox.attitudeFor(m) || []).find((a) => a.name === name && a.count > 0);
+      return hit ? Number(hit.count) : 0;
+    },
+  };
 }
 
 function msg(gid, mid, attitudes) {
@@ -209,3 +262,129 @@ test("DOM 更新核对消息 data-gid：正确群更新、错误群/空覆盖清
   assert.strictEqual(atts.removed, true);
   assert.deepStrictEqual(sb.calls, [["layout", 30], ["layout", 30]]);
 });
+
+// ── 表态发送：HTTP 与权威推送的先后顺序 ─────────────────
+async function testAsync(name, fn) {
+  try { await fn(); console.log("  PASS  " + name); }
+  catch (e) { console.log("  FAIL  " + name + "\n        " + e.stack); process.exitCode = 1; }
+}
+
+(async () => {
+  await testAsync("表态添加：推送先到 3，HTTP 返回后不再 +1（保持 3）", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 2 }], "赞", 1);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 1);
+    assert.strictEqual(t.pending().length, 1, "HTTP 请求没有发出");
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 3 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 3);
+    assert.strictEqual(t.sb.S.attMine.get("111:" + t.m.mid).has("赞"), true);
+    assert.ok(t.calls.some((x) => x[0] === "dom"), "本会话选中态要刷新");
+  });
+
+  await testAsync("表态添加：HTTP 先返回本地 +1（3），随后权威推送仍为 3", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 2 }], "赞", 1);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 1);
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 3, "HTTP 先到应本地 +1");
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 3 }] }, { live: true });
+    assert.strictEqual(t.count(), 3, "权威推送覆盖后不能变成 4");
+  });
+
+  await testAsync("表态取消：推送先到 2，HTTP 返回后不再 -1（保持 2）", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 3, selected: 1 }], "赞", 2);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 2);
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 2 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 2);
+    assert.strictEqual(t.sb.S.attMine.has("111:" + t.m.mid), false);
+  });
+
+  await testAsync("表态取消：HTTP 先返回本地 -1（2），随后权威推送仍为 2", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 3, selected: 1 }], "赞", 2);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 2);
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 2, "HTTP 先到应本地 -1");
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 2 }] }, { live: true });
+    assert.strictEqual(t.count(), 2, "权威推送覆盖后不能变成 1");
+  });
+
+  await testAsync("表态：别的群同 mid 的推送不覆盖本次操作", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 2 }], "赞", 1);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 1);
+    t.sb.applyAttitudeUpdate({ gid: 222, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 99 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 3, "本群的本地 +1 仍应生效");
+  });
+
+  await testAsync("表态添加：别人先加（推送 selected:0）不能算我已表态，HTTP 后应为 4", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 2, selected: 0 }], "赞", 1);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 1);
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 3, selected: 0 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 4, "别人加的 +1 不能顶掉我的操作");
+    assert.strictEqual(t.sb.S.attMine.get("111:" + t.m.mid).has("赞"), true);
+  });
+
+  await testAsync("表态取消：别人先取消（推送 selected:1）不能算我已取消，HTTP 后应为 1", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 3, selected: 1 }], "赞", 2);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 2);
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 2, selected: 1 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 1, "别人取消的 -1 不能顶掉我的取消");
+    assert.strictEqual(t.sb.S.attMine.has("111:" + t.m.mid), false);
+  });
+
+  await testAsync("表态添加：selected 已确认变化但总数没变，覆盖后保持 2", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 2, selected: 0 }], "赞", 1);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 1);
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 2, selected: 1 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 2, "我的 +1 与别人的 -1 抵消，不能本地再加成 3");
+  });
+
+  await testAsync("表态取消：selected 已确认变化但总数没变，覆盖后保持 3", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 3, selected: 1 }], "赞", 2);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 2);
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 3, selected: 0 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 3, "我的 -1 与别人的 +1 抵消，不能本地再减成 2");
+  });
+
+  await testAsync("表态添加：推送带 selected:1 且计数 3，属我的操作（保持 3）", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 2, selected: 0 }], "赞", 1);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 1);
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 3, selected: 1 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 3);
+  });
+
+  await testAsync("表态取消：推送带 selected:0 且计数 2，属我的操作（保持 2）", async () => {
+    const t = makeSendSandbox([{ name: "赞", count: 3, selected: 1 }], "赞", 2);
+    const p = t.sb.attitudeSend(111, t.m.mid, "赞", 2);
+    t.sb.applyAttitudeUpdate({ gid: 111, mid: t.m.mid,
+      attitudes: [{ name: "赞", count: 2, selected: 0 }] }, { live: true });
+    t.resolveHttp();
+    await p;
+    assert.strictEqual(t.count(), 2);
+  });
+})();

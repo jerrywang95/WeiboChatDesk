@@ -618,8 +618,10 @@ button { font-family: inherit; }
 #msg-list.show-attitude .m-atts { display: flex; }
 .m-atts .att-chip {
   font-size: 12px; line-height: 1.7; padding: 0 8px; border-radius: 99px;
-  background: var(--system-bg); color: var(--text-2); white-space: nowrap;
+  border: 1px solid transparent; background: var(--system-bg); color: var(--text-2);
+  white-space: nowrap; font-family: inherit; cursor: pointer;
 }
+.m-atts .att-chip.sel { border-color: var(--accent); color: var(--accent); }
 .m-atts .att-chip .emoji { height: 17px; width: 17px; vertical-align: -3px; }
 .m-atts .att-chip b { font-weight: 600; color: var(--accent); margin-left: 1px; }
 
@@ -944,18 +946,16 @@ button { font-family: inherit; }
 .msg.owner.emoji-only .m-text { background: transparent; color: inherit; padding: 0; }
 .msg.owner .m-images img { box-shadow: 0 0 0 3px #f2a54b; }
 .msg.owner .m-card { border-color: #f2a54b; }
-.m-owner-tag {
-  flex: none; align-self: center;
-  font-size: 10px; line-height: 1.7; padding: 0 5px; border-radius: 4px;
-  background: #f2a54b; color: #fff; font-weight: 500;
-}
-.m-admin-tag, .m-guest-tag {
+/* 官方同款：群主/管理员标签是「同色描边 + 透明底」的小圆角框（见网页版 .icon-area>i）
+   群主 #ff8c22、管理员 #00cb79；嘉宾沿用紫色（官方没有嘉宾标签可参考）。 */
+.m-owner-tag, .m-admin-tag, .m-guest-tag {
   flex: none; align-self: center; white-space: nowrap;
-  font-size: 10px; line-height: 1.7; padding: 0 5px; border-radius: 4px;
-  color: #fff; font-weight: 500;
+  font-size: 10px; line-height: 1.5; padding: 0 4px; border-radius: 4px;
+  background: transparent; border: 1px solid currentColor; font-weight: 500;
 }
-.m-admin-tag { background: var(--admin-tag, #5b8def); }
-.m-guest-tag { background: var(--guest-accent, #8b5cf6); }
+.m-owner-tag { color: #ff8c22; }
+.m-admin-tag { color: #00cb79; }
+.m-guest-tag { color: var(--guest-accent, #8b5cf6); }
 
 /* 特邀嘉宾消息：APP 端紫色气泡（官方色值待确认，暂用 --guest-accent） */
 .msg.guest .m-text {
@@ -1009,7 +1009,7 @@ button { font-family: inherit; }
 }
 #msg-list.show-ptime .msg .m-acts { right: 60px; }   /* 精确时间占 40px + 右侧 10px，再留 10px 间距 */
 .msg:hover .m-acts, .m-acts:focus-within { opacity: 1; pointer-events: auto; }
-.m-quote-btn, .m-recall-btn {
+.m-quote-btn, .m-recall-btn, .m-att-btn {
   display: inline-flex; align-items: center; gap: 3px;
   height: 22px; padding: 0 8px;
   appearance: none; -webkit-appearance: none;
@@ -1456,6 +1456,38 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
   #panel { width: 300px; flex-basis: 300px; }
   #sidebar { --side-w: 250px; }
 }
+
+/* 黑名单消息：默认打码 / 隐藏，点一下看原文（按群设置，只影响本机显示） */
+.msg.blk-blur:not(.blk-open) .m-body { filter: blur(5px); }
+.msg.blk-hide:not(.blk-open) .m-body { display: none; }
+.msg.blk-drop { display: none !important; }   /* 完全不显示：正常渲染路径已剔除，这里只兜底 */
+.msg.blk .blk-cover {
+  position: absolute; z-index: 3; left: 46px; right: 6px; top: 0; bottom: 0;
+  display: flex; align-items: center;
+  padding: 0 6px; border: 0; border-radius: 9px; background: transparent;
+  font: inherit; color: var(--text-3); text-align: left; cursor: pointer;
+}
+.msg.blk-blur:not(.blk-open) .blk-cover:hover { background: color-mix(in srgb, var(--hover) 70%, transparent); }
+.blk-hint {
+  display: inline-block; max-width: 100%; padding: 3px 10px;
+  border: 1px dashed var(--border); border-radius: 999px; background: var(--bg-elev);
+  font-size: 12px; line-height: 1.5; color: var(--text-3);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.msg.blk-hide:not(.blk-open) .blk-cover {
+  position: static; width: auto; margin: 2px 0; padding: 0; background: none;
+}
+.msg.blk-hide:not(.blk-open) .blk-hint { background: transparent; }
+.msg.blk-open .blk-cover {
+  left: auto; top: auto; right: 8px; bottom: 2px; width: auto; height: auto;
+  padding: 0 7px; border: 1px solid var(--border); border-radius: 6px;
+  background: var(--bg-elev); font-size: 11px; line-height: 18px;
+  opacity: 0; pointer-events: none; transition: opacity .12s;
+}
+.msg.blk-open:hover .blk-cover, .msg.blk-open .blk-cover:focus-visible { opacity: .95; pointer-events: auto; }
+.msg.blk-open .blk-hint { display: none; }
+.blk-mini { display: none; }
+.msg.blk-open .blk-mini { display: inline; }
 
 /* ── 双群合并视图 ─────────────────────────────────────── */
 .merged-item .mg-avs {
@@ -1954,26 +1986,67 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 .cp-fav-status.err { color: #e5533d; }
 .cp-fav-status.ok { color: #2fbf71; }
 
-/* 收藏选中后的预览/确认条 */
-.cp-fav-preview {
-  max-width: 920px; margin: 0 auto 7px;
+/* 从剪贴板粘贴的确认对话框（只有 Ctrl+V 才弹；文件选择器/拖拽直接发） */
+.cp-confirm-dialog {
+  width: min(430px, calc(100vw - 32px));
+  padding: 0; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--bg-elev); color: var(--text);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+}
+.cp-confirm-dialog::backdrop { background: rgba(0, 0, 0, 0.38); }
+.cpc-box { display: flex; flex-direction: column; }
+.cpc-head {
+  display: flex; align-items: center; gap: 8px;
+  padding: 12px 14px; border-bottom: 1px solid var(--border);
+}
+.cpc-head b { flex: 1 1 auto; font-size: 14px; font-weight: 600; }
+.cpc-target {
+  padding: 9px 14px 0; font-size: 12.3px; line-height: 1.5;
+  color: var(--text-2); word-break: break-word;
+}
+.cpc-target:empty { display: none; }
+.cpc-x {
+  flex: none; width: 24px; height: 24px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--text-3); cursor: pointer; font-size: 13px;
+}
+.cpc-x:hover { background: var(--hover); color: var(--text); }
+.cpc-list {
+  max-height: 240px; overflow: auto; padding: 8px 12px;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.cpc-item {
   display: flex; align-items: center; gap: 9px;
-  padding: 6px 8px 6px 10px;
-  border: 1px solid var(--border); border-left: 3px solid var(--accent);
-  border-radius: 9px; background: var(--quote-bg);
+  padding: 6px 8px; border-radius: 8px; background: var(--quote-bg);
 }
-.cp-fav-preview.hidden { display: none; }
-.cp-fav-preview img {
-  width: 42px; height: 42px; flex: none; object-fit: contain;
-  border-radius: 7px; background: var(--bg); border: 1px solid var(--border);
+.cpc-item img {
+  width: 38px; height: 38px; flex: none; object-fit: cover;
+  border-radius: 6px; background: var(--bg);
 }
-.cpf-main { flex: 1 1 auto; min-width: 0; }
-.cpf-title { font-size: 11.5px; color: var(--text-3); line-height: 1.4; }
-.cpf-name {
-  font-size: 12.6px; color: var(--text-2); line-height: 1.45;
+.cpc-ico {
+  width: 38px; height: 38px; flex: none; display: flex; align-items: center;
+  justify-content: center; font-size: 18px; border-radius: 6px; background: var(--bg);
+}
+.cpc-name {
+  flex: 1 1 auto; min-width: 0; font-size: 12.8px; color: var(--text-2);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.cpf-send { flex: none; padding: 5px 11px; font-size: 12.5px; }
+.cpc-size { flex: none; font-size: 11.5px; color: var(--text-3); }
+.cpc-note {
+  margin: 0; padding: 2px 14px 10px; font-size: 11.8px;
+  line-height: 1.55; color: var(--text-3);
+}
+.cpc-foot {
+  display: flex; align-items: center; gap: 8px;
+  padding: 10px 14px 12px; border-top: 1px solid var(--border);
+}
+.cpc-count { font-size: 11.5px; color: var(--text-3); }
+.cpc-spacer { flex: 1 1 auto; }
+.cpc-foot button { flex: none; white-space: nowrap; }
+.cpc-foot .mini-btn { height: 30px; padding: 0 14px; min-width: 58px; }
+.cpc-foot .primary-btn {
+  width: auto; height: 30px; padding: 0 16px;
+  min-width: 84px; font-size: 12.5px;
+}
 
 /* 消息图片左上角的「收藏到本地」按钮 */
 .m-img-item { position: relative; display: inline-flex; max-width: 100%; }
@@ -2310,6 +2383,8 @@ body.pick-mode .msg-system.picked .sys-inner::before { content: "✓ "; color: v
 
 /* 本群提醒对话框 */
 .nf-dialog { width: min(660px, 94vw); }
+/* 本群黑名单对话框 */
+.blk-dialog { width: min(640px, 94vw); }
 .nf-master {
   display: flex; align-items: center; gap: 14px;
   padding: 10px 12px; margin-bottom: 16px;
@@ -2347,6 +2422,7 @@ body.pick-mode .msg-system.picked .sys-inner::before { content: "✓ "; color: v
 .nf-mode span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .nf-mode b { font-size: 12.8px; font-weight: 600; }
 .nf-mode small { font-size: 11.3px; line-height: 1.45; color: var(--text-3); }
+.nf-mode.blk-mode-wide { grid-column: 1 / -1; }
 
 .nf-rules {
   display: flex; flex-direction: column; gap: 2px;
@@ -2402,3 +2478,111 @@ body.pick-mode .msg-system.picked .sys-inner::before { content: "✓ "; color: v
   border-radius: 999px; background: var(--accent-soft); color: var(--accent);
   font-size: 10.5px; line-height: 1.7; vertical-align: 1px;
 }
+
+/* 关于与更新 */
+.side-about b { font-weight: 600; }
+.side-update-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--accent); margin-left: auto;
+}
+.about-dialog { width: min(560px, 94vw); }
+.about-version-line { display: flex; align-items: baseline; gap: 10px; }
+.about-version-line b { font-size: 15px; font-weight: 650; }
+.about-commit {
+  font-size: 12px; color: var(--text-3);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+.about-latest {
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--hover); padding: 10px 12px;
+}
+.about-new { font-size: 13px; }
+.about-new b { color: var(--accent); }
+.about-date { margin-left: 8px; font-size: 11.5px; color: var(--text-3); }
+.about-actions {
+  display: flex; align-items: center; gap: 10px;
+  flex-wrap: wrap; margin-top: 10px;
+}
+.about-download {
+  width: auto; height: 30px; padding: 0 14px;
+  display: inline-flex; align-items: center;
+  text-decoration: none; font-size: 12.5px;
+}
+.about-notes {
+  margin: 10px 0 0; padding: 10px 12px; max-height: 220px; overflow: auto;
+  white-space: pre-wrap; word-break: break-word;
+  background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+  font-size: 12px; line-height: 1.6; color: var(--text-2);
+  font-family: inherit;
+}
+.about-hint { margin: 10px 0 0; font-size: 11.5px; color: var(--text-3); line-height: 1.65; }
+.about-hint code { background: var(--hover); padding: 1px 4px; border-radius: 4px; }
+.about-link { margin-left: auto; font-size: 12px; color: var(--accent); text-decoration: none; }
+.about-link:hover { text-decoration: underline; }
+
+/* ── @ 群成员联想（发送栏）────────────────────────────── */
+.cp-mention-menu {
+  position: fixed; z-index: 70; width: 268px; max-height: 236px; overflow-y: auto;
+  padding: 4px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-elev); box-shadow: 0 12px 28px rgba(0, 0, 0, .16);
+}
+.cp-mention-menu.hidden { display: none; }
+.mn-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 6px 8px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--text); font: inherit; text-align: left; cursor: pointer;
+}
+.mn-item:hover, .mn-item.active { background: var(--hover); }
+.mn-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+.mn-role { flex: none; font-size: 10px; line-height: 1.5; padding: 0 4px; border-radius: 4px; border: 1px solid currentColor; }
+.mn-role.owner { color: #ff8c22; }
+.mn-role.admin { color: #00cb79; }
+.mn-id { flex: none; font-size: 10.5px; color: var(--text-3); }
+.mn-empty { padding: 10px; font-size: 12px; color: var(--text-3); }
+
+/* ── 表态选择面板（官方同款：深色 5 列表情格）─────────── */
+.att-picker {
+  position: fixed; z-index: 80; width: 290px; max-height: 330px;
+  display: flex; flex-direction: column; overflow: hidden;
+  background: #444; border-radius: 8px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, .32);
+}
+.att-picker.hidden { display: none; }
+.att-grid {
+  display: grid; grid-template-columns: repeat(5, 50px); gap: 2px 6px;
+  justify-content: start; padding: 8px; overflow-y: auto;
+}
+.att-item {
+  width: 50px; height: 50px; display: flex; align-items: center; justify-content: center;
+  border: 0; border-radius: 6px; background: transparent; cursor: pointer;
+}
+.att-item:hover { background: rgba(255, 255, 255, .1); }
+.att-item img { width: 34px; height: 34px; object-fit: contain; }
+.att-item-text { padding: 0 4px; color: #f2f2f2; font-size: 12px; line-height: 1.2; word-break: break-all; }
+.att-empty { grid-column: 1 / -1; padding: 10px 2px; font-size: 12px; color: rgba(255, 255, 255, .55); }
+
+/* ── 微博个人主页卡片（主页链接专用）──────────────────── */
+.m-profile-card {
+  display: flex; align-items: center; gap: 10px; max-width: 460px;
+  margin-top: 6px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-elev); color: inherit; text-decoration: none;
+}
+#msg-list.show-bubble .msg .m-bubble .m-profile-card { background: var(--bg-elev); }
+.m-profile-card:hover { border-color: var(--accent); }
+.pc-av {
+  width: 46px; height: 46px; flex: 0 0 46px; border-radius: 50%;
+  overflow: hidden; background: var(--system-bg);
+}
+.pc-av img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pc-av.pc-loading { background: var(--hover); }
+.pc-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.pc-name { display: flex; align-items: center; gap: 5px; font-size: 14px; font-weight: 600; color: var(--text); }
+.pc-v {
+  display: inline-block; padding: 0 3px; border-radius: 3px;
+  background: #ff8c22; color: #fff; font-size: 10px; line-height: 1.5; font-weight: 500;
+}
+.pc-desc { font-size: 12.5px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pc-meta { font-size: 11.5px; color: var(--text-3); }
+.pc-go { flex: none; font-size: 12px; color: var(--accent); }
+.m-profile-card.pc-failed .pc-main { opacity: .8; }

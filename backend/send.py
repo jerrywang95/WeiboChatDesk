@@ -85,6 +85,21 @@ class RecallError(SendError):
     code = "recall_failed"
 
 
+class AttitudeError(SendError):
+    """表态 / 取消表态失败（给界面看的消息）。"""
+
+    code = "attitude_failed"
+
+
+# 允许的表态值（官方 `/webim/query_primary_info.json` 的 attitude_config.attitudes，
+# 2026-12 实测 25 个；账号/版本不同可能变，所以运行时优先读接口，这里只做兜底）。
+ATTITUDE_FALLBACK = [
+    "太开心", "鼓掌", "嘻嘻", "哈哈", "抱一抱", "憧憬", "哇", "666", "求饶",
+    "打call", "彩虹屁", "送花花", "爱慕", "期待", "点赞", "不愧是你", "yeah",
+    "比耶", "努力", "来抱抱", "给你小心心", "心", "good", "干杯", "赞啊",
+]
+
+
 # ── 会话 / 请求 ──────────────────────────────────────────────
 
 
@@ -506,6 +521,94 @@ def recall_group_message(gid: int, mid: str, cookie: str | None = None) -> dict:
         raise RecallError(_recall_error_text(data), detail=str(data)[:300])
     log.info("recalled gid=%s mid=%s", gid, mid)
     return data
+
+
+def send_group_attitude(gid: int, mid: str, attitude: str, type_: int = 1,
+                        cookie: str | None = None) -> dict:
+    """给群消息表态 / 取消表态（网页版「表态」用的同一接口）。
+
+    协议（2026-12 从网页版 app.js 的 Attitude 组件里找到的调用）：
+        POST /webim/groupchat/attitude.json
+        gid=<群 id>&mid=<消息 mid>&attitude=<表情名，不含方括号>&type=1|2&source=209678993
+    * type=1 表态、type=2 取消（官方前端：已经选中同一个表态时再点 = 取消）。
+    * attitude 的合法值就是官方表情表里每个短语去掉方括号（[哈哈] → 哈哈）；
+      前端直接用 /api/emotions 的列表渲染选择面板。
+    响应：{"result": true, ...}；HTTP 200 也可能是 result=false / error_code。
+    """
+    try:
+        gid = int(gid)
+    except (TypeError, ValueError):
+        raise AttitudeError("群 ID 不合法")
+    mid = str(mid or "").strip()
+    name = str(attitude or "").strip()
+    if gid <= 0:
+        raise AttitudeError("群 ID 不合法")
+    if not mid.isdigit():
+        raise AttitudeError("消息 ID 不合法")
+    if not name or len(name) > 32 or any(ch in name for ch in "[]\r\n"):
+        raise AttitudeError("表态表情不合法")
+    try:
+        type_ = int(type_)
+    except (TypeError, ValueError):
+        type_ = 1
+    if type_ not in (1, 2):
+        raise AttitudeError("表态类型不合法")
+    sess = _session(cookie)
+    try:
+        r = sess.post(f"{API}/webim/groupchat/attitude.json",
+                      data={"gid": str(gid), "mid": mid, "attitude": name,
+                            "type": str(type_), "source": SOURCE},
+                      timeout=20)
+    except requests.Timeout:
+        raise AttitudeError("表态超时，请重试")
+    except requests.RequestException as e:
+        raise AttitudeError(f"表态失败：{type(e).__name__}", detail=str(e)[:200])
+    try:
+        data = r.json()
+    except Exception:
+        raise AttitudeError(f"表态失败：微博返回了非 JSON 响应（HTTP {r.status_code}）",
+                            detail=(r.text or "")[:300])
+    if not isinstance(data, dict):
+        raise AttitudeError("表态失败：返回格式异常")
+    if data.get("error_code") == 21301:
+        raise CookieExpiredError("微博 cookie 已过期（error_code=21301）：请重新运行 setup.bat 更新 Cookie；"
+                                 "如果使用外置 Cookie 文件，检查 config.json 的 cookie_env_path")
+    if r.status_code >= 400:
+        raise AttitudeError(f"表态失败：HTTP {r.status_code}", detail=str(data)[:300])
+    if data.get("result") is not True and data.get("result") not in (1, "true", "True"):
+        err = str(data.get("error") or "").strip()
+        raise AttitudeError("表态失败" + (f"：{err}" if err else
+                                         f"（error_code={data.get('error_code')}）"),
+                            detail=str(data)[:300])
+    log.info("attitude gid=%s mid=%s %s type=%s", gid, mid, name, type_)
+    return data
+
+
+def attitude_values(cookie: str | None = None) -> list[str]:
+    """官方允许发送的表态值（顺序即网页版表态面板的显示顺序）。
+
+    来源：`GET /webim/query_primary_info.json` → `attitude_config.attitudes`
+    （网页版 Attitude 面板就是按这个 config 过滤表情表的）。接口失败时回落到
+    ATTITUDE_FALLBACK，保证面板永远可用。
+    """
+    try:
+        sess = _session(cookie)
+        r = sess.get(f"{API}/webim/query_primary_info.json", timeout=15)
+        d = r.json()
+        cfg = d.get("attitude_config") if isinstance(d, dict) else None
+        vals = cfg.get("attitudes") if isinstance(cfg, dict) else None
+        if isinstance(vals, list):
+            out, seen = [], set()
+            for v in vals:
+                name = str(v or "").strip()
+                if name and name not in seen and len(name) <= 32:
+                    seen.add(name)
+                    out.append(name)
+            if out:
+                return out[:60]
+    except Exception as e:
+        log.debug("attitude config: %s", e)
+    return list(ATTITUDE_FALLBACK)
 
 
 def _enrich_resp(resp: dict, *, fid: str = "", media_type: int | None = None,

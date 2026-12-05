@@ -237,13 +237,12 @@ function makeFavoriteCtx() {
   const calls = [];
   const state = { gid: 111, view: 1 };
   const ctx = vm.createContext({
-    CP: { favorite: null, busy: false, favBusy: false },
+    CP: { busy: false, favBusy: false },
     S: { favorites: [{ id: "a".repeat(64), name: "表情.gif", mime: "image/gif",
                        animated: true, width: 16, height: 12 }] },
     $: () => ({ focus() {}, classList: { toggle() {} }, textContent: "", src: "" }),
     toast: (m) => calls.push(["toast", m]),
     cpCloseEmoji: () => {},
-    cpFavRenderPreview: () => calls.push(["preview"]),
     cpTargetGid: () => state.gid,
     cpViewSnap: (gid) => ({ gid, view: state.view }),
     cpViewSame: (snap) => snap.view === state.view,
@@ -256,29 +255,25 @@ function makeFavoriteCtx() {
     },
     console,
   });
-  ["cpFavPick", "cpFavConfirm", "cpFavCancel"].forEach((n) => vm.runInContext(extract(n), ctx));
+  ["cpFavPick", "cpFavSend"].forEach((n) => vm.runInContext(extract(n), ctx));
   return { ctx, calls, state };
 }
 
-test("本地收藏：点选只进入预览，确认后才走现有图片发送（不会误发）", async () => {
+test("本地收藏：点一下直接进发送队列（不再二次确认）", async () => {
   const { ctx, calls } = makeFavoriteCtx();
-  ctx.cpFavPick("a".repeat(64));
-  assert.strictEqual(ctx.CP.favorite.name, "表情.gif", "点选只保存待发送预览");
-  assert.ok(!calls.some((x) => x[0] === "send"), "点选收藏不能立即发送");
-  await ctx.cpFavConfirm();
+  await ctx.cpFavPick("a".repeat(64));
   const sent = calls.filter((x) => x[0] === "send");
-  assert.strictEqual(sent.length, 1, "只有点「发送图片」才入发送队列");
+  assert.strictEqual(sent.length, 1, "点选收藏立即入队");
   assert.strictEqual(sent[0][1], "表情.gif");
   assert.strictEqual(sent[0][2], "image");
-  assert.strictEqual(ctx.CP.favorite, null, "确认后清掉预览");
+  assert.ok(!calls.some((x) => x[0] === "toast"), "正常路径不应再提示二次确认");
 });
 
 test("本地收藏：读取图片期间切群或切换视图，取消入队", async () => {
   const { ctx, calls, state } = makeFavoriteCtx();
   let finish;
   ctx.fetch = () => new Promise((resolve) => { finish = resolve; });
-  ctx.cpFavPick("a".repeat(64));
-  const pending = ctx.cpFavConfirm();
+  const pending = ctx.cpFavPick("a".repeat(64));
   state.gid = 222;
   state.view++;
   finish({ ok: true, async blob() { return { size: 3, type: "image/gif" }; } });
@@ -288,22 +283,19 @@ test("本地收藏：读取图片期间切群或切换视图，取消入队", as
   assert.strictEqual(ctx.CP.favBusy, false);
 });
 
-test("本地收藏：延迟读取期间取消预览，双击确认不会重复发送", async () => {
+test("本地收藏：读图未完成时连点两次，只发一次", async () => {
   const { ctx, calls } = makeFavoriteCtx();
   let finish, fetches = 0;
   ctx.fetch = () => {
     fetches++;
     return new Promise((resolve) => { finish = resolve; });
   };
-  ctx.cpFavPick("a".repeat(64));
-  const pending = ctx.cpFavConfirm();
-  await ctx.cpFavConfirm();
+  const first = ctx.cpFavPick("a".repeat(64));
+  await ctx.cpFavPick("a".repeat(64));
   assert.strictEqual(fetches, 1);
-  ctx.cpFavCancel();
   finish({ ok: true, async blob() { return { size: 3, type: "image/gif" }; } });
-  await pending;
-  assert.ok(!calls.some((x) => x[0] === "send"));
-  assert.strictEqual(ctx.CP.favorite, null);
+  await first;
+  assert.strictEqual(calls.filter((x) => x[0] === "send").length, 1);
   assert.strictEqual(ctx.CP.favBusy, false);
 });
 
@@ -1293,6 +1285,7 @@ function makeMergeCtx() {
     },
     listEl: new FakeEl("div", "merged-cols"),
     sc: { scrollTop: 0, scrollHeight: 1000, getBoundingClientRect: () => ({ top: 0, bottom: 600 }) },
+    blkDropped: () => false,
     window: {},
     placed: [], settleMs: [], renderCalls: 0, lateMids: [], mgRelocN: 0,
     el: (tag, cls, html) => { const e = new FakeEl(tag, cls); if (html != null) e._text = String(html); return e; },
@@ -1507,6 +1500,7 @@ test("fmtBytes / fileExtLabel：下载前卡片显示体积和类型", () => {
 function makeNotifCtx(opts) {
   opts = opts || {};
   const notes = [];
+  const JUMPS = [];
   function FakeNotification(title, options) {
     this.title = title;
     this.options = options;
@@ -1525,7 +1519,11 @@ function makeNotifCtx(opts) {
     },
     groupById: (gid) => ({ name: "测试群", gid: Number(gid) }),
     previewText: (m) => m.text || "",
+    blkDropped: opts.blkDropped || (() => false),
     selectGroup: () => {},
+    notifyJumpTo: (gid, mid) => { JUMPS.push([gid, mid]); },
+    JUMPS,
+    window: { focus: () => { JUMPS.push(["focus"]); } },
     Notification: FakeNotification,
     NOTES: notes,
   });
@@ -1667,6 +1665,357 @@ test("notifyNew：总开关关闭 / 全部消息模式下自己与系统不弹",
   c.notifyNew([{ mid: 4, sender_id: 2, sender_name: "群友", text: "普通消息" }], 1);
   assert.strictEqual(c.NOTES.length, 1);
   assert.strictEqual(c.NOTES[0].title, "测试群 · 群友");
+});
+
+test("notifyNew：黑名单「完全不显示」的人不弹通知", () => {
+  const c = makeNotifCtx({ blkDropped: (m) => Number(m.sender_id) === 7 });
+  c.S.notif = true;
+  c.notifyNew([{ mid: 1, sender_id: 7, sender_name: "屏蔽", text: "不该提醒" }], 1);
+  assert.strictEqual(c.NOTES.length, 0);
+  c.notifyNew([{ mid: 2, sender_id: 8, sender_name: "保留", text: "正常提醒" }], 1);
+  assert.strictEqual(c.NOTES.length, 1);
+  assert.strictEqual(c.NOTES[0].options.tag, "1:2");
+});
+
+test("notifyNew：点击通知带上该条 mid，走通知定位（不再只切群）", () => {
+  const c = makeNotifCtx();
+  c.S.notif = true;
+  c.notifyNew([{ mid: 42, sender_id: 2, sender_name: "群友", text: "点我" }], 7);
+  assert.strictEqual(c.NOTES.length, 1);
+  assert.strictEqual(typeof c.NOTES[0].onclick, "function");
+  c.NOTES[0].onclick();
+  assert.deepStrictEqual(c.JUMPS, [["focus"], [7, 42]]);
+});
+
+// ── 通知点击定位：就地 / 合并视图 / 切群 / 上下文兜底 ──────────
+function makeNotifyJumpCtx(opts) {
+  opts = opts || {};
+  const calls = { select: [], reveal: [], context: [] };
+  const present = new Set((opts.present || []).map(String));
+  const ctx = vm.createContext({
+    S: {
+      merge: !!opts.merge,
+      mode: opts.mode || "live",
+      loading: !!opts.loading,
+      current: opts.current == null ? null : Number(opts.current),
+      mergeGids: (opts.mergeGids || []).map(Number),
+    },
+    jumpPending: !!opts.jumpPending,
+    pillNode: (mid) => (present.has(String(mid)) ? { dataset: { mid: String(mid) } } : null),
+    revealNotifyTarget: (mid) => {
+      if (!present.has(String(mid))) return false;
+      calls.reveal.push(String(mid));
+      return true;
+    },
+    selectGroup: async (g, o) => { calls.select.push([Number(g), o && o.revealMid != null ? String(o.revealMid) : null]); },
+    contextJump: async (g, mid) => { calls.context.push([Number(g), String(mid)]); },
+  });
+  vm.runInContext(extract("notifyJumpTo"), ctx);
+  return { ctx, calls };
+}
+
+test("notifyJumpTo：已在该群实时视图 → 就地定位，不重新加载", async () => {
+  const c = makeNotifyJumpCtx({ current: 1, present: [42] });
+  await c.ctx.notifyJumpTo(1, 42);
+  assert.deepStrictEqual(c.calls.reveal, ["42"]);
+  assert.deepStrictEqual(c.calls.select, []);
+  assert.deepStrictEqual(c.calls.context, []);
+});
+
+test("notifyJumpTo：合并时间线里点合并范围内的群 → 留在合并视图定位", async () => {
+  const c = makeNotifyJumpCtx({ merge: true, mergeGids: [1, 2], current: 1, present: [42] });
+  await c.ctx.notifyJumpTo(2, 42);
+  assert.deepStrictEqual(c.calls.reveal, ["42"]);
+  assert.deepStrictEqual(c.calls.select, []);
+  assert.deepStrictEqual(c.calls.context, []);
+});
+
+test("notifyJumpTo：合并视图里点范围外的群 → 切到该群", async () => {
+  const c = makeNotifyJumpCtx({ merge: true, mergeGids: [1, 2], current: 1, present: [42] });
+  await c.ctx.notifyJumpTo(3, 42);
+  assert.deepStrictEqual(c.calls.reveal, []);
+  assert.deepStrictEqual(c.calls.select, [[3, "42"]]);
+  assert.deepStrictEqual(c.calls.context, []);
+});
+
+test("notifyJumpTo：群不是当前群 → 切群时按 revealMid 定位，不走第一条未读", async () => {
+  const c = makeNotifyJumpCtx({ current: 1, present: [42] });
+  await c.ctx.notifyJumpTo(2, 42);
+  assert.deepStrictEqual(c.calls.select, [[2, "42"]]);
+  assert.deepStrictEqual(c.calls.context, []);
+});
+
+test("notifyJumpTo：目标不在已加载窗口 → 上下文兜底；参数坏值不动视图", async () => {
+  const c = makeNotifyJumpCtx({ current: 1, present: [] });
+  await c.ctx.notifyJumpTo(1, 42);
+  assert.deepStrictEqual(c.calls.reveal, []);
+  assert.deepStrictEqual(c.calls.context, [[1, "42"]]);
+  await c.ctx.notifyJumpTo(0, 42);
+  await c.ctx.notifyJumpTo(1, "");
+  assert.deepStrictEqual(c.calls.context, [[1, "42"]]);
+  assert.deepStrictEqual(c.calls.select, []);
+});
+
+// ── 群聊消息黑名单（按群）────────────────────────────────
+function makeBlkCtx(rules) {
+  const ctx = vm.createContext({
+    S: { blacklist: rules || {} },
+    BLK_IDX: new Map(),
+  });
+  ["blkNormalize", "blkRuleFor", "blkInvalidate", "blkIndexFor"]
+    .forEach((n) => vm.runInContext(extract(n), ctx));
+  return ctx;
+}
+
+test("黑名单：归一化（默认打码、支持完全不显示、去重、丢掉坏 id）", () => {
+  const c = makeBlkCtx();
+  assert.strictEqual(JSON.stringify(c.blkNormalize(null)), '{"mode":"blur","ids":[]}');
+  assert.strictEqual(c.blkNormalize({ mode: "hide", ids: [] }).mode, "hide");
+  assert.strictEqual(c.blkNormalize({ mode: "drop", ids: [] }).mode, "drop");
+  assert.strictEqual(c.blkNormalize({ mode: "xxx" }).mode, "blur");
+  const r = c.blkNormalize({ ids: [{ id: 7, name: "张三" }, { id: 7, name: "张三" }, 8, 0, -1, "x", { id: "9" }] });
+  assert.strictEqual(JSON.stringify(r.ids), JSON.stringify([{ id: 7, name: "张三" }, { id: 8, name: "" }, { id: 9, name: "" }]));
+});
+
+test("黑名单：按 gid 取规则（字符串 key），默认 blur", () => {
+  const c = makeBlkCtx({ "111": { mode: "hide", ids: [{ id: 7, name: "张三" }] } });
+  const r = c.blkRuleFor(111);
+  assert.strictEqual(r.mode, "hide");
+  assert.strictEqual(r.ids.length, 1);
+  assert.strictEqual(r.ids[0].id, 7);
+  assert.strictEqual(JSON.stringify(c.blkRuleFor(222)), '{"mode":"blur","ids":[]}');
+});
+
+test("黑名单：渲染索引按群缓存，保存后 invalidate 才刷新", () => {
+  const c = makeBlkCtx({ "111": { mode: "blur", ids: [7, 8] } });
+  assert.strictEqual(c.blkIndexFor(111).set.has(7), true);
+  assert.strictEqual(c.blkIndexFor(111).set.has(8), true);
+  assert.strictEqual(c.blkIndexFor(111).set.has(9), false);
+  c.S.blacklist = { "111": { mode: "hide", ids: [9] } };
+  assert.strictEqual(c.blkIndexFor(111).mode, "blur");        // 未失效：仍是旧快照
+  c.blkInvalidate();
+  const fresh = c.blkIndexFor(111);
+  assert.strictEqual(fresh.mode, "hide");
+  assert.deepStrictEqual([...fresh.set], [9]);
+});
+
+test("黑名单：完全不显示只命中名单成员，系统胶囊豁免、其他群不串", () => {
+  const ctx = vm.createContext({
+    S: { blacklist: { "111": { mode: "drop", ids: [7] } } },
+    BLK_IDX: new Map(), SC_STATIC: false,
+  });
+  ["blkNormalize", "blkInvalidate", "blkIndexFor", "blkDropped"]
+    .forEach((n) => vm.runInContext(extract(n), ctx));
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "normal" }), true);
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 8, kind: "normal" }), false);
+  assert.strictEqual(ctx.blkDropped({ gid: 222, sender_id: 7, kind: "normal" }), false);
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "system" }), false);
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "recall" }), false);
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "redpacket" }), false);
+  ctx.SC_STATIC = true;
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "normal" }), false, "分享卡片不套用");
+});
+
+// ── @ 联想 / 主页链接 / 表态辅助 ─────────────────────────
+test("mnFilter：加载完成员后 active 回到第一项（Enter 才能选人）", () => {
+  const MN = { active: -1, items: [], members: [{ name: "阿明" }, { name: "小林" }], q: "" };
+  const ctx = vm.createContext({ MN, String });
+  vm.runInContext(extract("mnFilter"), ctx);
+  ctx.mnFilter();
+  assert.strictEqual(MN.items.length, 2);
+  assert.strictEqual(MN.active, 0);
+});
+
+test("mnTokenAt：只在 @ 后面（行首/空白后）触发，按片段过滤", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("mnTokenAt"), ctx);
+  assert.strictEqual(JSON.stringify(ctx.mnTokenAt("你好 @张", 6)), '{"start":3,"q":"张"}');
+  assert.strictEqual(JSON.stringify(ctx.mnTokenAt("@张", 2)), '{"start":0,"q":"张"}');
+  assert.strictEqual(ctx.mnTokenAt("abc@张", 5), null, "紧贴字母的 @ 不触发");
+  assert.strictEqual(ctx.mnTokenAt("你好 @张 三", 8), null, "空格后带别的字不触发");
+  assert.strictEqual(JSON.stringify(ctx.mnTokenAt("你好 @", 4)), '{"start":3,"q":""}');
+  assert.strictEqual(ctx.mnTokenAt("", 0), null);
+});
+
+test("weiboProfileUid：只认单个数字 uid 的主页，博文/昵称主页不认", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("weiboProfileUid"), ctx);
+  const f = ctx.weiboProfileUid;
+  assert.strictEqual(f("https://weibo.com/u/1401527553"), "1401527553");
+  assert.strictEqual(f("https://weibo.com/1401527553?is_all=1"), "1401527553");
+  assert.strictEqual(f("https://m.weibo.cn/u/1401527553"), "1401527553");
+  assert.strictEqual(f("https://weibo.com/1401527553/AbCdEfGhi"), "");
+  assert.strictEqual(f("https://weibo.com/n/someone"), "");
+  assert.strictEqual(f("https://example.com/u/1401527553"), "");
+  assert.strictEqual(f(""), "");
+});
+
+test("pcCount：粉丝/微博数按万/亿缩写", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("pcCount"), ctx);
+  assert.strictEqual(ctx.pcCount(0), "0");
+  assert.strictEqual(ctx.pcCount(9999), "9999");
+  assert.strictEqual(ctx.pcCount(10000), "1万");
+  assert.strictEqual(ctx.pcCount(1234436), "123.4万");
+  assert.strictEqual(ctx.pcCount(100000000), "1亿");
+});
+
+test("表态 chip：本会话点过的项带 sel（再点即取消）", () => {
+  const ctx = vm.createContext({
+    S: { emoji: {}, attMine: new Map() },
+    esc: (s) => String(s == null ? "" : s),
+  });
+  ["attKey", "attMineHas", "attChipHtml"].forEach((n) => vm.runInContext(extract(n), ctx));
+  const a = { name: "哈哈", count: 1, selected: 0 };
+  assert.ok(!ctx.attChipHtml(a, 1, "9").includes(" sel"));
+  ctx.S.attMine.set("1:9", new Set(["哈哈"]));
+  assert.ok(ctx.attChipHtml(a, 1, "9").includes("att-chip sel"));
+  assert.ok(ctx.attChipHtml(a, 2, "9").indexOf(" sel") < 0, "别的消息不受影响");
+});
+
+// ── 粘贴附件：确认期间切群不能误发 ───────────────────────
+function makePasteCtx() {
+  const state = { gid: 111, view: 1 };
+  const calls = [];
+  const S = { merge: false, mergeGids: [111, 222] };
+  const ctx = vm.createContext({
+    S,
+    cpTargetGid: () => state.gid,
+    groupById: (gid) => ({ name: "群" + gid }),
+    cpQueueFiles: (files, kind) => calls.push(["queue", files[0] && files[0].name, kind]),
+    toast: (m, ms) => calls.push(["toast", m, ms]),
+    cpConfirmPaste: () => Promise.resolve(true),
+  });
+  ["cpPasteTarget", "cpPasteCheck", "cpPasteRun"].forEach((n) => vm.runInContext(extract(n), ctx));
+  return { ctx, calls, state, S };
+}
+
+test("粘贴确认：正常确认只入队一次，目标群名带上", async () => {
+  const { ctx, calls } = makePasteCtx();
+  const seen = [];
+  ctx.cpConfirmPaste = (files, target) => {
+    seen.push([files[0].name, target.gid, target.name]);
+    return Promise.resolve(true);
+  };
+  const target = ctx.cpPasteTarget();
+  assert.strictEqual(target.gid, 111);
+  assert.strictEqual(target.name, "群111");
+  assert.strictEqual(target.snap.gid, 111);
+  assert.strictEqual(target.snap.merge, false);
+  assert.strictEqual(target.snap.gids, "111,222");
+  const ok = await ctx.cpPasteRun([{ name: "a.png" }], target);
+  assert.strictEqual(ok, true);
+  assert.deepStrictEqual(seen, [["a.png", 111, "群111"]]);
+  assert.deepStrictEqual(calls, [["queue", "a.png", ""]]);
+});
+
+test("粘贴确认：取消后不入队", async () => {
+  const { ctx, calls } = makePasteCtx();
+  ctx.cpConfirmPaste = () => Promise.resolve(false);
+  const ok = await ctx.cpPasteRun([{ name: "a.png" }], ctx.cpPasteTarget());
+  assert.strictEqual(ok, false);
+  assert.deepStrictEqual(calls, []);
+});
+
+test("粘贴确认：A 群粘贴后点 B 群通知再确认，两个群都不入队", async () => {
+  const { ctx, calls, state } = makePasteCtx();
+  const target = ctx.cpPasteTarget();      // A 群 111
+  state.gid = 222;                         // 通知跳到 B 群
+  ctx.cpConfirmPaste = () => Promise.resolve(true);
+  const ok = await ctx.cpPasteRun([{ name: "a.png" }], target);
+  assert.strictEqual(ok, false);
+  assert.deepStrictEqual(calls, [["toast", "发送目标已变化，请重新粘贴", 6000]]);
+  assert.ok(!calls.some((x) => x[0] === "queue"), "A/B 群都不能收到附件");
+});
+
+test("粘贴确认：同群跳到旧消息（只变阅读位置）仍可发送", async () => {
+  const { ctx, calls, state } = makePasteCtx();
+  const target = ctx.cpPasteTarget();
+  state.view += 1;                         // readGen/viewGen 变化，但发送目标没变
+  ctx.cpConfirmPaste = () => Promise.resolve(true);
+  const ok = await ctx.cpPasteRun([{ name: "a.png" }], target);
+  assert.strictEqual(ok, true);
+  assert.deepStrictEqual(calls, [["queue", "a.png", ""]]);
+});
+
+test("粘贴确认：切到合并视图/合并范围变化，取消", async () => {
+  const { ctx, calls, S } = makePasteCtx();
+  const target = ctx.cpPasteTarget();
+  S.merge = true;                          // 视图变成合并时间线
+  ctx.cpConfirmPaste = () => Promise.resolve(true);
+  await ctx.cpPasteRun([{ name: "a.png" }], target);
+  assert.ok(!calls.some((x) => x[0] === "queue"));
+  assert.ok(calls.some((x) => x[0] === "toast"));
+});
+
+// ── 发送框按键优先级 ───────────────────────────────────
+function makeKeyCtx() {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("cpKeyAction"), ctx);
+  return ctx;
+}
+
+test("@ 联想按键：Enter/Tab 选人，Ctrl/Cmd+Enter 换行，加载中不发送", () => {
+  const c = makeKeyCtx();
+  const items = [{ id: 1 }, { id: 2 }];
+  const key = (k, opt) => c.cpKeyAction(Object.assign({ key: k }, opt || {}),
+                                        { open: true, items, quote: false });
+  assert.strictEqual(key("Enter"), "mn-pick");
+  assert.strictEqual(key("Tab"), "mn-pick");
+  assert.strictEqual(key("Enter", { ctrlKey: true }), "newline");
+  assert.strictEqual(key("Enter", { metaKey: true }), "newline");
+  assert.strictEqual(key("Enter", { shiftKey: true }), "pass");
+  assert.strictEqual(c.cpKeyAction({ key: "Enter" },
+    { open: true, items: [], quote: false }), "mn-wait");
+  assert.strictEqual(c.cpKeyAction({ key: "Tab" },
+    { open: true, items: [], quote: false }), "pass");
+});
+
+test("@ 联想按键：输入法组字期间方向键/Enter 全部交给输入法", () => {
+  const c = makeKeyCtx();
+  for (const k of ["ArrowDown", "ArrowUp", "Enter", "Escape"]) {
+    assert.strictEqual(c.cpKeyAction({ key: k, isComposing: true },
+      { open: true, items: [{ id: 1 }], quote: true }), "ime");
+    assert.strictEqual(c.cpKeyAction({ key: k, keyCode: 229 },
+      { open: true, items: [{ id: 1 }], quote: true }), "ime");
+  }
+});
+
+test("@ 联想按键：没开联想时 Enter 发送、Ctrl+Enter 换行、Shift+Enter 放行", () => {
+  const c = makeKeyCtx();
+  assert.strictEqual(c.cpKeyAction({ key: "Enter" }, { open: false, items: [] }), "send");
+  assert.strictEqual(c.cpKeyAction({ key: "Enter", ctrlKey: true }, { open: false, items: [] }), "newline");
+  assert.strictEqual(c.cpKeyAction({ key: "Enter", metaKey: true }, { open: false, items: [] }), "newline");
+  assert.strictEqual(c.cpKeyAction({ key: "Enter", shiftKey: true }, { open: false, items: [] }), "pass");
+  assert.strictEqual(c.cpKeyAction({ key: "Escape" }, { open: false, items: [], quote: true }), "quote-close");
+});
+
+test("@ 联想连续按键：Ctrl+Enter 换行后旧候选关闭，紧接着 Enter 走发送", () => {
+  const calls = [];
+  const MN = { open: true, active: 0, items: [{ name: "阿明" }] };
+  const ta = {
+    value: "你好 @", selectionStart: 4, selectionEnd: 4,
+    setRangeText(text, s, e) {
+      this.value = this.value.slice(0, s) + text + this.value.slice(e);
+      this.selectionStart = this.selectionEnd = s + text.length;
+    },
+  };
+  const ctx = vm.createContext({
+    MN,
+    ta,
+    mnClose: () => { MN.open = false; calls.push("mn-close"); },
+    cpResize: () => {}, cpSyncSendBtn: () => {},
+  });
+  ["cpKeyAction", "cpInsertNewline"].forEach((n) => vm.runInContext(extract(n), ctx));
+
+  assert.strictEqual(ctx.cpKeyAction({ key: "Enter", ctrlKey: true },
+    { open: MN.open, items: MN.items }), "newline");
+  ctx.cpInsertNewline(ta);
+  assert.strictEqual(ta.value, "你好 @\n", "换行必须保留");
+  assert.strictEqual(MN.open, false, "换行后旧联想应关闭");
+  assert.deepStrictEqual(calls, ["mn-close"]);
+  assert.strictEqual(ctx.cpKeyAction({ key: "Enter" },
+    { open: MN.open, items: MN.items }), "send", "下一次 Enter 应走发送，而不是选旧候选");
 });
 
 (async () => {
