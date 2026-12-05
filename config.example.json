@@ -12,7 +12,7 @@
   "catchup_mode": "on_anomaly",
   "read_state_db": "",
   "download_media": true,
-  "send_enabled": false,
+  "send_enabled": true,
   "open_browser": true,
   "tls_verify": true,
   "ai": {

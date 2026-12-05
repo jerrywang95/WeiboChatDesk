@@ -52,6 +52,153 @@ def _rid(n: int = 12) -> str:
     return "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(n))
 
 
+# ── 表态更新推送（只认仓库既有的 attitude_update schema）────────
+#
+# 证据只有仓库里已有的字段：sub_type=9999、info.type="attitude_update"、
+# info.data.{mid,attitudes,users}（见 weibo_im/parser.py:extract_attitude_data）。
+# 没有观察到官方的新帧，因此这里不猜任何新协议：
+#   * 只有上述标记齐全才当作表态事件；
+#   * 缺少 attitudes / 类型不对 / ID 冲突 / 条目畸形 → 整条拒绝，绝不按“空列表”清空；
+#   * 空列表是唯一明确的“清除”语义；
+#   * mid 全程按字符串处理（JSON 大整数在 Python 里精确，转 float 会丢精度）。
+_BAD_ID = object()
+
+
+def _id_text(v) -> str | object | None:
+    """ID → 十进制字符串；None/空串=未提供，_BAD_ID=存在但畸形。"""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return _BAD_ID
+    if isinstance(v, int):
+        return str(v) if v > 0 else _BAD_ID
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return None
+        if s.isascii() and s.isdigit() and s.strip("0"):
+            return s
+    return _BAD_ID
+
+
+def _gid_int(v) -> int | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, int):
+        return v if v > 0 else None
+    if isinstance(v, str):
+        s = v.strip()
+        if s and s.isascii() and s.isdigit():
+            try:
+                n = int(s)
+            except ValueError:
+                return None
+            return n if n > 0 else None
+    return None
+
+
+def _is_attitude_subtype(v) -> bool:
+    return (isinstance(v, int) and not isinstance(v, bool) and v == 9999) or v == "9999"
+
+
+def _normalize_attitudes(alist) -> list[dict] | None:
+    """表态列表 → [{'name','count'}]；任何一条畸形都返回 None（整条事件拒绝）。"""
+    if not isinstance(alist, list):
+        return None
+    out: list[dict] = []
+    for it in alist:
+        if isinstance(it, str):
+            name = it.strip()
+            if not name:
+                return None
+            out.append({"name": name, "count": 0})
+            continue
+        if not isinstance(it, dict):
+            return None
+        name = it.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        c = it.get("count", 0)
+        if c is None:
+            c = 0
+        if isinstance(c, bool):
+            return None
+        if isinstance(c, str):
+            cs = c.strip()
+            if not (cs and cs.isascii() and cs.isdigit()):
+                return None
+            try:
+                c = int(cs)
+            except ValueError:
+                return None
+        if not isinstance(c, int) or c < 0:
+            return None
+        out.append({"name": name.strip(), "count": int(c)})
+    return out
+
+
+def parse_attitude_push(data: dict) -> dict | None:
+    """校验并提取一条既有 schema 的表态更新；不满足则返回 None。
+
+    返回 {'gid': int, 'mid': str, 'attitudes': list, 'users': dict}。
+    注意：这里接受 nested data.mid，也兼容外层 info.mid / info.id；多处同时存在
+    给出同一个 ID 才通过，互相冲突则拒绝。
+    """
+    if not isinstance(data, dict):
+        return None
+    if data.get("type") != "groupchat":
+        return None
+    if not _is_attitude_subtype(data.get("sub_type")):
+        return None
+    info = data.get("info")
+    if not isinstance(info, dict):
+        return None
+    # 仓库既有事件用 info.type 显式标识；未知/缺失标记一律不当表态处理
+    if info.get("type") != "attitude_update":
+        return None
+    d = info.get("data")
+    if d is None:
+        d = {}
+    if not isinstance(d, dict):
+        return None
+    # 旧处理器也支持 info.attitudes；只在内层未提供键时回退。
+    # 明确的内层 [] 或畸形数据不能被外层旧值掩盖。
+    if "attitudes" in d:
+        src = d
+    elif "attitudes" in info:
+        src = info
+    else:
+        return None
+
+    gid = _gid_int(info.get("gid"))
+    if gid is None:
+        return None
+    if "gid" in d and d.get("gid") is not None and d.get("gid") != "":
+        gid2 = _gid_int(d.get("gid"))
+        if gid2 is None or gid2 != gid:
+            return None
+
+    mids: list[str] = []
+    for v in (d.get("mid"), info.get("mid"), info.get("id")):
+        t = _id_text(v)
+        if t is _BAD_ID:
+            return None
+        if t is not None:
+            mids.append(t)          # type: ignore[arg-type]
+    if not mids or any(m != mids[0] for m in mids[1:]):
+        return None
+
+    attitudes = _normalize_attitudes(src.get("attitudes"))
+    if attitudes is None:
+        return None
+    users = src.get("users", {})
+    if users is None:
+        users = {}
+    if not isinstance(users, dict):
+        return None
+    return {"gid": gid, "mid": mids[0], "attitudes": attitudes, "users": users}
+
+
 class LiveClient(threading.Thread):
     def __init__(self, cfg: dict, pipeline, on_events=None):
         super().__init__(daemon=True, name="weibo-cometd")
@@ -317,31 +464,41 @@ class LiveClient(threading.Thread):
 
     # ── 推送处理 ──────────────────────────────────────────
 
-    def _on_attitude_push(self, gid: int, info: dict):
-        """表态更新推送 → 广播给浏览器（不入库；展示层以内存覆盖为准）。"""
+    def _on_attitude_push(self, upd: dict):
+        """一条已校验的表态更新：先写库（只更新已存在的消息），成功后再广播。
+
+        不新建消息行；目标消息不在库里时直接放弃（安全最小方案，绝不伪造消息）。
+        写库失败也不广播，避免界面显示一份刷新后就消失的状态。
+        """
+        gid = int(upd["gid"])
+        mid = str(upd["mid"])
+        attitudes = upd["attitudes"]
+        apply = getattr(self.pipeline, "apply_attitude_update", None)
+        if not callable(apply):
+            log.warning("表态更新未入库：Pipeline 不支持 apply_attitude_update (gid=%s mid=%s)",
+                        gid, mid)
+            return
         try:
-            mid = str(info.get("mid") or info.get("id") or "")
-            src = info.get("data") if isinstance(info.get("data"), dict) else info
-            alist = src.get("attitudes") or info.get("attitudes") or []
-            attitudes = []
-            for it in (alist if isinstance(alist, list) else []):
-                if isinstance(it, dict) and it.get("name"):
-                    attitudes.append({"name": str(it["name"]), "count": int(it.get("count") or 0)})
-                elif isinstance(it, str) and it.strip():
-                    attitudes.append({"name": it.strip(), "count": 0})
-            if not mid:
-                return
-            log.info("attitude update gid=%s mid=%s (%d 项)", gid, mid, len(attitudes))
-            self.on_events([{"type": "attitude", "gid": gid, "mid": mid, "attitudes": attitudes}])
+            res = apply(gid, mid, attitudes, users=upd.get("users") or {})
         except Exception as e:
-            log.debug("attitude push parse: %s", e)
+            log.warning("表态更新写库异常 gid=%s mid=%s: %s", gid, mid, e)
+            return
+        if not isinstance(res, dict) or not res.get("ok"):
+            log.info("表态更新未保存 gid=%s mid=%s：%s", gid, mid,
+                     (res or {}).get("reason") if isinstance(res, dict) else "unknown")
+            return
+        log.info("attitude update gid=%s mid=%s (%d 项)", gid, mid, len(attitudes))
+        self.on_events([{"type": "attitude", "gid": gid, "mid": mid,
+                         "attitudes": attitudes}])
 
     def _on_push(self, data: dict):
         if not isinstance(data, dict):
             return
         if data.get("type") != "groupchat":
             return
-        info = data.get("info") or {}
+        info = data.get("info")
+        if not isinstance(info, dict):
+            return
         try:
             gid = int(info.get("gid") or 0)
         except (TypeError, ValueError):
@@ -350,9 +507,14 @@ class LiveClient(threading.Thread):
             return
         with self._lock:
             self._status["last_push_at"] = int(time.time() * 1000)
-        # 表态更新推送（sub_type=9999, info.type=attitude_update）：不是消息，单独处理
-        if int(data.get("sub_type") or 0) == 9999:
-            self._on_attitude_push(gid, info)
+        # 表态更新推送（sub_type=9999）：不是消息，走专用校验/落库/广播路径。
+        # 未知 9999 变体（如 info.type 缺失/不同）只记录并丢弃，绝不按“清空表态”处理。
+        if _is_attitude_subtype(data.get("sub_type")):
+            upd = parse_attitude_push(data)
+            if upd is None:
+                log.warning("忽略无法识别的 attitude_update 推送 gid=%s", gid)
+                return
+            self._on_attitude_push(upd)
             return
         try:
             new = self.pipeline.handle_raw([data], default_gid=gid)

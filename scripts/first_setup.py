@@ -15,15 +15,21 @@ from __future__ import annotations
 
 import getpass
 import json
-import os
 import sys
-import tempfile
-import time
 import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+# 共享实现：首次向导和网页「监控群设置」使用同一套请求边界 / 原子写入，
+# 协议与安全边界只维护一份。
+from backend.config_store import atomic_write_json as _atomic_write_json
+from backend.weibo_groups import (
+    _api_get_json,
+    fetch_joined_groups,
+    validate_cookie,
+)
 
 # 让向导的中文在 chcp 65001 控制台（setup.bat 设置）下正常显示
 for _stream in (sys.stdout, sys.stderr):
@@ -31,10 +37,6 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-API = "https://api.weibo.com"
-API_HOST = "api.weibo.com"
 
 EXIT_OK = 0
 EXIT_INCOMPLETE = 1
@@ -124,26 +126,8 @@ def _base_config(root: Path) -> dict:
     cfg.setdefault("host", "127.0.0.1")
     cfg.setdefault("port", 8766)
     cfg.setdefault("watched_gids", [])
-    cfg.setdefault("send_enabled", False)
+    cfg.setdefault("send_enabled", True)
     return cfg
-
-
-def _atomic_write_json(path: Path, data: dict) -> None:
-    """同目录临时文件 + os.replace：失败不会留下半截配置。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except Exception:
-            pass
-        raise
 
 
 # ── 凭证读取（外置 cookie 优先，与正式启动一致）─────────────────
@@ -202,87 +186,9 @@ def _current_cookie(cfg: dict, root: Path) -> tuple[str, str]:
     return "", ""
 
 
-# ── 微博接口（只访问 api.weibo.com，不跟随重定向）───────────────
-
-
-def _session():
-    import requests
-    s = requests.Session()
-    # 不在 Session 上放 Cookie：每次请求显式只发给 api.weibo.com；
-    # 也不允许重定向，避免凭证被带到其他站点。
-    s.headers.update({"User-Agent": UA, "Referer": "https://api.weibo.com/chat"})
-    return s
-
-
-def _api_get_json(sess, path: str, cookie: str, params: dict | None = None) -> dict:
-    from urllib.parse import urlparse
-    url = API + path
-    if urlparse(url).hostname != API_HOST:
-        raise RuntimeError("内部错误：拒绝向非微博接口发送凭证")
-    try:
-        r = sess.get(url, params=params or {},
-                     headers={"Cookie": cookie},
-                     timeout=20, allow_redirects=False, verify=True)
-    except Exception as e:
-        raise RuntimeError(f"网络请求失败（{type(e).__name__}），请检查网络/代理后重试")
-    if 300 <= r.status_code < 400:
-        raise RuntimeError("接口返回了重定向，已中止（不会把 Cookie 转发到其他站点）")
-    if r.status_code != 200:
-        raise RuntimeError(f"微博接口返回 HTTP {r.status_code}，请稍后重试")
-    try:
-        data = r.json()
-    except Exception:
-        raise RuntimeError("微博接口返回的不是有效 JSON（可能被网络代理拦截），请稍后重试")
-    if not isinstance(data, dict):
-        raise RuntimeError("微博接口返回格式异常，请稍后重试")
-    return data
-
-
-def validate_cookie(cookie: str) -> tuple[str, str]:
-    """返回 (uid, 昵称)；失败抛 RuntimeError（不含完整响应报文）。"""
-    sess = _session()
-    d = _api_get_json(sess, "/webim/query_primary_info.json", cookie,
-                      {"source": "209678993", "t": int(time.time() * 1000)})
-    code = d.get("error_code")
-    if code == 21301:
-        raise RuntimeError("Cookie 已失效（未登录，error 21301），请重新复制")
-    if code:
-        raise RuntimeError(f"微博接口返回错误（error_code={code}），请重新复制 Cookie")
-    prof = d.get("profile") or {}
-    uid = str(prof.get("id") or "") if isinstance(prof, dict) else ""
-    if not uid:
-        raise RuntimeError("接口没有返回账号信息：Cookie 可能不完整或已失效")
-    return uid, str(prof.get("screen_name") or "")
-
-
-def fetch_joined_groups(cookie: str) -> list[dict]:
-    """拉取「已加入的群」，按群号去重。失败抛 RuntimeError。"""
-    sess = _session()
-    d = _api_get_json(sess, "/webim/groupchat/query_join_groups.json", cookie,
-                      {"source": "209678993"})
-    code = d.get("error_code")
-    if code == 21301:
-        raise RuntimeError("Cookie 已失效（未登录，error 21301），请重新复制")
-    if code:
-        raise RuntimeError(f"拉取群列表失败（error_code={code}），请稍后重试")
-    raw = d.get("join_groups")
-    if raw is None:
-        raise RuntimeError("接口没有返回群列表：Cookie 可能已失效，请重试")
-    if not isinstance(raw, list):
-        raise RuntimeError("群列表返回格式异常，请稍后重试")
-    out, seen = [], set()
-    for g in raw:
-        if not isinstance(g, dict):
-            continue
-        try:
-            gid = int(g.get("id") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not gid or gid in seen:
-            continue
-        seen.add(gid)
-        out.append(g)
-    return out
+# ── 微博接口（共享实现：backend/weibo_groups.py）────────────────
+# _api_get_json / validate_cookie / fetch_joined_groups 在文件顶部导入；
+# 它们只访问 api.weibo.com、不跟随重定向，并由调用方显式开启 TLS 校验。
 
 
 # ── 步骤 ─────────────────────────────────────────────────────
@@ -533,9 +439,9 @@ def main(root=None) -> int:
     if len(want) >= 2:
         print("  · 已选多个群：群列表顶部有「合并时间线」入口，共用一条时间轴（选两个群时为左右双栏）")
     if not saved.get("send_enabled"):
-        print("  · 发送消息默认关闭；想在本工具里真实发送，把 config.json 的")
-        print("     send_enabled 改成 true 再重启（用你自己账号发送，请谨慎）。")
-    print("  想先不登录看看界面：双击 demo.bat（Windows）或 demo.command（macOS），查看独立示例数据。")
+        print("  6. 发送消息已关闭（send_enabled=false）：输入栏不会出现，发送接口也会拒收；")
+        print("     想恢复就把它改回 true 再重启（用你自己账号发送，请谨慎）。")
+    print("  想先不登录看看界面：双击 demo.bat（Windows）或 demo.command（macOS），查看示例数据，不碰真实账号/数据。")
     _hr()
     return EXIT_OK
 

@@ -727,6 +727,58 @@ class Pipeline:
                 "failed": failed, "parse_failed": len(parse_errors),
                 "parse_errors": parse_errors, "errors": errors}
 
+    def apply_attitude_update(self, gid: int, mid: str, attitudes: list[dict],
+                              users: dict | None = None) -> dict:
+        """把实时表态更新写进**已存在**的消息行（不新建、不参与补抓/未读）。
+
+        只改 messages.attitude_data；raw_json 保留原始归档，给本地实时更新打标，
+        让历史读取区分明确清除与旧归档中缺省的表态字段。
+        UPDATE 带上 gid 条件，避免同 mid 串群错误覆盖。返回
+        {'ok': True, ...} 或 {'ok': False, 'reason': not_found/gid_conflict/db_error/...}。
+        """
+        try:
+            gid_i = int(gid)
+        except (TypeError, ValueError):
+            return {"ok": False, "reason": "invalid_gid"}
+        mid_s = str(mid or "").strip()
+        if gid_i <= 0 or not mid_s or not isinstance(attitudes, list):
+            return {"ok": False, "reason": "invalid"}
+        payload = json.dumps({
+            "_wcd_live_attitude": True,
+            "mid": mid_s,
+            "attitudes": attitudes,
+            "users": users if isinstance(users, dict) else {},
+        }, ensure_ascii=False)
+        conn = None
+        try:
+            conn = self.wdb.get_conn()
+            row = conn.execute(
+                "SELECT gid FROM messages WHERE mid=? LIMIT 1", (mid_s,)).fetchone()
+            if row is None:
+                # 安全最小方案：消息还没落库就放弃，绝不 INSERT 一条只有表态的假消息
+                return {"ok": False, "reason": "not_found"}
+            try:
+                row_gid = int(row[0])
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "gid_unreadable"}
+            if row_gid != gid_i:
+                return {"ok": False, "reason": "gid_conflict"}
+            cur = conn.execute(
+                "UPDATE messages SET attitude_data=? WHERE mid=? AND gid=?",
+                (payload, mid_s, gid_i))
+            conn.commit()
+            if cur.rowcount <= 0:
+                return {"ok": False, "reason": "not_updated"}
+            return {"ok": True, "gid": gid_i, "mid": mid_s}
+        except Exception as e:
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:
+                pass
+            log.warning("apply_attitude_update(mid=%s gid=%s): %s", mid_s, gid_i, e)
+            return {"ok": False, "reason": "db_error", "error": str(e)}
+
     def archive_sent(self, raw: dict, gid: int, mid: str | None = None) -> dict:
         """归档「本工具刚发出去」的消息（复用正常解析/入库/媒体/版本失效/失败处理）。
 

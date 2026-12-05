@@ -118,7 +118,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(code, fs.EXIT_OK, out[-800:])
         cfg = json.loads(self.cfg_path.read_text(encoding="utf-8"))
         self.assertEqual(cfg["watched_gids"], [G1, G2], "选群要按顺序去重")
-        self.assertFalse(cfg.get("send_enabled"), "新装默认关闭真实发送")
+        self.assertTrue(cfg.get("send_enabled"), "新装默认开启真实发送")
         import weibo_im.db as wdb
         wdb.set_db_path(cfg["db_path"] if Path(cfg["db_path"]).is_absolute()
                         else str(self.tmp / cfg["db_path"]))

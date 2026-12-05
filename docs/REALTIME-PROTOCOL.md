@@ -119,7 +119,29 @@ RECV: [{"advice":{"interval":0,"timeout":170000,"reconnect":"retry"},
 | 332 | 协议同步（无内容、高频） | ❌ 跳过 |
 | 333/335/337 | 免打扰/群信息/管理员变更 | ✅ |
 | 499 | 群通知 | ✅ |
-| 9999 | 态度更新 | ❌ 跳过 |
+| 9999 | 表态更新（仅既有 `attitude_update` schema） | 更新已存在消息，不入库为新消息 |
+
+### 表态更新（既有 schema 仿真，非官方新帧观测）
+
+仓库里能确认的字段只有：`sub_type=9999`、`info.type="attitude_update"`、
+`info.data.{mid,attitudes,users}`（`weibo_im/parser.py:extract_attitude_data`）。
+**未观察到官方新增的任何表态帧**，因此实现只按这套既有 schema 做防御性仿真：
+
+- 三处 ID 位置同时兼容：`info.data.mid`（嵌套）、`info.mid`、`info.id`；多处同时
+  出现必须一致，冲突整条拒绝。mid 全程按字符串处理，避免大整数丢精度。
+- `info.data.attitudes` 必须是列表，兼容旧处理器支持的 `info.attitudes`；内层
+  没有该键时才回退，明确内层值（包括 `[]`）不回退。`[]` 是明确的「清除」语义。字段缺失、
+  类型不对、条目畸形（无 name、count 非法）都整条拒绝，**绝不当成清空**。
+- `info.type` 不是 `attitude_update`、或 `sub_type` 不是 9999 的事件不走此路径
+  （未知 subtype 继续按普通消息/跳过规则处理，不触碰表态）。
+- 只 UPDATE 已存在的消息行（`mid+gid` 双条件）；消息未落库时放弃并记日志，
+  不伪造消息行，也不影响消息入库/补抓游标/已读水位。空列表同样会写入
+  `attitude_data`，本工具写入的实时记录带独立标记，历史读取优先该记录，
+  旧归档继续兼容 `raw_json` 与旧表态列；缺少表态列的旧外部库仍可读。
+
+这些规则由 `tests/test_attitude_live.py`（Python）与
+`tests/attitude_live.test.js`（前端数据层）用虚构数据离线验收；没有任何真实账号、
+群、Cookie 或网络请求参与。
 
 ## 页面同款流程对照（参考）
 

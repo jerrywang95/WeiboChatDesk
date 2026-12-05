@@ -1,0 +1,858 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>发送栏样式方案 · WeiboChatDesk</title>
+<style>
+  /* ---------- 基础 ---------- */
+  * { box-sizing: border-box; }
+  :root {
+    --bg: #f6f7f9;
+    --bg-elev: #ffffff;
+    --border: #e7e9ee;
+    --border-strong: #d9dce3;
+    --text: #1f2329;
+    --text-2: #7a828e;
+    --text-3: #9aa1ab;
+    --accent: #fa7d00;
+    --accent-soft: rgba(250, 125, 0, .10);
+    --accent-soft-2: rgba(250, 125, 0, .18);
+    --accent-line: rgba(250, 125, 0, .38);
+    --hover: rgba(16, 24, 40, .04);
+    --hover-strong: rgba(16, 24, 40, .07);
+    --bubble-bg: #ffffff;
+    --bubble-line: rgba(16, 24, 40, .055);
+    --divider: #e9ebf0;
+    --shadow-sm: 0 2px 8px rgba(24, 33, 47, .06);
+    --shadow-menu: 0 16px 40px rgba(24, 33, 47, .16);
+    --danger: #e5533d;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+            "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  }
+  [data-theme="dark"] {
+    --bg: #17181c;
+    --bg-elev: #1f2126;
+    --border: #2a2d33;
+    --border-strong: #353941;
+    --text: #e8eaed;
+    --text-2: #9aa0a8;
+    --text-3: #6f757e;
+    --accent: #ff9a40;
+    --accent-soft: rgba(255, 154, 64, .14);
+    --accent-soft-2: rgba(255, 154, 64, .24);
+    --accent-line: rgba(255, 154, 64, .45);
+    --hover: rgba(255, 255, 255, .045);
+    --hover-strong: rgba(255, 255, 255, .08);
+    --bubble-bg: #24262b;
+    --bubble-line: rgba(255, 255, 255, .05);
+    --divider: #2a2d33;
+    --shadow-sm: 0 2px 10px rgba(0, 0, 0, .35);
+    --shadow-menu: 0 16px 40px rgba(0, 0, 0, .5);
+  }
+  html, body { margin: 0; }
+  body {
+    font-family: var(--font);
+    font-size: 13px;
+    color: var(--text);
+    background: var(--bg);
+    -webkit-font-smoothing: antialiased;
+  }
+  button { font-family: inherit; }
+  .wrap { padding: 22px 22px 44px; }
+
+  /* ---------- 页头 ---------- */
+  .page-head {
+    display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 18px; flex-wrap: wrap;
+    padding-bottom: 16px; margin-bottom: 20px;
+    border-bottom: 1px solid var(--border);
+  }
+  .page-head h1 { margin: 0 0 5px; font-size: 20px; font-weight: 650; letter-spacing: -.2px; }
+  .page-head p { margin: 0; color: var(--text-2); font-size: 12.5px; line-height: 1.65; }
+  .page-head p b { color: var(--text); font-weight: 600; }
+  .controls { display: flex; gap: 14px; flex-wrap: wrap; }
+  .ctl { display: flex; flex-direction: column; gap: 5px; }
+  .ctl-label { font-size: 10.5px; color: var(--text-3); letter-spacing: .3px; }
+  .seg { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--hover-strong); }
+  .seg button {
+    padding: 4px 9px; border: 0; border-radius: 6px; background: transparent;
+    color: var(--text-2); font-size: 11.5px; cursor: pointer; white-space: nowrap;
+  }
+  .seg button.on { background: var(--bg-elev); color: var(--text); font-weight: 600; box-shadow: var(--shadow-sm); }
+
+  /* ---------- 区块 ---------- */
+  .block { margin: 0 0 26px; }
+  .block-head { display: flex; align-items: baseline; gap: 9px; flex-wrap: wrap; margin-bottom: 9px; }
+  .block-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+  .block-head .desc { color: var(--text-2); font-size: 12px; }
+  .tag {
+    padding: 2px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 700;
+    letter-spacing: .4px; background: var(--accent-soft); color: var(--accent);
+  }
+  .tag-now { background: var(--hover-strong); color: var(--text-2); }
+  .tag-rec { background: var(--accent); color: #fff; }
+
+  /* ---------- App 外壳 ---------- */
+  .app {
+    position: relative; z-index: 1;
+    border: 1px solid var(--border); border-radius: 14px;
+    background: var(--bg-elev);
+    box-shadow: 0 2px 12px rgba(24, 33, 47, .05);
+  }
+
+  /* ---------- 聊天区 ---------- */
+  .chat {
+    height: 170px; overflow-y: auto;
+    padding: 12px 16px 14px;
+    background: var(--bg);
+    border-radius: 13px 13px 0 0;
+    scrollbar-width: none;
+  }
+  .chat::-webkit-scrollbar { display: none; }
+  .msg { display: flex; gap: 9px; align-items: flex-start; }
+  .msg + .msg { margin-top: 9px; }
+  .m-av {
+    width: 30px; height: 30px; flex: 0 0 30px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    color: #fff; font-size: 12px; font-weight: 600;
+  }
+  .m-main { min-width: 0; }
+  .m-head { display: flex; align-items: baseline; gap: 7px; margin: 1px 0 3px; }
+  .m-name { font-size: 12.3px; font-weight: 600; color: var(--text-2); }
+  .m-time { font-size: 10.5px; color: var(--text-3); }
+  .m-text {
+    width: fit-content; max-width: 640px;
+    padding: 7px 11px; border-radius: 10px;
+    background: var(--bubble-bg); border: 1px solid var(--bubble-line);
+    font-size: 13.2px; line-height: 1.55; color: var(--text);
+    white-space: pre-wrap; word-break: break-word;
+  }
+
+  /* ---------- 发送栏 ---------- */
+  .composer {
+    position: relative;
+    padding: 10px 18px;
+    background: var(--bg-elev);
+    border-top: 1px solid var(--border);
+    border-radius: 0 0 13px 13px;
+  }
+  .row { display: flex; align-items: flex-end; gap: 7px; }
+  .tools { display: flex; gap: 1px; padding-bottom: 3px; flex: 0 0 auto; }
+  .cp-btn {
+    width: 30px; height: 30px; padding: 0; border: 0; border-radius: 7px;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent; color: var(--text-3); cursor: pointer;
+    transition: background .12s, color .12s;
+  }
+  .cp-btn:hover { background: var(--hover); color: var(--text); }
+  .composer textarea {
+    flex: 1 1 auto; min-width: 0; height: 38px; min-height: 38px;
+    padding: 9px 12px; resize: none; overflow-y: auto;
+    border: 1px solid var(--border-strong); border-radius: 10px;
+    background: var(--bg); color: var(--text);
+    font: inherit; font-size: 13.5px; line-height: 18px; outline: none;
+    transition: border-color .13s, box-shadow .13s;
+  }
+  .composer textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+  .composer textarea::placeholder { color: var(--text-3); }
+
+  .hint-line {
+    margin: 0 0 6px 2px; font-size: 11.5px; line-height: 1.5;
+    color: var(--text-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  body[data-hint="placeholder"] .hint-line { display: none; }
+
+  /* ---------- A：橙色分体 ---------- */
+  .send-split { display: flex; flex: 0 0 auto; height: 38px; border-radius: 10px; overflow: hidden; }
+  .send-go {
+    display: flex; align-items: center; justify-content: center;
+    padding: 0 16px; border: 0; background: var(--accent); color: #fff;
+    font-size: 13.5px; font-weight: 600; cursor: pointer;
+    transition: filter .13s, opacity .13s;
+  }
+  .send-go:hover:not(:disabled) { filter: brightness(1.05); }
+  .send-go:disabled { opacity: .5; cursor: default; filter: none; }
+  .send-tgt {
+    display: flex; align-items: center; gap: 5px;
+    padding: 0 10px; border: 0; border-left: 1px solid var(--accent-line);
+    background: var(--accent-soft); color: var(--text);
+    font-size: 12.5px; font-weight: 600; cursor: pointer;
+    transition: background .13s;
+  }
+  .send-tgt:hover, .send-tgt.on { background: var(--accent-soft-2); }
+  .nm { max-width: 118px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .chev { flex: 0 0 auto; margin-top: 1px; }
+  .send-tgt .chev { color: var(--accent); }
+
+  /* ---------- B：单键成句 ---------- */
+  .send-one {
+    display: flex; flex: 0 0 auto; height: 38px; overflow: hidden;
+    border-radius: 10px; background: var(--accent); color: #fff;
+    transition: opacity .13s;
+  }
+  .send-one.off { opacity: .55; }
+  .one-send {
+    display: flex; align-items: center; gap: 5px;
+    padding: 0 11px 0 15px; border: 0; background: transparent;
+    color: #fff; font-size: 13px; cursor: pointer;
+  }
+  .one-send .one-to { opacity: .8; font-weight: 500; }
+  .one-send .nm { font-weight: 650; max-width: 130px; }
+  .one-chev {
+    width: 27px; border: 0; border-left: 1px solid rgba(255, 255, 255, .32);
+    background: transparent; color: #fff; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+    transition: background .13s;
+  }
+  .one-chev:hover, .one-chev.on { background: rgba(0, 0, 0, .09); }
+  .one-chev:disabled { cursor: default; }
+  .one-chev .chev { color: #fff; }
+
+  /* ---------- C：素色分体 ---------- */
+  .send-quiet {
+    display: flex; flex: 0 0 auto; height: 38px; overflow: hidden;
+    border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-elev);
+  }
+  .q-go {
+    display: flex; align-items: center; justify-content: center;
+    padding: 0 15px; border: 0; background: var(--accent); color: #fff;
+    font-size: 13.5px; font-weight: 600; cursor: pointer;
+    transition: filter .13s, opacity .13s;
+  }
+  .q-go:hover:not(:disabled) { filter: brightness(1.05); }
+  .q-go:disabled { opacity: .5; cursor: default; filter: none; }
+  .q-tgt {
+    display: flex; align-items: center; gap: 5px;
+    padding: 0 10px; border: 0; border-left: 1px solid var(--border);
+    background: transparent; color: var(--text-2);
+    font-size: 12.5px; font-weight: 600; cursor: pointer;
+    transition: background .13s, color .13s;
+  }
+  .q-tgt:hover, .q-tgt.on { background: var(--hover); color: var(--text); }
+  .q-tgt .chev { color: var(--text-3); }
+
+  /* ---------- 选群菜单 ---------- */
+  .menu {
+    position: absolute; right: 18px; bottom: calc(100% + 6px); z-index: 60;
+    width: 252px; padding: 6px;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: var(--shadow-menu);
+    opacity: 0; transform: translateY(5px) scale(.985); transform-origin: bottom right;
+    pointer-events: none;
+    transition: opacity .14s ease, transform .14s ease;
+  }
+  .menu.open { opacity: 1; transform: none; pointer-events: auto; }
+  .menu-list { max-height: 208px; overflow-y: auto; }
+  .menu-list::-webkit-scrollbar { width: 8px; }
+  .menu-list::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 4px; border: 2px solid var(--bg-elev); }
+  .mi {
+    display: flex; align-items: center; gap: 9px; width: 100%;
+    padding: 6px 8px; border: 0; border-radius: 8px; background: transparent;
+    color: var(--text); font-size: 12.8px; text-align: left; cursor: pointer;
+  }
+  .mi:hover { background: var(--hover); }
+  .mi.sel { background: var(--accent-soft); }
+  .mi-av {
+    width: 22px; height: 22px; flex: 0 0 22px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    color: #fff; font-size: 10.5px; font-weight: 600;
+  }
+  .mi-nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mi-check { flex: 0 0 auto; color: var(--accent); opacity: 0; display: flex; }
+  .mi.sel .mi-check { opacity: 1; }
+  .menu-foot {
+    margin: 5px 4px 0; padding: 7px 5px 2px;
+    border-top: 1px solid var(--divider);
+    font-size: 10.8px; line-height: 1.5; color: var(--text-3);
+  }
+
+  /* ---------- 发送反馈 ---------- */
+  .toast {
+    position: absolute; right: 18px; bottom: calc(100% + 8px); z-index: 55;
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 11px; border-radius: 8px;
+    background: rgba(31, 35, 41, .88); color: #fff;
+    font-size: 11.8px; white-space: nowrap;
+    opacity: 0; transform: translateY(4px); pointer-events: none;
+    transition: opacity .16s, transform .16s;
+  }
+  [data-theme="dark"] .toast { background: rgba(0, 0, 0, .82); }
+  .toast.show { opacity: 1; transform: none; }
+
+  /* ---------- 现状 ---------- */
+  .cp-meta {
+    display: flex; align-items: center; gap: 10px;
+    margin: 0 0 4px; font-size: 11.5px; color: var(--text-3);
+  }
+  .cp-target { display: flex; align-items: center; gap: 7px; font-size: 12px; }
+  .cp-target select {
+    max-width: 300px; min-width: 96px; padding: 3px 7px;
+    border: 1px solid var(--border-strong); border-radius: 7px;
+    background: var(--bg); color: var(--text);
+    font: inherit; font-size: 12.5px; cursor: pointer;
+  }
+  .cp-hint { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .fake-ta {
+    flex: 1 1 auto; min-width: 0; height: 38px;
+    display: flex; align-items: center;
+    padding: 0 12px; border: 1px solid var(--border-strong); border-radius: 10px;
+    background: var(--bg); color: var(--text-3); font-size: 13.5px;
+  }
+  .cp-send {
+    height: 38px; padding: 0 18px; border: 0; border-radius: 10px;
+    background: var(--accent); color: #fff; font-size: 13.5px; font-weight: 600;
+    opacity: .5; cursor: default;
+  }
+  .num {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 14px; height: 14px; flex: 0 0 14px; margin-right: 5px;
+    border-radius: 50%; background: var(--danger); color: #fff;
+    font-size: 9px; font-weight: 700; vertical-align: -2px;
+    font-style: normal; line-height: 1;
+  }
+  .dotted { border-bottom: 1px dashed rgba(229, 83, 61, .55); padding-bottom: 1px; }
+  /* ---------- 说明区 ---------- */
+  .notes { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 9px 2px 0; }
+  .notes li { display: flex; gap: 7px; align-items: flex-start; margin: 0; font-size: 11.9px; line-height: 1.6; color: var(--text-2); }
+  .notes b { color: var(--text); font-weight: 600; }
+  .notes::before { content: none; }
+  ul.notes-list { list-style: none; padding: 0; margin: 9px 2px 0; display: flex; flex-wrap: wrap; gap: 6px 26px; }
+  ul.notes-list li { font-size: 11.9px; line-height: 1.6; color: var(--text-2); display: flex; gap: 7px; }
+  ul.notes-list li::before {
+    content: ""; width: 5px; height: 5px; border-radius: 50%;
+    background: var(--accent); flex: 0 0 5px; margin-top: 7px;
+  }
+  ul.notes-list b { color: var(--text); font-weight: 600; }
+  .warn::before { background: var(--danger) !important; }
+
+  .issues { list-style: none; padding: 0; margin: 10px 2px 0; display: flex; flex-direction: column; gap: 5px; }
+  .issues li { display: flex; gap: 8px; align-items: flex-start; font-size: 11.9px; line-height: 1.6; color: var(--text-2); }
+  .issues .dot {
+    flex: 0 0 15px; width: 15px; height: 15px; margin-top: 1px;
+    display: flex; align-items: center; justify-content: center;
+    border-radius: 50%; background: var(--danger); color: #fff;
+    font-size: 9.5px; font-weight: 700;
+  }
+  .issues b { color: var(--text); font-weight: 600; }
+
+  h3.sec { margin: 30px 0 8px; font-size: 14px; font-weight: 650; }
+  .table-wrap { border: 1px solid var(--border); border-radius: 12px; overflow: hidden; background: var(--bg-elev); }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--divider); vertical-align: top; }
+  th { font-weight: 600; color: var(--text-2); background: var(--bg); font-size: 11.5px; }
+  tr:last-child td { border-bottom: 0; }
+  td strong { font-weight: 600; color: var(--text); }
+  td .sub { display: block; color: var(--text-3); font-size: 11px; margin-top: 1px; }
+  table.compare th:nth-child(2), table.compare td:nth-child(2) { background: var(--accent-soft); }
+  table.compare th:nth-child(2) { color: var(--text); }
+  .rec-mini {
+    display: inline-block; margin-left: 5px; padding: 1px 5px;
+    border-radius: 4px; background: var(--accent); color: #fff;
+    font-size: 9.5px; font-weight: 700; letter-spacing: .3px; vertical-align: 1px;
+  }
+  .nb { white-space: nowrap; }
+  .spec-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; color: var(--text-2); }
+  .foot-note { margin: 12px 2px 0; font-size: 11.5px; line-height: 1.7; color: var(--text-3); }
+  .foot-note code { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; color: var(--text-2); background: var(--hover-strong); padding: 1px 4px; border-radius: 4px; }
+
+  @media (max-width: 720px) {
+    .wrap { padding: 16px 14px 32px; }
+    .page-head { flex-direction: column; }
+    .chat { height: 150px; }
+    .send-tgt .nm, .q-tgt .nm { max-width: 74px; }
+    .one-send .nm { max-width: 84px; }
+    .one-send .one-to { display: none; }
+  }
+</style>
+</head>
+<body data-hint="placeholder">
+<div class="wrap">
+
+  <header class="page-head">
+    <div>
+      <h1>发送栏 · 样式方案</h1>
+      <p>两个问题：<b>「Enter 发送」说了两遍</b>；<b>选群和发送分成两处、占两行</b>。<br>
+         下面是三种合并思路，都可以直接点：⌄ 换群，输入后 Enter 或点「发送」。</p>
+    </div>
+    <div class="controls">
+      <div class="ctl">
+        <span class="ctl-label">提示文案</span>
+        <div class="seg" id="seg-hint" role="group" aria-label="提示文案位置">
+          <button type="button" data-hint="placeholder" class="on">仅占位符</button>
+          <button type="button" data-hint="top">顶部常驻</button>
+        </div>
+      </div>
+      <div class="ctl">
+        <span class="ctl-label">演示</span>
+        <div class="seg" id="seg-draft" role="group" aria-label="输入状态">
+          <button type="button" data-draft="0" class="on">空输入</button>
+          <button type="button" data-draft="1">有草稿</button>
+        </div>
+      </div>
+      <div class="ctl">
+        <span class="ctl-label">主题</span>
+        <div class="seg" id="seg-theme" role="group" aria-label="主题">
+          <button type="button" data-theme="light" class="on">浅色</button>
+          <button type="button" data-theme="dark">深色</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- ============ A ============ -->
+  <section class="block">
+    <div class="block-head">
+      <span class="tag tag-rec">A · 推荐</span>
+      <h2>橙色分体键</h2>
+      <span class="desc">发送归发送，选群归选群，一整颗键两段</span>
+    </div>
+    <div class="app" id="app-A"></div>
+    <ul class="notes-list">
+      <li><b>分区明确</b>：白字「发送」立刻发出；浅橙段只换群，点错也不会换群。</li>
+      <li><b>空输入时</b>：只有「发送」降到 50%，选群照样能点。</li>
+      <li><b>单群视图</b>：目标段自动隐藏，退化成普通「发送」。</li>
+    </ul>
+  </section>
+
+  <!-- ============ B ============ -->
+  <section class="block">
+    <div class="block-head">
+      <span class="tag">B</span>
+      <h2>单键成句</h2>
+      <span class="desc">整个键读成一句话：发送到「赛博动物园w」</span>
+    </div>
+    <div class="app" id="app-B"></div>
+    <ul class="notes-list">
+      <li><b>最省空间</b>：一个控件就把「发到哪」说清楚，选群入口最显眼。</li>
+      <li class="warn"><b>代价</b>：点群名文字也会发送，只有右侧小三角是换群。</li>
+      <li class="warn"><b>空输入时</b>：整颗键变淡，选群入口跟着被弱化。</li>
+    </ul>
+  </section>
+
+  <!-- ============ C ============ -->
+  <section class="block">
+    <div class="block-head">
+      <span class="tag">C</span>
+      <h2>素色分体</h2>
+      <span class="desc">结构同 A，但橙色只留给发送</span>
+    </div>
+    <div class="app" id="app-C"></div>
+    <ul class="notes-list">
+      <li><b>更安静</b>：目标段是中性底 + 外框，和输入框同一个视觉层级。</li>
+      <li><b>橙色面积最小</b>：整条发送栏只有「发送」一块亮色。</li>
+      <li class="warn"><b>代价</b>：合并感弱一些，仍像「贴在发送键上的下拉框」。</li>
+    </ul>
+  </section>
+
+  <!-- ============ 现状对照 ============ -->
+  <section class="block">
+    <div class="block-head">
+      <span class="tag tag-now">现在</span>
+      <h2>当前发送栏（对照）</h2>
+      <span class="desc">两行结构，三个问题</span>
+    </div>
+    <div class="app app-now" id="now-app"></div>
+    <ul class="issues">
+      <li><span class="dot">1</span><span><b>重复</b>：顶部提示行写了「Enter 发送」。</span></li>
+      <li><span class="dot">2</span><span><b>又写一遍</b>：输入框占位符里还有「（Enter 发送）」。</span></li>
+      <li><span class="dot">3</span><span><b>占地</b>：发送目标下拉单独占一行，提示被挤到它右边。</span></li>
+    </ul>
+  </section>
+
+  <!-- ============ 对比 ============ -->
+  <h3 class="sec">怎么选</h3>
+  <div class="table-wrap">
+    <table class="compare">
+      <thead>
+        <tr>
+          <th style="width:150px">维度</th>
+          <th>A · 橙色分体<span class="rec-mini">推荐</span></th>
+          <th>B · 单键成句</th>
+          <th>C · 素色分体</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>选群可见性</strong></td>
+          <td>高</td>
+          <td>最高（群名就是键名）</td>
+          <td>中</td>
+        </tr>
+        <tr>
+          <td><strong>误触风险</strong></td>
+          <td>低</td>
+          <td>中：点群名即发送</td>
+          <td>低</td>
+        </tr>
+        <tr>
+          <td><strong>橙色面积</strong></td>
+          <td>中</td>
+          <td>大</td>
+          <td>小</td>
+        </tr>
+        <tr>
+          <td><strong>空输入时</strong></td>
+          <td>发送变淡，选群可用</td>
+          <td>整键变淡</td>
+          <td>发送变淡，选群可用</td>
+        </tr>
+        <tr>
+          <td><strong>适合</strong></td>
+          <td>默认；群名长短都有</td>
+          <td>想极简、群名偏短</td>
+          <td>嫌橙色重、要克制</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="foot-note">我的建议是 <strong>A</strong>：它把「发出去」和「发给谁」拆成两段，动作边界最清楚；
+    群名再长也只是省略号，不会把发送键撑变形。C 是 A 的安静版，可以等看腻了橙色再换。</p>
+
+  <!-- ============ 规格 ============ -->
+  <h3 class="sec">实现规格（之后改代码时照这个来）</h3>
+  <div class="table-wrap">
+    <table>
+      <tbody>
+        <tr>
+          <td style="width:150px"><strong>发送栏</strong></td>
+          <td>单行；输入框高 <strong>38</strong>、圆角 10、边框 <span class="spec-code">--border-strong</span>；聚焦橙边 + 3px 光晕。</td>
+        </tr>
+        <tr>
+          <td><strong>发送键</strong></td>
+          <td>高 38，左段 padding 0 16 / 13.5px 600；目标段 padding 0 10 / 12.5px 600，底色 <span class="spec-code">--accent-soft</span>，
+            分隔线 <span class="spec-code">rgba(250,125,0,.38)</span>；<span class="nb">群名最长 118px，超出省略。</span></td>
+        </tr>
+        <tr>
+          <td><strong>选群菜单</strong></td>
+          <td>宽 252，圆角 12，阴影 <span class="spec-code">0 16px 40px rgba(24,33,47,.16)</span>，项高 34，超过 6 项滚动；
+            底部一行说明「只切换发送目标，不改变当前视图」。</td>
+        </tr>
+        <tr>
+          <td><strong>提示文案</strong></td>
+          <td>只保留占位符一处：<span class="spec-code">发消息…（Enter 发送，Ctrl+Enter 换行）</span>；
+            「可粘贴或拖入图片/文件」移进 textarea 的 title 提示，不再占一行。</td>
+        </tr>
+        <tr>
+          <td><strong>发送状态</strong></td>
+          <td>改成发送栏上方的浮层 toast（已发送 / 发送中 / 失败），2.2s 自动消失，不占行高。</td>
+        </tr>
+        <tr>
+          <td><strong>单群 / 空输入</strong></td>
+          <td>非合并视图隐藏目标段；空输入只让「发送」降透明度，选群始终可点。</td>
+        </tr>
+        <tr>
+          <td><strong>键盘</strong></td>
+          <td>不变：Enter 发送，Ctrl+Enter 换行；菜单打开时 Esc 关闭、↑↓ 选择、Enter 确认。</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="foot-note">这次的改动只在发送栏：<code>#cp-target</code> 的 select → 自定义按钮 + popover；
+    <code>#cp-hint</code> 删除；<code>#cp-status</code> → toast；占位符由 <code>cpRefreshPlaceholder()</code> 统一生成。</p>
+
+</div>
+
+<script>
+  const GROUPS = [
+    { name: '赛博动物园w',    letter: '赛', color: '#fa7d00' },
+    { name: 'WeiboChatDesk 用户群', letter: 'W', color: '#5b8def' },
+    { name: '微博前端技术',    letter: '微', color: '#7c5cff' },
+    { name: '摸鱼与下午茶',    letter: '摸', color: '#2fbf71' },
+    { name: '安全研究小组',    letter: '安', color: '#e5533d' }
+  ];
+
+  const SEED = [
+    { name: '老猫', letter: '猫', color: '#8a94a6', time: '10:38',
+      text: '输入框那句 Enter 发送，上面一行也写了一模一样的，重复。' },
+    { name: '阿鹅', letter: '鹅', color: '#5b8def', time: '10:39',
+      text: '选群还单独占一行，合并视图下和提示挤在一起，有点乱。' },
+    { name: '小满', letter: '满', color: '#2fbf71', time: '10:41',
+      text: '把选群并进发送键，提示只留一处，能省一整行。' }
+  ];
+
+  const CHEV = '<svg class="chev" viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">' +
+    '<path d="M2.8 4.6 6 7.8l3.2-3.2" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const CHECK = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">' +
+    '<path d="M3.4 8.5 6.4 11.5 12.6 5.2" fill="none" stroke="currentColor" stroke-width="1.8" ' +
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  const TOOLS =
+    '<button type="button" class="cp-btn" title="表情" aria-label="表情">' +
+      '<svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M8 1.4a6.6 6.6 0 1 0 0 13.2A6.6 6.6 0 0 0 8 1.4Zm0 1.5a5.1 5.1 0 1 1 0 10.2A5.1 5.1 0 0 1 8 2.9Zm-1.9 3a.9.9 0 1 0 0 1.8.9.9 0 0 0 0-1.8Zm3.8 0a.9.9 0 1 0 0 1.8.9.9 0 0 0 0-1.8ZM4.7 9.2a3.7 3.7 0 0 0 6.6 0 .55.55 0 0 0-.75-.7 2.7 2.7 0 0 1-2.55 1.6 2.7 2.7 0 0 1-2.55-1.6.55.55 0 0 0-.75.7Z"/></svg>' +
+    '</button>' +
+    '<button type="button" class="cp-btn" title="发送图片（≤25MB，可多选）" aria-label="发送图片">' +
+      '<svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M2.6 2A1.6 1.6 0 0 0 1 3.6v8.8A1.6 1.6 0 0 0 2.6 14h10.8a1.6 1.6 0 0 0 1.6-1.6V3.6A1.6 1.6 0 0 0 13.4 2H2.6Zm10.9 6.6-2.6-2.5a.8.8 0 0 0-1.1 0L6.6 9.2 5.5 8.2a.8.8 0 0 0-1.1 0L2.5 10v-6.1a.4.4 0 0 1 .4-.4h10.2a.4.4 0 0 1 .4.4v4.7ZM5.2 4.7a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5Z"/></svg>' +
+    '</button>' +
+    '<button type="button" class="cp-btn" title="发送文件（≤100MB，可多选）" aria-label="发送文件">' +
+      '<svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M12.9 7.2 7.6 12.5a3.3 3.3 0 0 1-4.7-4.7l5.6-5.6a2.2 2.2 0 0 1 3.1 3.1l-5.5 5.5a1.1 1.1 0 0 1-1.6-1.6l5-5a.75.75 0 0 1 1 1.1l-4.9 5 1.6 1.6 5.5-5.5a3.7 3.7 0 0 0-5.2-5.2L3.9 7.4a4.8 4.8 0 0 0 6.8 6.8l5.3-5.3a.75.75 0 0 0-1-1.1Z"/></svg>' +
+    '</button>';
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function msgHTML(m) {
+    return '<div class="msg">' +
+      '<div class="m-av" style="background:' + m.color + '">' + esc(m.letter) + '</div>' +
+      '<div class="m-main">' +
+        '<div class="m-head"><span class="m-name">' + esc(m.name) + '</span><span class="m-time">' + esc(m.time) + '</span></div>' +
+        '<div class="m-text">' + esc(m.text) + '</div>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function chatHTML() {
+    return '<div class="chat">' + SEED.map(msgHTML).join('') + '</div>';
+  }
+
+  function menuHTML() {
+    return '<div class="menu" role="listbox" aria-label="选择发送目标">' +
+      '<div class="menu-list">' + GROUPS.map((g, i) =>
+        '<button type="button" class="mi' + (i === 0 ? ' sel' : '') + '" data-i="' + i + '" role="option" aria-selected="' + (i === 0) + '">' +
+          '<span class="mi-av" style="background:' + g.color + '">' + esc(g.letter) + '</span>' +
+          '<span class="mi-nm">' + esc(g.name) + '</span>' +
+          '<span class="mi-check">' + CHECK + '</span>' +
+        '</button>').join('') +
+      '</div>' +
+      '<div class="menu-foot">只切换发送目标，不改变当前视图</div>' +
+    '</div>';
+  }
+
+  function sendHTML(v) {
+    const nm = '<span class="nm" title="' + esc(GROUPS[0].name) + '">' + esc(GROUPS[0].name) + '</span>';
+    if (v === 'A') {
+      return '<div class="send-split">' +
+        '<button type="button" class="send-go" disabled>发送</button>' +
+        '<button type="button" class="send-tgt" aria-haspopup="listbox" aria-expanded="false" title="选择发送到哪个群">' + nm + CHEV + '</button>' +
+      '</div>';
+    }
+    if (v === 'B') {
+      return '<div class="send-one off">' +
+        '<button type="button" class="one-send" title="发送">' +
+          '<span class="one-to">发送到</span>' + nm +
+        '</button>' +
+        '<button type="button" class="one-chev" aria-haspopup="listbox" aria-expanded="false" title="选择发送到哪个群">' + CHEV + '</button>' +
+      '</div>';
+    }
+    return '<div class="send-quiet">' +
+      '<button type="button" class="q-go" disabled>发送</button>' +
+      '<button type="button" class="q-tgt" aria-haspopup="listbox" aria-expanded="false" title="选择发送到哪个群">' + nm + CHEV + '</button>' +
+    '</div>';
+  }
+
+  function closeAllMenus() {
+    document.querySelectorAll('.menu.open').forEach(menu => {
+      menu.classList.remove('open');
+      const composer = menu.closest('.composer');
+      const btn = composer.querySelector('.send-tgt, .one-chev, .q-tgt');
+      if (btn) { btn.classList.remove('on'); btn.setAttribute('aria-expanded', 'false'); }
+    });
+  }
+
+  function placeholderText() {
+    return document.body.dataset.hint === 'placeholder'
+      ? '发消息…（Enter 发送，Ctrl+Enter 换行）'
+      : '发消息…';
+  }
+
+  function wireApp(app, variant) {
+    const ta = app.querySelector('textarea');
+    const menu = app.querySelector('.menu');
+    const tgt = app.querySelector('.send-tgt, .one-chev, .q-tgt');
+    const go = app.querySelector('.send-go, .q-go');
+    const one = app.querySelector('.send-one');
+    const toast = app.querySelector('.toast');
+    const chat = app.querySelector('.chat');
+    let gi = 0, toastTimer = null;
+
+    function sync() {
+      const has = !!ta.value.trim();
+      if (go) go.disabled = !has;
+      if (one) one.classList.toggle('off', !has);
+      ta.placeholder = placeholderText();
+    }
+
+    function setGroup(i) {
+      gi = i;
+      app.querySelectorAll('.nm').forEach(el => {
+        el.textContent = GROUPS[i].name;
+        el.title = GROUPS[i].name;
+      });
+      menu.querySelectorAll('.mi').forEach((el, k) => {
+        el.classList.toggle('sel', k === i);
+        el.setAttribute('aria-selected', String(k === i));
+      });
+    }
+
+    function openMenu() {
+      closeAllMenus();
+      menu.classList.add('open');
+      tgt.classList.add('on');
+      tgt.setAttribute('aria-expanded', 'true');
+    }
+    function closeMenu() {
+      menu.classList.remove('open');
+      tgt.classList.remove('on');
+      tgt.setAttribute('aria-expanded', 'false');
+    }
+
+    function toastMsg(text) {
+      toast.textContent = text;
+      toast.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+    }
+
+    function send() {
+      const text = ta.value.trim();
+      if (!text) return;
+      chat.insertAdjacentHTML('beforeend', msgHTML({ name: '我', letter: '我', color: '#6b7280', time: '刚刚', text }));
+      chat.scrollTop = chat.scrollHeight;
+      ta.value = '';
+      sync();
+      closeMenu();
+      toastMsg('已发送到「' + GROUPS[gi].name + '」');
+      ta.focus();
+    }
+
+    tgt.addEventListener('click', e => {
+      e.stopPropagation();
+      if (menu.classList.contains('open')) closeMenu(); else openMenu();
+    });
+
+    if (go) {
+      go.addEventListener('click', send);
+    } else if (one) {
+      app.querySelector('.one-send').addEventListener('click', () => {
+        if (!one.classList.contains('off')) send();
+      });
+    }
+
+    menu.addEventListener('click', e => {
+      const item = e.target.closest('.mi');
+      if (!item) return;
+      setGroup(Number(item.dataset.i));
+      closeMenu();
+      ta.focus();
+    });
+
+    ta.addEventListener('input', sync);
+    ta.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+        e.preventDefault();
+        send();
+      }
+    });
+
+    ta.placeholder = placeholderText();
+    sync();
+    requestAnimationFrame(() => { chat.scrollTop = chat.scrollHeight; });
+  }
+
+  function makeApp(variant) {
+    const app = document.createElement('div');
+    app.className = 'app';
+    app.innerHTML =
+      chatHTML() +
+      '<div class="composer">' +
+        '<div class="hint-line">Enter 发送 · Ctrl+Enter 换行 · 可粘贴或拖入图片/文件</div>' +
+        '<div class="row">' +
+          '<div class="tools">' + TOOLS + '</div>' +
+          '<textarea rows="1" spellcheck="false" title="Enter 发送 · Ctrl+Enter 换行 · 可粘贴或拖入图片/文件"></textarea>' +
+          sendHTML(variant) +
+        '</div>' +
+        menuHTML() +
+        '<div class="toast" role="status" aria-live="polite"></div>' +
+      '</div>';
+    wireApp(app, variant);
+    return app;
+  }
+
+  /* ---------- 现状（静态对照） ---------- */
+  function makeNow() {
+    const app = document.createElement('div');
+    app.className = 'app app-now';
+    app.id = 'now-app';
+    app.innerHTML =
+      chatHTML() +
+      '<div class="composer">' +
+        '<div class="cp-meta">' +
+          '<div class="cp-target">' +
+            '<span class="num">3</span>' +
+            '<span class="cp-target-label">发送到</span>' +
+            '<select title="合并视图下选择要发送的群">' +
+              GROUPS.map((g, i) => '<option' + (i === 0 ? ' selected' : '') + '>' + esc(g.name) + '</option>').join('') +
+            '</select>' +
+          '</div>' +
+          '<span class="cp-hint"><span class="num">1</span><span class="dotted">Enter 发送</span> · Ctrl+Enter 换行 · 可粘贴或拖入图片/文件</span>' +
+        '</div>' +
+        '<div class="row">' +
+          '<div class="tools">' + TOOLS + '</div>' +
+          '<div class="fake-ta"><span>发消息到「赛博动物园w」… <span class="num">2</span><span class="dotted">（Enter 发送）</span></span></div>' +
+          '<button type="button" class="cp-send" disabled>发送</button>' +
+        '</div>' +
+      '</div>';
+    return app;
+  }
+
+  /* ---------- 挂载 ---------- */
+  document.getElementById('now-app').replaceWith(makeNow());
+  // replaceWith 会换掉节点，这里补回 id 方便样式
+  document.querySelector('.app-now').id = 'now-app';
+  {
+    const nowChat = document.querySelector('.app-now .chat');
+    if (nowChat) nowChat.scrollTop = nowChat.scrollHeight;
+  }
+
+  ['A', 'B', 'C'].forEach(v => {
+    const slot = document.getElementById('app-' + v);
+    const app = makeApp(v);
+    app.id = 'app-' + v;
+    slot.replaceWith(app);
+  });
+
+  /* ---------- 全局开关 ---------- */
+  function setHintMode(mode) {
+    document.body.dataset.hint = mode;
+    document.querySelectorAll('#seg-hint button').forEach(b => b.classList.toggle('on', b.dataset.hint === mode));
+    document.querySelectorAll('.app:not(.app-now) textarea').forEach(ta => { ta.placeholder = placeholderText(); });
+  }
+  document.getElementById('seg-hint').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    setHintMode(b.dataset.hint);
+  });
+
+  /* 演示：空输入 / 有草稿（只为看两种状态，不是产品功能） */
+  const DRAFT = '这个方案看着不错，先按 A 做吧。';
+  function setDraft(on) {
+    document.querySelectorAll('#seg-draft button').forEach(b => b.classList.toggle('on', (b.dataset.draft === '1') === on));
+    document.querySelectorAll('.app:not(.app-now) textarea').forEach(ta => {
+      ta.value = on ? DRAFT : '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  document.getElementById('seg-draft').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    setDraft(b.dataset.draft === '1');
+  });
+
+  function setTheme(mode) {
+    document.documentElement.dataset.theme = mode;
+    document.querySelectorAll('#seg-theme button').forEach(b => b.classList.toggle('on', b.dataset.theme === mode));
+  }
+  document.getElementById('seg-theme').addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    setTheme(b.dataset.theme);
+  });
+
+  document.addEventListener('click', e => {
+    if (!e.target.closest('.menu') && !e.target.closest('.send-tgt, .one-chev, .q-tgt')) closeAllMenus();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') closeAllMenus();
+  });
+</script>
+</body>
+</html>

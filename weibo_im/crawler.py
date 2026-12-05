@@ -179,6 +179,7 @@ def fetch_contacts(session: requests.Session) -> list[dict]:
             "avatar": user.get("avatar_large", ""),
             "round_avatar": user.get("round_avatar_large", ""),
             "owner_id": user.get("creator", 0),
+            "admins": [int(x) for x in (user.get("admins") or []) if str(x).lstrip("-").isdigit()],
             "summary": user.get("description", ""),
             "group_type": user.get("group_type", 0),
             "super_group_type": user.get("super_group_type", 0),
@@ -187,6 +188,45 @@ def fetch_contacts(session: requests.Session) -> list[dict]:
             "raw_json": json.dumps(c, ensure_ascii=False),
         })
     return groups
+
+
+def fetch_group_members(session: requests.Session, gid: int, all_members: bool = True) -> dict:
+    """群资料 + 成员（官方 `/webim/query_group.json`）。
+
+    all_members=True 时带 `query_all_member=1`，返回 member_infos 全量（约 1000 条）；
+    False 时只取前 20 条，但 owner/admins/guests 照常返回，适合启动时批量取角色。
+    """
+    ts = int(time.time() * 1000)
+    params = {
+        "is_pc": "1",
+        "query_member": "1",
+        "sort_by_jp": "1",
+        "id": str(gid),
+        "source": SOURCE,
+        "t": str(ts),
+    }
+    if all_members:
+        params.update({
+            "query_member_count": "5000",
+            "query_all_member": "1",
+            "group_ts": str(ts),
+        })
+    else:
+        params["query_member_count"] = "20"
+    resp = _request_with_retry(
+        session, "GET", f"{API_BASE}/webim/query_group.json",
+        params=params, timeout=20,
+    )
+    resp.raise_for_status()
+    data = _check_auth(resp)
+    if not data.get("result"):
+        raise FetchRejected(
+            "query_group result=false (code={}, msg={})".format(
+                data.get("error_code"),
+                str(data.get("error") or data.get("msg") or "")[:120],
+            )
+        )
+    return data
 
 
 def fetch_messages(session: requests.Session, gid: int,

@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote, urlparse
 import requests
 
 from . import settings
+from .shareurls import share_https_url
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -255,7 +256,8 @@ def fetch_video_info(url: str) -> dict:
             final = _expand_short(url, headers, url)
         bid = _weibo_bid(final)
         if not bid:
-            return {"ok": False, "video": False, "error": "no bid", "page_url": final}
+            return {"ok": False, "video": False, "error": "no bid",
+                    "page_url": share_https_url(final)}
         r = requests.get("https://weibo.com/ajax/statuses/show", params={"id": bid},
                          headers=headers, timeout=15, verify=settings.tls_verify())
         d = r.json()
@@ -394,7 +396,9 @@ def _weibo_preview(bid: str, headers: dict, url: str) -> dict:
 def _safe_page_url(v, fallback: str) -> str:
     """page_url 归一化：微博偶尔返回 "browser" 这类占位值，只认真正的 http(s) 链接。"""
     s = str(v or "").strip()
-    return s if s.startswith(("http://", "https://")) else fallback
+    if s.startswith(("http://", "https://")):
+        return share_https_url(s)
+    return share_https_url(fallback)
 
 
 def fetch_preview(url: str) -> dict:

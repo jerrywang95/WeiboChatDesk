@@ -32,9 +32,10 @@ DEFAULTS = {
     "read_state_db": "",              # 已读状态库（默认 data/read_state.db；演示模式单独一份）
     "download_media": True,
     "open_browser": True,
-    # 发送消息（群聊）：按网页版接口真实发送。默认关闭——新用户必须显式
-    # 把 send_enabled 改成 true，才会出现输入栏并使用自己的账号真实发送。
-    "send_enabled": False,
+    # 发送消息（群聊）：按网页版接口真实发送。默认开启——输入栏直接出现，
+    # 用自己的账号真实发送（风险与网页版聊天相同）。不想用就把 send_enabled
+    # 改成 false 再重启：输入栏隐藏，发送接口也拒收。
+    "send_enabled": True,
     # 校验 HTTPS 证书。带微博 Cookie / AI API Key 的请求一律走这个开关，
     # 默认开启；只有本机装了会做 MITM 的代理（自签 CA）时才需要关掉。
     "tls_verify": True,
@@ -87,22 +88,27 @@ def _env_truthy(name: str) -> bool:
     return (os.environ.get(name) or "").strip().lower() in _TRUTHY
 
 
-def load_config(path=None) -> dict:
-    # 演示模式：固定读随包的 demo-config.json，且不接受 WEIBOCHATDESK_CONFIG
-    # 指向别处（避免误把演示界面接到真实库）。
-    demo_env = _env_truthy("WEIBOCHATDESK_DEMO")
-    if demo_env:
-        path = DEMO_CONFIG_PATH
-    else:
-        path = Path(path or os.environ.get("WEIBOCHATDESK_CONFIG", TOOL_ROOT / "config.json"))
+def config_path(path=None) -> Path:
+    """后台实际读写的那份配置路径（演示模式固定 demo-config.json）。
+
+    与 load_config 共用同一套解析：显式参数 → WEIBOCHATDESK_CONFIG →
+    工具根目录 config.json。演示模式忽略显式/环境路径，避免把演示界面
+    指到真实配置。
+    """
+    if _env_truthy("WEIBOCHATDESK_DEMO"):
+        return DEMO_CONFIG_PATH
+    return Path(path or os.environ.get("WEIBOCHATDESK_CONFIG", TOOL_ROOT / "config.json"))
+
+
+def effective_config(data: dict | None = None, *, demo_env: bool = False) -> dict:
+    """把磁盘配置合并默认值 / 环境变量，得到运行配置（与 load_config 同规则）。
+
+    单独导出给「监控群设置」做漂移检查：磁盘上的凭证来源、数据库路径、
+    演示模式或 TLS 开关与当前进程不同时必须提示重启，不能拿旧账号继续写。
+    """
     cfg = dict(DEFAULTS)
-    try:
-        cfg.update(json.loads(path.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        pass
-    except Exception:
-        # 配置损坏时用默认值继续（接口会返回「未配置」而不是崩溃）
-        pass
+    if isinstance(data, dict):
+        cfg.update(data)
     if demo_env:
         cfg["demo_mode"] = True
     demo = bool(cfg.get("demo_mode"))
@@ -130,6 +136,24 @@ def load_config(path=None) -> dict:
     cfg["cache_root"] = str(Path(cfg.get("cache_root") or DATA_DIR / "cache"))
     cfg["watched_gids"] = [int(g) for g in cfg.get("watched_gids") or []]
     return cfg
+
+
+def load_config(path=None) -> dict:
+    # 演示模式：固定读随包的 demo-config.json，且不接受 WEIBOCHATDESK_CONFIG
+    # 指向别处（避免误把演示界面接到真实库）。
+    demo_env = _env_truthy("WEIBOCHATDESK_DEMO")
+    path = config_path(path)
+    data: dict = {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    except FileNotFoundError:
+        pass
+    except Exception:
+        # 配置损坏时用默认值继续（接口会返回「未配置」而不是崩溃）
+        pass
+    return effective_config(data, demo_env=demo_env)
 
 
 def get() -> dict:

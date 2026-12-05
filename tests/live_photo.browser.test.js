@@ -44,6 +44,11 @@ function serve() {
       res.end(html);
       return;
     }
+    if (u === "/api/favorites/" + "a".repeat(64) + "/raw") {
+      res.writeHead(200, { "Content-Type": "image/gif" });
+      res.end(Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64"));
+      return;
+    }
     let file = null;
     if (u.startsWith("/frontend/")) file = path.join(ROOT, "frontend", u.slice("/frontend/".length));
     else if (u.startsWith("/fixtures/")) file = path.join(ROOT, "tests", "fixtures", u.slice("/fixtures/".length));
@@ -129,7 +134,8 @@ function inside(label, inner, outer) {
   const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcd-live-"));
   const R = {};
   const names = ["landscapeWide", "rotations", "resizeDuringHover", "errorRestore",
-                 "playReject", "detachedDuringHover", "lateReject"];
+                 "playReject", "detachedDuringHover", "lateReject", "favoritePicker",
+                 "promoteContinuity"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -248,6 +254,47 @@ function inside(label, inner, outer) {
       assert.strictEqual(d.playingAfterLateReject, true, "迟到拒绝让新视频停止播放");
       assert(d.roAfterLateReject > 0, "新一轮播放的观察器被迟到拒绝断开");
       assert.strictEqual(d.displayAfterLeave, "none", "退出悬停后视频没有收起");
+    });
+
+    check("favoritePicker: 图片收藏按钮、收藏分页、点选预览和取消", () => {
+      const d = R.favoritePicker; assert(d, "用例未跑");
+      assert.strictEqual(d.star, "★");
+      assert.strictEqual(d.calls.length, 1);
+      assert.strictEqual(d.calls[0].gid, 111);
+      assert.strictEqual(d.previewVisible, true);
+      assert.strictEqual(d.previewImageLoaded, true);
+      assert(d.previewName.includes("示例.gif"));
+      assert.strictEqual(d.previewCancelled, true);
+      assert.strictEqual(d.imageBefore.w, d.imageAfter.w, "发送栏收藏预览不得改变原图片宽度");
+    });
+
+    check("promoteContinuity: 悬停中直接点开＝同一个 <video> 搬进灯箱，不重新加载", () => {
+      const d = R.promoteContinuity; assert(d, "用例未跑");
+      assert.strictEqual(d.playingBefore, true, "悬停时视频没在播（夹具无效）");
+      assert.strictEqual(d.open, true, "点击实况图片没有打开灯箱");
+      assert.strictEqual(d.sameNode, true, "灯箱没有复用悬停的 <video>（又新建了一个播放器）");
+      assert.strictEqual(d.inLightbox, true, "视频元素没有被搬进灯箱");
+      assert.strictEqual(d.srcSetsAfterOpen, d.srcSetsBefore,
+        `点开时重新设了 src（${d.srcSetsBefore} → ${d.srcSetsAfterOpen}）：会重新请求/重新解码`);
+      assert.strictEqual(d.fallbackSrc, "", "兜底播放器也被赋了 src（说明走了旧的重新加载路径）");
+      assert.strictEqual(d.fallbackHidden, true, "兜底播放器没有隐藏（会和提升的视频叠在一起）");
+      assert.strictEqual(d.playingInLightbox, true, "灯箱里的视频停了");
+      assert.strictEqual(d.muted, false, "灯箱里应当出声（点击是用户手势）");
+      assert.strictEqual(d.controls, true, "灯箱里应当出现播放控件");
+      assert.strictEqual(d.inlineStyle, "", `缩略图定位样式没清掉：${d.inlineStyle}`);
+      assert.strictEqual(d.imgHidden, true, "灯箱静态图没有让位给视频");
+    });
+    check("promoteContinuity: 关闭灯箱把视频收回消息、暂停并静音", () => {
+      const d = R.promoteContinuity;
+      assert.strictEqual(d.closed, true, "灯箱没关闭");
+      assert.strictEqual(d.backInGrid, true, "视频没有收回到消息里的图片容器");
+      assert.strictEqual(d.pausedAfterClose, true, "关闭后视频仍在播放");
+      assert.strictEqual(d.displayAfterClose, "none", "关闭后视频仍显示在消息里");
+      assert.strictEqual(d.mutedAfterClose, true, "关闭后没有恢复静音（下次悬停会突然出声）");
+      assert.strictEqual(d.controlsAfterClose, false, "关闭后仍带着播放控件");
+      assert.strictEqual(d.videosInGrid, 1, `消息里残留 ${d.videosInGrid} 个视频元素`);
+      assert.strictEqual(d.playingAgain, true, "再次悬停没有继续播放");
+      assert.strictEqual(d.srcSetsFinal, d.srcSetsBefore, "回收后重新设了 src（丢了缓冲）");
     });
 
   } finally {

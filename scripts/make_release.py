@@ -70,7 +70,7 @@ HELP_TEXT = """WeiboChatDesk · 微博群聊本地工具（分享包）
 这是什么？
   把你加入的微博群聊消息归档到本机，并用一个网页界面浏览：历史秒开、
   实时接收新消息、搜索、引用跳转、撤回存档等。完全本地运行，数据不上传；
-  新装默认关闭真实发送（config.json 里 send_enabled=false）。
+  新装默认开启真实发送（config.json 里 send_enabled=true，不想用可改成 false）。
 
 使用步骤
   macOS：安装 Python 3.10+，双击 setup.command 配置、start.command 启动；

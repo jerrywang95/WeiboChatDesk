@@ -324,6 +324,109 @@ class _SendReq:
         return self._body
 
 
+class RecallTest(unittest.TestCase):
+    """撤回（webim/groupchat/recall.json）：请求形状、成功语义、失败文案。"""
+
+    def _post(self, upstream):
+        seen = {}
+
+        def handler(url, kw):
+            seen["url"] = url
+            seen["data"] = kw.get("data")
+            return upstream
+
+        fake = FakeSession(handler)
+        with mock.patch.object(send, "_session", return_value=fake):
+            out = send.recall_group_message(GID, "5000000000000001")
+        return out, seen
+
+    def test_recall_payload(self):
+        out, seen = self._post({"result": True, "info": {"id": 5000000000000001,
+                                                         "recall_text": "你撤回了一条消息"}})
+        self.assertTrue(out["result"])
+        self.assertTrue(seen["url"].endswith("/webim/groupchat/recall.json"))
+        self.assertEqual(seen["data"]["gid"], str(GID))
+        self.assertEqual(seen["data"]["mid"], "5000000000000001")
+        self.assertEqual(seen["data"]["source"], send.SOURCE)
+
+    def test_recall_missing_message_is_friendly(self):
+        with self.assertRaises(send.RecallError) as ctx:
+            self._post({"result": False, "error_code": 21216,
+                        "error": "消息不存在或已被刪除"})
+        self.assertEqual(ctx.exception.code, "recall_failed")
+        self.assertIn("不存在", str(ctx.exception))
+
+    def test_recall_over_three_minutes_is_friendly(self):
+        with self.assertRaises(send.RecallError) as ctx:
+            self._post({"result": False,
+                        "error": "recall msg not allowed, over 3 mins!"})
+        self.assertIn("3 分钟", str(ctx.exception))
+
+    def test_recall_cookie_expired(self):
+        with self.assertRaises(send.CookieExpiredError):
+            self._post({"error": "auth by Null spi!", "error_code": 21301})
+
+    def test_recall_bad_mid_rejected_without_request(self):
+        fake = FakeSession(lambda url, kw: {})
+        with mock.patch.object(send, "_session", return_value=fake):
+            with self.assertRaises(send.RecallError):
+                send.recall_group_message(GID, "abc")
+        self.assertEqual(fake.calls, [])
+
+
+class RecallApiTest(unittest.TestCase):
+    """走真实 api_recall：只能撤自己的、成功回 ok、失败原样带回原因。"""
+
+    def setUp(self):
+        _env.fresh_db()
+        import backend.main as m
+        self.m = m
+        self._old_enabled = m.CFG.get("send_enabled", True)
+        m.CFG["send_enabled"] = True
+
+    def tearDown(self):
+        self.m.CFG["send_enabled"] = self._old_enabled
+
+    def _call(self, body, rows=None, upstream=None):
+        def fake_recall(gid, mid, cookie=None):
+            return upstream or {"result": True, "info": {"id": mid,
+                                                         "recall_text": "你撤回了一条消息"}}
+
+        with mock.patch.object(self.m.store, "fetch_by_mids",
+                               return_value=(rows or [])), \
+             mock.patch.object(self.m, "_send_info",
+                               return_value={"own_uid": 3285711065, "own_name": "示例我"}), \
+             mock.patch.object(send, "recall_group_message", side_effect=fake_recall):
+            return asyncio.run(self.m.api_recall(_SendReq(body)))
+
+    def test_only_own_messages(self):
+        resp = self._call({"gid": GID, "mid": "5000000000000001"},
+                          rows=[{"mid": "5000000000000001", "sender_id": 1000000001}])
+        d = json.loads(bytes(resp.body).decode("utf-8"))
+        self.assertEqual(resp.status_code, 403)
+        self.assertEqual(d["code"], "not_owner")
+
+    def test_success_returns_ok(self):
+        resp = self._call({"gid": GID, "mid": "5000000000000001"})
+        d = json.loads(bytes(resp.body).decode("utf-8"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["mid"], "5000000000000001")
+        self.assertEqual(d["recalled_by"], "示例我")
+
+    def test_upstream_error_is_502(self):
+        def boom(gid, mid, cookie=None):
+            raise send.RecallError("微博不允许撤回超过 3 分钟的消息")
+        with mock.patch.object(self.m.store, "fetch_by_mids", return_value=[]), \
+             mock.patch.object(self.m, "_send_info", return_value={"own_uid": 1}), \
+             mock.patch.object(send, "recall_group_message", side_effect=boom):
+            resp = asyncio.run(self.m.api_recall(_SendReq({"gid": GID, "mid": "5000000000000001"})))
+        d = json.loads(bytes(resp.body).decode("utf-8"))
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(d["code"], "recall_failed")
+        self.assertIn("3 分钟", d["error"])
+
+
 class SendApiFinalRejectionTest(unittest.TestCase):
     """走真实 api_send_text：明确拒绝 / 结果未知都不能返回 ok。"""
 

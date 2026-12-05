@@ -2,6 +2,29 @@
 (function () {
   "use strict";
 
+  // ── 视图级偏好（只影响本机显示，不写 config.json、不影响监控/归档）────
+  // gid 列表用数字数组存 localStorage；隐私模式等不可用场景静默退回默认值。
+  function readGidArray(key) {
+    try {
+      const arr = JSON.parse(localStorage.getItem(key) || "null");
+      return Array.isArray(arr)
+        ? arr.map(Number).filter((n) => Number.isFinite(n) && n > 0) : [];
+    } catch (e) { return []; }
+  }
+  function writeGidArray(key, arr) {
+    try { localStorage.setItem(key, JSON.stringify((arr || []).map(Number))); } catch (e) {}
+  }
+  // 每个群的提醒规则（本机，不写服务端）：gid -> {mode, follow, followed, mention, admins, keyword, keywords, redpacket}
+  function readNotifRules() {
+    try {
+      const obj = JSON.parse(localStorage.getItem("wcd.notifRules") || "{}");
+      return obj && typeof obj === "object" && !Array.isArray(obj) ? obj : {};
+    } catch (e) { return {}; }
+  }
+  function writeNotifRules(obj) {
+    try { localStorage.setItem("wcd.notifRules", JSON.stringify(obj || {})); } catch (e) {}
+  }
+
   // ── 状态 ────────────────────────────────────────────────
   const S = {
     groups: [],
@@ -24,6 +47,7 @@
     wsTimer: null,
     pingTimer: null,
     emoji: {},
+    favorites: [],           // 本地收藏（工具自有，不与 APP 同步）
     notif: localStorage.getItem("wcd.notif") === "1",
     theme: localStorage.getItem("wcd.theme") || "light",
     searchCursor: null,
@@ -40,13 +64,17 @@
     bubble: localStorage.getItem("wcd.bubble") !== "0",  // 消息气泡样式（默认开）
     attitude: localStorage.getItem("wcd.attitude") !== "0",  // 消息表态显示（默认开）
     nameColor: localStorage.getItem("wcd.namecolor") === "gray" ? "gray" : "color",  // 人名颜色：color 彩色 / gray 深灰
-    attOv: new Map(),         // mid -> 最新表态（WS 推送覆盖）
+    attOv: new Map(),         // "gid:mid" -> 最新表态（WS 推送覆盖；[]=明确清除；有上限）
     jumpStack: [],            // 引用跳转返回栈（帧=来源视图快照：items/锚点/模式/气泡状态）
     owners: {},               // gid -> 群主 uid（bootstrap 下发）
+    admins: {},               // gid -> [管理员 uid]（bootstrap 下发）
+    guests: {},               // gid -> [特邀嘉宾 uid]（bootstrap 下发）
+    notifRules: readNotifRules(), // gid -> 本群提醒规则（本机 localStorage）
     aiConf: null,             // {configured, tavily, model}（bootstrap 下发）
     send: null,               // 发送能力 {enabled, own_uid, own_name, max_*}（bootstrap 下发）
     merge: false,             // 双群合并视图开关
-    mergeGids: [],            // 参与合并的群 gid（bootstrap 后按 watch 配置填充）
+    mergeGids: readGidArray("wcd.mergegids"), // 合并时间线显示哪些群（顺序=栏序；bootstrap 后校验）
+    hiddenGids: new Set(readGidArray("wcd.hidegids")), // 左侧列表隐藏的群（仍接收实时消息/未读）
     mgc: {},                  // gid -> 合并视图配色
     mgBottom: {},             // 双栏：每栏内容底部（定位游标）
     mgDay: {},                // 双栏：每栏当前日期
@@ -80,6 +108,25 @@
     return String(s == null ? "" : s)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  // 分享链接默认 HTTPS：只升级已确认支持 TLS 的微博官方主机（精确匹配、大小写兼容）。
+  // 只替换 scheme，path / query / fragment / 编码原样保留；第三方、仿冒后缀、
+  // 带账号信息、显式端口或空白/反斜杠的 URL 一律不动。后端 JSON 可能来自旧缓存，
+  // 所以前端在最终 href / fetch 入口再兜一次。
+  const SHARE_HTTPS_HOSTS = new Set([
+    "weibo.com", "www.weibo.com", "weibo.cn", "m.weibo.cn",
+    "video.weibo.com", "h5.video.weibo.com", "t.cn",
+  ]);
+  function shareHttpsUrl(u) {
+    const s = String(u == null ? "" : u);
+    if (/[\s\\\x00-\x1f\x7f]/.test(s)) return s;
+    const m = /^http:\/\/([^/?#]*)([\s\S]*)$/i.exec(s);
+    if (!m) return s;
+    const auth = m[1];
+    if (!auth || /[@:\\\s]/.test(auth)) return s;   // 账号信息 / 端口 / 反斜杠 / 空白
+    if (!/^[A-Za-z0-9.-]+$/.test(auth)) return s;
+    if (!SHARE_HTTPS_HOSTS.has(auth.toLowerCase())) return s;
+    return "https://" + auth + m[2];
   }
   function pad(n) { return n < 10 ? "0" + n : "" + n; }
   function fmtTime(ts) { const d = new Date(ts); return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
@@ -154,7 +201,7 @@
   function previewText(m) {
     if (!m) return "";
     if (m.kind === "image") return (m.live && m.live.video) ? "[实况照片]" : "[图片]";
-    if (m.kind === "file") return "[文件] " + ((m.file && m.file.name) || "");
+    if (m.kind === "file") return "[文件] " + (m.file ? (filePending(m.file) ? "接收中…" : m.file.name) : "");
     if (m.kind === "video") return (m.video && m.video.play) ? "[视频]" : ((m.video && m.video.href) ? ("[链接] " + (m.video.title || "")) : "[视频]");
     if (m.kind === "voice") return "[语音]";
     if (m.kind === "redpacket") return "[红包]";
@@ -177,7 +224,188 @@
     return /\.(pdf|html?|xhtml|txt|md|markdown|log|json|jsonl|xml|svg|png|jpe?g|gif|webp|bmp|ico|mp3|wav|ogg|m4a|flac|mp4|webm|m4v|mov)$/i
       .test(String(name || "").trim());
   }
+  // 实时文件消息先入库、后下载：下载完成前只有「分享文件」占位文本，没有扩展名。
+  // 这时显示「文件接收中…」，等 /api/bymids 拿到落盘名后自动换成真实卡片。
+  function filePending(f) {
+    if (!f || f.local || f._giveUp) return false;
+    const n = String(f.name || "").trim();
+    return !n || n === "未命名文件" || !/\.[A-Za-z0-9]{1,8}$/.test(n);
+  }
+  // 文件卡片左下角类型标签：优先用真实文件名，拿不到名字时显示 FILE
+  function fileExtLabel(name) {
+    const n = String(name || "");
+    const i = n.lastIndexOf(".");
+    return (i >= 0 && i < n.length - 1) ? n.slice(i + 1).toUpperCase().slice(0, 4) : "FILE";
+  }
+  function fmtBytes(n) {
+    n = Number(n) || 0;
+    if (n <= 0) return "";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+    const v = i === 0 ? Math.round(n) : (n >= 100 ? Math.round(n) : Math.round(n * 10) / 10);
+    return v + " " + units[i];
+  }
+  const FILE_WATCH_DELAYS = [1500, 2500, 3500, 5000, 7000, 3000, 4000, 6000, 10000, 15000, 25000];
+  const fileWatchTimers = new Map();   // mid -> 定时器（同一消息只轮询一次）
+  const fileInfoCache = new Map();     // 原始 msget URL -> {name,size,content_type}
+  function fileInfoUrl(f) {
+    try {
+      const u = new URL(f.url, location.href);
+      if (u.pathname === "/api/proxy") return u.searchParams.get("u") || "";
+    } catch (e) {}
+    return "";
+  }
+  async function fetchFileInfo(m) {
+    const f = m && m.file;
+    if (!f || f._info) return;
+    const raw = fileInfoUrl(f);
+    if (!raw) return;
+    if (fileInfoCache.has(raw)) {
+      f._info = fileInfoCache.get(raw);
+      updateFileCard(m);
+      return;
+    }
+    try {
+      const d = await api("/api/fileinfo?u=" + encodeURIComponent(raw));
+      if (!d || (!d.name && !d.size && !d.content_type)) return;
+      if (m.file !== f || m.file.local) return;   // 期间已落盘/换对象，别覆盖本地卡片
+      f._info = d;
+      fileInfoCache.set(raw, d);
+      updateFileCard(m);
+    } catch (e) {}
+  }
+  function shouldWatchFile(m) {
+    if (!m || m.kind !== "file" || !m.file || m.file.local) return false;
+    // 只盯实时新到的/最近 10 分钟的：历史里下载失败的老文件不反复轮询
+    return !!m._live || (Date.now() - Number(m.ts || 0) < 10 * 60 * 1000);
+  }
+  function watchFileMessage(m) {
+    if (!shouldWatchFile(m)) return;
+    fetchFileInfo(m);       // 下载前先拿文件名/体积/类型（只读响应头，不下载）
+    const mid = String(m.mid);
+    if (fileWatchTimers.has(mid)) return;
+    fileWatchTimers.set(mid, 0);
+    let i = 0;
+    const tick = () => {
+      if (i >= FILE_WATCH_DELAYS.length) {
+        fileWatchTimers.delete(mid);
+        if (m.file && !m.file.local) {          // 下载一直没完成：恢复为可点击的普通卡片
+          m.file = Object.assign({}, m.file, { _giveUp: true });
+          updateFileCard(m);
+        }
+        return;
+      }
+      const wait = FILE_WATCH_DELAYS[i++];
+      const timer = setTimeout(async () => {
+        try {
+          const d = await api(`/api/bymids?mids=${encodeURIComponent(mid)}`);
+          const it = (d.items || []).find((x) => String(x.mid) === mid);
+          if (it && it.file && it.file.local) {
+            const info = m.file && m.file._info;
+            m.file = it.file;
+            if (info) {                     // 保留下载前拿到的体积，卡片上继续显示
+              m.file._info = info;
+              if (!m.file.size && info.size) m.file.size = info.size;
+            }
+            if (it.text) { m.text = it.text; m.own_text = it.own_text; }
+            fileWatchTimers.delete(mid);
+            syncFileReady(m);
+            return;
+          }
+        } catch (e) {}
+        tick();
+      }, wait);
+      fileWatchTimers.set(mid, timer);
+    };
+    tick();
+  }
+  function updateFileCard(m) {
+    if (!m || !m.file) return;
+    const node = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(m.mid))}"]`);
+    if (!node) return;
+    const old = node.querySelector(".m-file");
+    if (old) old.replaceWith(fileCardEl(m.file));
+  }
+  function syncFileReady(m) {
+    // 当前列表与各群缓存里可能是同一对象的副本，逐个更新，切群后也不会退回旧名字
+    const mid = String(m.mid);
+    const upd = (arr) => {
+      const x = (arr || []).find((y) => String(y.mid) === mid);
+      if (x && x !== m) { x.file = m.file; if (m.text) x.text = m.text; }
+    };
+    upd(S.items);
+    for (const k in S.groupCache) upd(S.groupCache[k] && S.groupCache[k].items);
+    const g = groupById(m.gid);
+    if (g && Number(g.last_ts) === Number(m.ts)) { g.preview = previewText(m); renderGroups(); }
+    updateFileCard(m);
+  }
   // ── 视频 / 链接分享 ─────────────────────────────────────────
+  // 把视频卡片按真实宽高比撑开：封面图和 metadata 探测共用同一套规则。
+  // 竖屏视频把卡片收窄（否则 340 宽会把竖屏拉成一大块）。
+  function applyVideoRatio(d, cover, w, h) {
+    if (!w || !h || !d.isConnected) return;
+    if (d.querySelector("video")) return;      // 已经在播放，别再改卡片尺寸
+    if (h > w) {
+      d.classList.add("portrait");
+      d.style.width = "min(232px, 100%)";
+    }
+    const ratio = `${w} / ${h}`;
+    cover.style.aspectRatio = ratio;
+    cover.style.height = "auto";
+    // 把比例留给播放器：否则 video 在元数据到达前按默认 300×150 排版，
+    // 宽撑满后只有 ~170 高，拿到真实比例才撑开——看起来就是"画面突然变大又变回去"。
+    d.dataset.ratio = ratio;
+  }
+
+  // 没有封面图时，微博只给播放地址，前端不知道视频是宽是扁。
+  // 默认的 176px 占位（约 1.92:1）对宽银幕视频偏矮、对竖屏偏扁：点开后不是
+  // 底下留一条黑边，就是卡片突然变高。这里在卡片滚进视口时，用 preload=metadata
+  // 的隐藏 <video> 先探一次真实宽高，把占位提前撑对——点开前后尺寸完全一致。
+  let ratioProbeIO = null;
+  let ratioProbeHost = null;
+  function probeVideoRatio(d, v) {
+    if (!v || !v.play || d.dataset.ratio || d.dataset.probe === "1") return;
+    d.dataset.probe = "1";
+    d.dataset.probeSrc = v.play;
+    if (!ratioProbeIO) {
+      ratioProbeIO = new IntersectionObserver((entries) => {
+        entries.forEach((en) => {
+          if (!en.isIntersecting) return;
+          ratioProbeIO.unobserve(en.target);
+          runRatioProbe(en.target);
+        });
+      }, { root: sc, rootMargin: "200px 0px" });
+    }
+    ratioProbeIO.observe(d);
+  }
+  function runRatioProbe(d) {
+    if (!d.isConnected || d.querySelector("video") || d.dataset.ratio) return;
+    const cover = d.querySelector(".v-cover");
+    const src = d.dataset.probeSrc;
+    if (!cover || !src) return;
+    if (!ratioProbeHost) {
+      ratioProbeHost = el("div", "v-probe-host");
+      ratioProbeHost.setAttribute("aria-hidden", "true");
+      document.body.appendChild(ratioProbeHost);
+    }
+    const pv = document.createElement("video");
+    pv.preload = "metadata";
+    pv.muted = true;
+    pv.playsInline = true;
+    const done = () => {
+      pv.removeAttribute("src");
+      try { pv.load(); } catch (e) {}
+      if (pv.parentNode) pv.parentNode.removeChild(pv);
+    };
+    pv.addEventListener("loadedmetadata", () => {
+      applyVideoRatio(d, cover, pv.videoWidth, pv.videoHeight);
+      done();
+    }, { once: true });
+    pv.addEventListener("error", done, { once: true });
+    pv.src = src;
+    ratioProbeHost.appendChild(pv);
+  }
   function videoCard(m, v) {
     const d = el("div", "m-video-card");
     const cover = el("div", "v-cover");
@@ -188,24 +416,17 @@
       const img = new Image();
       img.alt = "";
       img.decoding = "async";
-      img.onload = () => {
-        const w = img.naturalWidth, h = img.naturalHeight;
-        if (!w || !h) return;
-        if (h > w) {
-          d.classList.add("portrait");
-          d.style.width = "min(232px, 100%)";
-        }
-        cover.style.aspectRatio = `${w} / ${h}`;
-        cover.style.height = "auto";
-        // 把比例留给播放器：否则 video 在元数据到达前按默认 300×150 排版，
-        // 宽撑满后只有 ~170 高，拿到真实比例才撑开——看起来就是"画面突然变大又变回去"。
-        d.dataset.ratio = `${w} / ${h}`;
+      img.onload = () => applyVideoRatio(d, cover, img.naturalWidth, img.naturalHeight);
+      img.onerror = () => {
+        cover.classList.add("noimg");
+        img.remove();
+        probeVideoRatio(d, v);   // 封面挂了就退回探测播放地址
       };
-      img.onerror = () => { cover.classList.add("noimg"); img.remove(); };
       img.src = v.cover;
       cover.appendChild(img);
     } else {
       cover.classList.add("noimg");
+      probeVideoRatio(d, v);
     }
     // 时长角标：15 分钟的片子和 15 秒的短片一眼分得开（mt=10 的库内视频没有时长，不显示）
     const dur = Number(v.duration) || 0;
@@ -259,6 +480,15 @@
       if (h > cur + 1) box.style.height = h.toFixed(2) + "px";
     };
     vid.addEventListener("loadeddata", lockBoxHeight, { once: true });
+    // 真实宽高比一到就把播放框校正到画面实际高度（可能变矮）：
+    // 封面/探测比例不准、或用户点得比探测快时兜底，避免下方留一条黑底。
+    vid.addEventListener("loadedmetadata", () => {
+      if (!vid.isConnected || document.fullscreenElement) return;
+      const w = vid.videoWidth, h = vid.videoHeight;
+      if (w && h) vid.style.aspectRatio = `${w} / ${h}`;
+      const bh = vid.getBoundingClientRect().height;
+      if (bh > 0) box.style.height = bh.toFixed(2) + "px";
+    }, { once: true });
     // 播放器自身的点击（暂停/拖动进度条）不要冒泡回 card：
     // card 上挂着「点击播放」的重建逻辑，冒泡过去会把 video 整个重建、进度归零。
     ["click", "mousedown", "pointerdown"].forEach((ev) =>
@@ -292,7 +522,7 @@
       // 分享视频的 href 就是 video.weibo.com/show?fid=…（链接卡片时代点开的就是它）
       if (v.href) {
         const a = el("a", "v-open", "在浏览器打开");
-        a.href = v.href; a.target = "_blank"; a.rel = "noopener";
+        a.href = shareHttpsUrl(v.href); a.target = "_blank"; a.rel = "noopener";
         a.addEventListener("click", (e) => e.stopPropagation());
         acts.appendChild(a);
       }
@@ -452,13 +682,14 @@
   }
   function linkShareCard(v) {
     const a = el("a", "m-share-card");
-    a.href = v.href;
+    const href = shareHttpsUrl(v.href);
+    a.href = href;
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     let host = "";
-    try { host = new URL(v.href).hostname; } catch (e) {}
+    try { host = new URL(href).hostname; } catch (e) {}
     a.innerHTML = `<span class="s-ico">🔗</span><span class="s-main">`
-      + `<span class="s-title">${esc(v.title || host || v.href)}</span>`
+      + `<span class="s-title">${esc(v.title || host || href)}</span>`
       + `<span class="s-url">${esc(host)} · 点击在浏览器打开</span></span>`;
     return a;
   }
@@ -503,8 +734,8 @@
       return u ? emojiImg(u, name, opts.big) : m0;
     });
     // 链接
-    s = s.replace(/(https?:\/\/[^\s<>"'）)】]+)/g,
-      '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+    s = s.replace(/(https?:\/\/[^\s<>"'）)】]+)/gi,
+      (m0) => `<a href="${shareHttpsUrl(m0)}" target="_blank" rel="noopener noreferrer">${m0}</a>`);
     // @提及
     s = s.replace(/(^|[\s（(【「，。；;!！?？:：])@([\u4e00-\u9fa5A-Za-z0-9_\-.]{1,24})/g,
       (m0, pre, name) => `${pre}<span class="mention">@${opts.mention ? opts.mention(name) : name}</span>`);
@@ -589,6 +820,40 @@
     "位置": "📍", "[位置]": "📍", "名片": "👤", "[名片]": "👤",
     "红包": "🧧", "[红包]": "🧧", "转账": "💰", "[转账]": "💰",
   };
+
+  // 引用回复：目标消息 →「被引用部分」。口径与 backend/quoting.py::quote_source 一致
+  // （平台引用媒体消息时只复制类型名，不复制媒体本体；卡片按「微博/链接」）。
+  // 后端发送时以库内全文重新拼装，这里只负责预览和「有没有内容可引用」的判断。
+  function msgQuoteSource(m) {
+    if (!m) return "";
+    const kind = m.kind || "normal";
+    if (kind === "redpacket") return "红包";
+    if (Number(m.media_type) === 15) return "动画表情";
+    const byKind = { image: "图片", voice: "语音", file: "文件", video: "视频" };
+    if (byKind[kind]) return byKind[kind];
+    if (kind === "card" || kind === "minicard") {
+      const c = (m.cards && m.cards[0]) || {};
+      let isWb = c.kind === "weibo";
+      if (!isWb && c.url) {
+        try { isWb = /(^|\.)weibo\.(com|cn)$/i.test(new URL(c.url).hostname); } catch (e) {}
+      }
+      return isWb ? "微博" : "链接";
+    }
+    const t = String(m.text == null ? "" : m.text);
+    if (!t.trim() && m.images && m.images.length) return "图片";
+    return t;
+  }
+  // 预览用：引用内容里的换行/连续空白压成一行，避免把引用条撑高
+  function msgQuotePreview(src) {
+    return String(src || "").replace(/\s+/g, " ").trim();
+  }
+  // 引用条的预览文本：目标自己也是引用消息时，显示它的「本层发言」而不是整段嵌套结构
+  // （发送时仍然按平台格式复制整段原文，这里只是给人看的）。
+  function msgQuotePreviewOf(m) {
+    if (!m) return "";
+    if (m.quote && String(m.own_text || "").trim()) return msgQuotePreview(m.own_text);
+    return msgQuotePreview(msgQuoteSource(m));
+  }
   // 引用块：ctx={gid,mid,ts} 供"跳转到原消息"使用；每层带独立跳转按钮
   // 每层结构（与原始文本顺序一致）：更内层的引用（被引用的消息）在上，本层作者+正文在下
   function quoteHtml(q, depth, ctx) {
@@ -638,10 +903,62 @@
     return d;
   }
 
+  // 文件卡片：实时消息下载完成前显示「文件接收中…」，避免卡片上只有「分享文件」
+  // 或「未命名文件」；下载完成后由 watchFileMessage 原地替换成本函数生成的新卡片。
+  function fileCardEl(f) {
+    const a = el("a", "m-file");
+    const pending = filePending(f);
+    const meta = f._info || null;
+    const metaName = meta && meta.name ? meta.name : "";
+    const displayName = metaName || f.name;
+    const viewable = !pending && fileViewable(displayName);
+    const sizeTxt = fmtBytes((meta && meta.size) || f.size);
+    if (pending) {
+      a.classList.add("pending");
+      a.title = "文件正在下载，完成后自动显示文件名";
+    } else if (f.url) {
+      a.href = f.url;
+      if (viewable) {
+        a.target = "_blank"; a.rel = "noopener";
+      } else {
+        // 直接下载：download 属性 + 不设 target，Chrome 就不会先开空白标签页
+        // （开了再被下载关掉，看起来像闪一下新窗口）
+        a.setAttribute("download", displayName || "download");
+      }
+    } else {
+      a.classList.add("disabled");
+    }
+    const ext = pending ? (metaName ? fileExtLabel(metaName) : "FILE") : fileExtLabel(displayName);
+    const shownName = pending ? (metaName || "文件接收中…") : displayName;
+    const sizePart = sizeTxt ? " · " + sizeTxt : "";
+    const hint = pending
+      ? (meta ? ("正在下载" + sizePart) : "正在获取文件信息…")
+      : (!f.url ? "文件尚未保存到本地"
+        : viewable ? (f.local ? "本地文件 · 点击在浏览器中打开" : "在线获取 · 点击在浏览器中打开")
+        : (f.local ? "本地文件 · 点击下载" : "在线获取 · 点击下载")) + sizePart;
+    const unknown = !pending && (!displayName || displayName === "未命名文件");
+    const shown = unknown ? "文件（文件名未知）" : shownName;
+    const tip = unknown ? ((!f.url ? "文件尚未保存到本地" : "文件名未知 · 点击下载") + sizePart) : hint;
+    a.innerHTML = `<span class="f-icon">${esc(unknown ? "FILE" : ext)}</span>
+      <span><div class="f-name">${esc(shown)}</div>
+      <div class="f-hint">${esc(tip)}</div></span>`;
+    if (f.url && !viewable && !pending) a.addEventListener("click", () => toast(`开始下载：${displayName}`));
+    return a;
+  }
+
+  function roleHas(ids, sid) {
+    const n = Number(sid || 0);
+    if (!n || !ids) return false;
+    if (Array.isArray(ids)) return ids.some((x) => Number(x) === n);
+    if (typeof ids === "object") return Object.prototype.hasOwnProperty.call(ids, String(n));
+    return false;
+  }
+
   function renderMsg(m, groupFirst, isTarget) {
     const daySet = groupFirst === undefined;
     const wrap = el("div", "msg" + (groupFirst ? "" : " grouped") + (isTarget ? " target" : ""));
     wrap.dataset.mid = m.mid;
+    wrap.dataset.gid = String(m.gid || 0);   // 表态更新按群校验，避免串栏/串群覆盖
     wrap.dataset.ts = String(m.ts || 0);   // 双栏折叠汇总条定位需要
     // 悬浮头像用：连发消息只有第一条有头像 → 记住是否组首、发件人信息
     wrap.dataset.gfirst = groupFirst === undefined ? "0" : (groupFirst ? "1" : "0");
@@ -649,8 +966,10 @@
     wrap.dataset.sid = String(m.sender_id || 0);
     wrap.dataset.savatar = m.avatar || "";
     wrap.dataset.kind = m.kind || "normal";   // 供双栏「重新署名」判断：图片/视频/文件高度不稳，不参与间距判定
-    const ownerId = S.owners[String(m.gid)];
+    const gidKey = String(m.gid || 0);
+    const ownerId = S.owners[gidKey];
     const isOwner = !!ownerId && Number(m.sender_id) === Number(ownerId);
+    const isGuest = !isOwner && roleHas(S.guests[gidKey], m.sender_id);
 
     if (m.kind === "system" || m.kind === "recall" || m.kind === "redpacket") {
       wrap.className = "msg-system" + (isTarget ? " target" : "");
@@ -701,6 +1020,7 @@
     }
 
     if (isOwner) wrap.classList.add("owner");
+    else if (isGuest) wrap.classList.add("guest");
     wrap.appendChild(el("span", "m-ptime", fmtTimeSec(m.ts)));
 
     // 头像：组首头像统一由 .msg-run > .run-av 提供（在滚动内容里、能 sticky 吸顶），
@@ -749,13 +1069,31 @@
     if (m.images && m.images.length) {
       const grid = el("div", "m-images");
       const liveV = (m.live && m.live.video && m.images.length === 1) ? m.live.video : null;
-      m.images.forEach((u) => {
+      m.images.forEach((u, imgIdx) => {
+        const cell = el("span", "m-img-item");
         const img = el("img", "m-image" + (m.kind === "image" ? "" : " emoji-pic"));
         img.src = u; img.loading = "lazy"; img.alt = "[图片]";
         applyImgDims(img, u);            // 预留真实宽高比，加载完成时不再撑高
         if (liveV) img.dataset.live = liveV;
         img.addEventListener("click", () => showLightbox(u, liveV, img));
-        grid.appendChild(img);
+        cell.appendChild(img);
+        // 从「已经显示出来的」图片收藏：只传 mid + 图片序号，服务端回库
+        // 走现有安全媒体读取路径；不在前端传 URL / 路径。
+        const favoritable = !m.recalled && ((m.kind === "image" && [1, 9].includes(Number(m.media_type)))
+          || (m.kind === "minicard" && Number(m.media_type) === 15));
+        if (m.mid != null && favoritable && cpVisible() && !SC_STATIC) {
+          const fb = el("button", "m-fav-btn");
+          fb.type = "button";
+          fb.textContent = "☆";
+          fb.title = m.media_type === 15 ? "收藏这个动画表情到本地" : "收藏这张图片到本地";
+          fb.setAttribute("aria-label", fb.title);
+          fb.addEventListener("click", (ev) => {
+            ev.preventDefault(); ev.stopPropagation();
+            cpFavFromMessage(m, imgIdx, fb);
+          });
+          cell.appendChild(fb);
+        }
+        grid.appendChild(cell);
       });
       if (liveV) attachLive(grid, liveV);
       pbody.appendChild(grid);
@@ -763,41 +1101,22 @@
 
     // 文件
     if (m.kind === "file" && m.file) {
-      const f = m.file;
-      const a = el("a", "m-file");
-      const viewable = fileViewable(f.name);
-      if (f.url) {
-        a.href = f.url;
-        if (viewable) {
-          a.target = "_blank"; a.rel = "noopener";
-        } else {
-          // 直接下载：download 属性 + 不设 target，Chrome 就不会先开空白标签页
-          // （开了再被下载关掉，看起来像闪一下新窗口）
-          a.setAttribute("download", f.name || "download");
-        }
-      } else { a.classList.add("disabled"); }
-      const ext = (f.name.split(".").pop() || "?").toUpperCase().slice(0, 4);
-      const hint = !f.url ? "文件尚未保存到本地"
-        : viewable ? (f.local ? "本地文件 · 点击在浏览器中打开" : "在线获取 · 点击在浏览器中打开")
-        : (f.local ? "本地文件 · 点击下载" : "在线获取 · 点击下载");
-      a.innerHTML = `<span class="f-icon">${esc(ext)}</span>
-        <span><div class="f-name">${esc(f.name)}</div>
-        <div class="f-hint">${hint}</div></span>`;
-      if (f.url && !viewable) a.addEventListener("click", () => toast(`开始下载：${f.name}`));
-      pbody.appendChild(a);
+      pbody.appendChild(fileCardEl(m.file));
+      watchFileMessage(m);
     }
 
     // 链接卡片
     if ((m.kind === "card" || m.kind === "minicard") && m.cards && m.cards.length) {
       m.cards.slice(0, 2).forEach((c) => {
         const a = el("a", "m-card");
-        if (c.url) { a.href = c.url; a.target = "_blank"; a.rel = "noopener"; }
+        const curl = c.url ? shareHttpsUrl(c.url) : "";
+        if (curl) { a.href = curl; a.target = "_blank"; a.rel = "noopener"; }
         const cardPics = (c.pics || []).filter((p) => p && p.thumb);
         if (cardPics.length) a.classList.add("has-pics");
         const pic = (!cardPics.length && c.pic)
           ? `<img class="c-pic" src="${esc(proxyPic(c.pic))}" loading="lazy" onerror="this.style.display='none'">` : "";
         let host = "";
-        try { host = c.url ? new URL(c.url).hostname : ""; } catch (e) {}
+        try { host = curl ? new URL(curl).hostname : ""; } catch (e) {}
         const isWb = c.kind === "weibo" || /weibo\.(com|cn)$/i.test(host);
         const isWx = c.kind === "wechat" || /(^|\.)mp\.weixin\.qq\.com$/i.test(host);
         const badge = isWb ? "微博" : (isWx ? "微信公众号" : (host || "链接"));
@@ -818,7 +1137,7 @@
         const rtl = a.querySelector(".c-rt-link");
         if (rtl) rtl.addEventListener("click", (e) => {
           e.preventDefault(); e.stopPropagation();
-          window.open(rtl.dataset.rtUrl, "_blank", "noopener");
+          window.open(shareHttpsUrl(rtl.dataset.rtUrl), "_blank", "noopener");
         });
         const rtv = a.querySelector(".c-rt-video");
         if (rtv) rtv.addEventListener("click", (e) => {
@@ -844,8 +1163,8 @@
     // 语音消息（media_type=4）
     if (m.kind === "voice" && m.voice) pbody.appendChild(voiceCard(m));
 
-    // 表态（态度/点赞）chips
-    const atts = S.attOv.get(String(m.mid)) || m.attitudes || [];
+    // 表态（态度/点赞）chips（覆盖按 gid+mid 取，空数组=明确清除）
+    const atts = attitudeFor(m);
     if (atts && atts.length) {
       const d = el("div", "m-atts");
       d.innerHTML = atts.slice(0, 12).map(attChipHtml).join("");
@@ -873,8 +1192,47 @@
     }
 
     wrap.appendChild(body);
+
+    // 悬停操作（右上角，精确时间左侧）：引用 + 撤回。.msg 本身是相对定位；
+    // 分享挑选模式（body.pick-mode）和不可发送时由 CSS 隐藏，避免抢点击。
+    // 撤回只给自己的消息：微博只允许撤回自己发的（own_uid 来自 /api/send/info）。
+    // 平台没有本地时间门槛——普通成员超过 3 分钟由服务端拒绝，群主实测更早也能撤。
+    if (!m.recalled) {
+      const acts = el("div", "m-acts");
+      if (isOwnMessage(m)) {
+        const rcb = el("button", "m-recall-btn");
+        rcb.type = "button";
+        rcb.dataset.mid = String(m.mid);
+        rcb.dataset.gid = String(m.gid || 0);
+        const rt = "撤回这条消息（群里显示「撤回了一条消息」，本地仍保留原文）";
+        rcb.title = rt;
+        rcb.setAttribute("aria-label", rt);
+        rcb.innerHTML = '<span class="mq-ico" aria-hidden="true">↶</span><span>撤回</span>';
+        acts.appendChild(rcb);
+      }
+      const qsrc = msgQuoteSource(m);
+      if (String(qsrc || "").trim()) {
+        const peekAll = msgQuotePreviewOf(m);
+        const who = String(m.sender_name || "").trim();
+        const title = `引用${who ? " " + who : ""}的这条消息：${peekAll.slice(0, 18)}${peekAll.length > 18 ? "…" : ""}`;
+        const qb = el("button", "m-quote-btn");
+        qb.type = "button";
+        qb.dataset.mid = String(m.mid);
+        qb.title = title;
+        qb.setAttribute("aria-label", title);
+        qb.innerHTML = '<span class="mq-ico" aria-hidden="true">↩</span><span>引用</span>';
+        acts.appendChild(qb);
+      }
+      if (acts.children.length) wrap.appendChild(acts);
+    }
     scheduleQuoteResolve();
     return wrap;
+  }
+
+  // 自己的消息（撤回入口只在自家消息上出现）
+  function isOwnMessage(m) {
+    const own = Number((S.send || {}).own_uid || 0);
+    return !!own && !!m && Number(m.sender_id) === own;
   }
 
   // 被撤回消息：弱化显示 + "已撤回"标记
@@ -928,12 +1286,13 @@
   // 转发微博：被转发的原博（作者 + 正文 + 配图），点「原博」在新标签打开
   function rtHTML(rt) {
     if (!rt || (!rt.text && !rt.author)) return "";
+    const rtUrl = shareHttpsUrl(rt.url);
     const pics = (rt.pics || []).filter((p) => p && p.thumb);
     const hasTcn = /https?:\/\/t\.cn\/\w+/.test(rt.text || "");   // 视频原博通常带 t.cn 视频链接
     // 这个 chip 默认藏着：渲染后由 probeRtVideos() 去探一下，确认是视频才显示。
     // 只凭「正文里有 t.cn」就当视频会骗人（实测 24 条里 10 条不是视频：文章/已删/无权限）。
-    const acts = (hasTcn && rt.url ? `<span class="c-rt-video" hidden data-rt-url="${esc(rt.url)}" title="解析并播放原博视频">▶ 原博视频</span>` : "") +
-      (rt.url ? `<span class="c-rt-link" data-rt-url="${esc(rt.url)}" title="在新标签打开原博">原博 ↗</span>` : "");
+    const acts = (hasTcn && rtUrl ? `<span class="c-rt-video" hidden data-rt-url="${esc(rtUrl)}" title="解析并播放原博视频">▶ 原博视频</span>` : "") +
+      (rtUrl ? `<span class="c-rt-link" data-rt-url="${esc(rtUrl)}" title="在新标签打开原博">原博 ↗</span>` : "");
     const rtPub = pubTimeText(rt.created);
     return `<div class="c-rt">` +
       `<div class="c-rt-head"><span class="c-rt-by">@${esc(rt.author || "")}</span>` +
@@ -968,7 +1327,7 @@
     }
   }
   async function rtvProbe(chip) {
-    const url = chip.dataset.rtUrl;
+    const url = shareHttpsUrl(chip.dataset.rtUrl);
     if (!url) return;
     const apply = (r) => {
       if (!chip.isConnected || !r || !r.video || !r.play) return;   // 不是视频：chip 一直藏着
@@ -1035,7 +1394,7 @@
   async function rtPlayVideo(chip) {
     if (chip.dataset.busy) return;
     const box = chip.closest(".c-rt");
-    const url = chip.dataset.rtUrl;
+    const url = shareHttpsUrl(chip.dataset.rtUrl);
     const label = chip.textContent;
     chip.dataset.busy = "1";
     chip.textContent = "解析中…";
@@ -1047,7 +1406,7 @@
       const r = await fetch("/api/rtvideo?u=" + encodeURIComponent(url)).then((x) => x.json());
       if (!r || !r.ok || !r.video || !r.play) {
         // chip 只在探明是视频时才显示，走到这里基本是「刚被删/权限变了」→ 打开原博兜底
-        const tgt = (r && r.page_url) || url;
+        const tgt = shareHttpsUrl((r && r.page_url) || url);
         try { window.open(tgt, "_blank", "noopener"); } catch (e) {}
         reset("已打开原博", 1500);
         return;
@@ -1086,15 +1445,16 @@
 
   // 链接卡片正文预览：微博博文（后端从库内 status 提取 / 联网补全）、普通网页（og+正文）
   function enhanceCard(cardEl, c, isWb) {
-    if (!c.url || !/^https?:/i.test(c.url)) return;
+    const curl = shareHttpsUrl(c.url);
+    if (!curl || !/^https?:/i.test(curl)) return;
     const need = !isWb || !c.desc || c.truncated; // 微博卡片缺正文或长文截断时才联网
     if (!need) return;
-    let p = S.linkPreviews.get(c.url);
+    let p = S.linkPreviews.get(curl);
     if (!p) {
-      p = fetch("/api/linkpreview?u=" + encodeURIComponent(c.url))
+      p = fetch("/api/linkpreview?u=" + encodeURIComponent(curl))
         .then((r) => r.json())
         .catch(() => ({ ok: false }));
-      S.linkPreviews.set(c.url, p);
+      S.linkPreviews.set(curl, p);
     }
     p.then((data) => {
       if (!data || !data.ok || !cardEl.isConnected) return;
@@ -1184,19 +1544,86 @@
     return `<span class="att-chip">${esc(a.name)}${cnt}</span>`;
   }
 
-  // 表态更新后刷新已渲染消息的 chips
-  function updateAttitudeDom(mid) {
-    const node = listEl.querySelector(`.msg[data-mid="${mid}"]`);
+  // 表态覆盖缓存：按「群 + 消息」定位（mid 虽是全局唯一，仍显式校验 gid）。
+  // 只留最近的若干条，避免长时间运行无限增长；[] 是明确清除，不能用 || 回退。
+  const ATT_OV_LIMIT = 400;
+  function attKey(gid, mid) { return String(gid) + ":" + String(mid); }
+  function attitudeFor(m) {
+    if (!m) return [];
+    const k = attKey(m.gid, m.mid);
+    if (S.attOv.has(k)) return S.attOv.get(k) || [];
+    return Array.isArray(m.attitudes) ? m.attitudes : [];
+  }
+  function rememberAttitude(gid, mid, atts) {
+    const k = attKey(gid, mid);
+    if (S.attOv.has(k)) S.attOv.delete(k);   // 重新插入 = 最近使用
+    S.attOv.set(k, atts);
+    while (S.attOv.size > ATT_OV_LIMIT) {
+      const first = S.attOv.keys().next().value;
+      S.attOv.delete(first);
+    }
+  }
+
+  // 实时表态：先更新内存里的消息对象（当前列表 + 各群缓存），再按群校验后改 DOM。
+  // 不能只改 DOM：切群/重渲染/合并双栏重建后，标签会退回旧值或丢覆盖。
+  function applyAttitudeUpdate(ev) {
+    const gid = Number(ev && ev.gid);
+    const mid = String((ev && ev.mid) || "");
+    const atts = ev && Array.isArray(ev.attitudes) ? ev.attitudes.slice() : null;
+    if (!Number.isFinite(gid) || gid <= 0 || !mid || !atts) return false;
+    rememberAttitude(gid, mid, atts);
+    const seen = new Set();
+    const apply = (arr) => {
+      if (!Array.isArray(arr) || seen.has(arr)) return;
+      seen.add(arr);
+      for (const m of arr) {
+        if (m && Number(m.gid) === gid && String(m.mid) === mid) {
+          m.attitudes = atts.slice();
+        }
+      }
+    };
+    apply(S.items);
+    for (const k in S.groupCache) {
+      const c = S.groupCache[k];
+      if (c && c.items) apply(c.items);
+    }
+    // 引用跳转保留的是来源快照；覆盖缓存淘汰后回跳也不能复活旧表态。
+    for (const frame of (S.jumpStack || [])) {
+      if (frame) apply(frame.items);
+    }
+    // 只有事件所属群在视口内才改 DOM；合并视图按栏（data-gid）再校验一次
+    const inView = S.merge ? (S.mergeGids || []).some((g) => Number(g) === gid)
+                           : Number(S.current) === gid;
+    if (inView) updateAttitudeDom(gid, mid);
+    return true;
+  }
+
+  // 表态更新后刷新已渲染消息的 chips（必须核对消息所属群，防止双栏串栏）
+  function updateAttitudeDom(gid, mid) {
+    const node = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(mid))}"][data-gid="${CSS.escape(String(gid))}"]`);
     if (!node) return;
-    const atts = S.attOv.get(mid) || [];
+    let nodeGid = Number((node.dataset && node.dataset.gid) || 0);
+    if (!nodeGid && node.closest) {
+      const col = node.closest(".mg-col[data-gid]");
+      if (col) nodeGid = Number(col.dataset.gid || 0);
+    }
+    if (!nodeGid || nodeGid !== Number(gid)) return;
+    const atts = S.attOv.get(attKey(gid, mid)) || [];
     let d = node.querySelector(".m-atts");
-    if (!atts.length) { if (d) d.remove(); return; }
+    if (!atts.length) {
+      if (d) {
+        d.remove();
+        if (S.merge) scheduleMgSettle(30);
+      }
+      return;
+    }
     if (!d) {
       d = el("div", "m-atts");
       const body = node.querySelector(".m-body") || node;
       body.appendChild(d);
     }
     d.innerHTML = atts.slice(0, 12).map(attChipHtml).join("");
+    if (S.merge) scheduleMgSettle(30);
   }
 
   function daySepEl(ts) {
@@ -1290,8 +1717,14 @@
     if (S.nameColor === "color") nm.style.color = colorFor(sid);
     nm.addEventListener("click", () => openMemberSearch(sid, name));
     head.appendChild(nm);
-    const ownerId = S.owners[String((m && m.gid) || gid || 0)];
-    if (ownerId && Number(sid) === Number(ownerId)) head.appendChild(el("span", "m-owner-tag", "群主"));
+    const gidKey = String((m && m.gid) || gid || 0);
+    const ownerId = S.owners[gidKey];
+    if (ownerId && Number(sid) === Number(ownerId)) {
+      head.appendChild(el("span", "m-owner-tag", "群主"));
+    } else {
+      if (roleHas(S.admins[gidKey], sid)) head.appendChild(el("span", "m-admin-tag", "管理员"));
+      if (roleHas(S.guests[gidKey], sid)) head.appendChild(el("span", "m-guest-tag", "特邀嘉宾"));
+    }
     const t = el("span", "m-time", fmtTime(ts));
     t.title = fullTime(ts);
     head.appendChild(t);
@@ -3384,14 +3817,694 @@
   // ── 群列表 ─────────────────────────────────────────────
   function groupById(gid) { return S.groups.find((g) => Number(g.gid) === Number(gid)); }
 
+  // ── 监控群设置 ─────────────────────────────────────────
+  // 保存只改 config.json；本进程的 CFG / 群列表 / Pipeline / 实时连接都保持
+  // 原样，所以界面必须同时显示「当前生效」和「待重启生效」，绝不能把侧栏
+  // 列表换成新选择来假装已经生效。
+  const GS = {
+    data: null,
+    selection: [],
+    joinedIds: new Set(),
+    loading: false,
+    saving: false,
+    seq: 0,             // 每次打开/关闭/重新加载都自增：旧异步结果直接丢弃
+    error: "",
+    status: "",
+    statusCls: "",
+    trigger: null,
+  };
+
+  function gsGidOf(x) {
+    if (x && typeof x === "object") x = x.gid;
+    if (typeof x !== "number" || !isFinite(x) || Math.floor(x) !== x
+        || x <= 0 || x > Number.MAX_SAFE_INTEGER) return 0;
+    return x;
+  }
+  // 纯函数：Node 测试直接抽取这几段（不依赖 DOM / 网络）。
+  function gsNormalizeGids(list) {
+    const out = [];
+    (Array.isArray(list) ? list : []).forEach((x) => {
+      const g = gsGidOf(x);
+      if (g && out.indexOf(g) < 0) out.push(g);
+    });
+    return out;
+  }
+  function gsSameGids(a, b) {
+    const x = gsNormalizeGids(a), y = gsNormalizeGids(b);
+    if (x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
+    return true;
+  }
+  function gsToggleGid(selected, gid, checked) {
+    const g = gsGidOf(gid);
+    let out = gsNormalizeGids(selected);
+    if (!g) return out;
+    if (checked) {
+      if (out.indexOf(g) < 0) out.push(g);
+    } else {
+      out = out.filter((x) => x !== g);
+    }
+    return out;
+  }
+  function gsInitialSelection(pending, current, joined, pendingRestart) {
+    const ids = new Set(gsNormalizeGids(joined));
+    return gsNormalizeGids(pendingRestart ? pending : current).filter((g) => ids.has(g));
+  }
+  // 原配置里有、但这次「已加入的群」里没有的群：界面要明确提示，
+  // 不能悄悄从选择里消失。
+  function gsMissingConfigured(data) {
+    if (!data) return [];
+    const ids = new Set(gsNormalizeGids((data.joined || []).map((g) => g.gid)));
+    const source = data.pending_restart ? data.pending : data.current;
+    return gsNormalizeGids(source).filter((g) => !ids.has(g));
+  }
+  function gsSelectionError(selection, joined) {
+    const sel = gsNormalizeGids(selection);
+    if (!sel.length) return "至少选择一个要监控的群。";
+    const ids = new Set(gsNormalizeGids(joined));
+    const missing = sel.filter((g) => !ids.has(g));
+    if (missing.length) {
+      return "这些群已不在已加入列表里：" + missing.join("、") + "。请重新加载后再保存。";
+    }
+    return "";
+  }
+  window.__wcd = window.__wcd || {};
+  window.__wcd.settings = {
+    same: gsSameGids,
+    normalize: gsNormalizeGids,
+    toggle: gsToggleGid,
+    initial: gsInitialSelection,
+    missing: gsMissingConfigured,
+    selectionError: gsSelectionError,
+    state: () => GS,
+  };
+
+  function gsEntries(list) {
+    return (Array.isArray(list) ? list : []).map((g) => ({
+      gid: gsGidOf(g),
+      name: (g && g.name) || ("群 " + gsGidOf(g)),
+    })).filter((g) => g.gid);
+  }
+  function gsChipHtml(g, pending) {
+    return `<span class="gs-chip${pending ? " pending" : ""}">`
+      + `<b>${esc(g.name)}</b><span>${g.gid}</span></span>`;
+  }
+  function gsRenderChips(id, list, pending, emptyText) {
+    const box = $(id);
+    if (!box) return;
+    const items = gsEntries(list);
+    if (!items.length) {
+      box.innerHTML = `<span class="gs-chip empty">${esc(emptyText)}</span>`;
+      return;
+    }
+    box.innerHTML = items.map((g) => gsChipHtml(g, pending)).join("");
+  }
+  function gsSetStatus(text, cls) {
+    GS.status = text || "";
+    GS.statusCls = cls || "";
+  }
+  function gsSyncSelectionUI() {
+    const save = $("gs-save");
+    const sel = gsNormalizeGids(GS.selection);
+    GS.selection = sel;
+    const err = GS.data ? gsSelectionError(sel, (GS.data.joined || []).map((g) => g.gid)) : "";
+    const count = $("gs-selection");
+    if (count) {
+      count.textContent = GS.data
+        ? (sel.length ? `已选 ${sel.length} 个群` : "尚未选择群")
+        : "";
+    }
+    if (save) {
+      save.disabled = !(GS.data && GS.data.can_edit && !GS.loading && !GS.saving
+                        && !err);
+      save.textContent = GS.saving ? "保存中…" : "保存";
+    }
+    const cancel = $("gs-cancel"), close = $("gs-close");
+    if (cancel) cancel.disabled = !!GS.saving;
+    if (close) close.disabled = !!GS.saving;
+    const retry = $("gs-retry");
+    if (retry) retry.disabled = !!(GS.saving || GS.loading);
+    const list = $("gs-list");
+    if (list) {
+      list.querySelectorAll(".gs-item").forEach((row) => {
+        const gid = Number(row.dataset.gid || 0);
+        const cb = row.querySelector("input[type=checkbox]");
+        if (cb) {
+          cb.checked = sel.indexOf(gid) >= 0;
+          cb.disabled = !(GS.data && GS.data.can_edit) || !!GS.saving;
+        }
+        const ord = row.querySelector(".gs-order");
+        if (ord) {
+          const n = sel.indexOf(gid);
+          ord.textContent = n >= 0 ? "#" + (n + 1) : "";
+          ord.classList.toggle("on", n >= 0);
+        }
+      });
+    }
+  }
+  function gsRenderList() {
+    const list = $("gs-list");
+    if (!list) return;
+    list.innerHTML = "";
+    if (!GS.data || GS.loading || !GS.data.joined || !GS.data.joined.length) return;
+    GS.data.joined.forEach((g) => {
+      const gid = gsGidOf(g);
+      if (!gid) return;
+      const row = document.createElement("label");
+      row.className = "gs-item";
+      row.dataset.gid = String(gid);
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = String(gid);
+      cb.disabled = !GS.data.can_edit;
+      cb.setAttribute("aria-label", `${g.name || ("群 " + gid)}（群号 ${gid}）`);
+      cb.addEventListener("change", () => {
+        GS.selection = gsToggleGid(GS.selection, gid, cb.checked);
+        gsSetStatus("", "");
+        gsSyncSelectionUI();
+      });
+      const main = document.createElement("span");
+      main.className = "gs-item-main";
+      const name = document.createElement("span");
+      name.className = "gs-item-name";
+      name.textContent = g.name || ("群 " + gid);
+      const meta = document.createElement("span");
+      meta.className = "gs-item-meta";
+      meta.textContent = "群号 " + gid
+        + (typeof g.member_count === "number" ? ` · ${g.member_count} 人` : "");
+      main.appendChild(name);
+      main.appendChild(meta);
+      const ord = document.createElement("span");
+      ord.className = "gs-order";
+      row.appendChild(cb);
+      row.appendChild(main);
+      row.appendChild(ord);
+      list.appendChild(row);
+    });
+    gsSyncSelectionUI();
+  }
+  function gsRender() {
+    const data = GS.data;
+    gsRenderChips("gs-current", data ? data.current : [], false,
+                  data && !data.current.length ? "这台服务当前没有监控群"
+                    : (GS.error ? "未读取到当前配置" : "读取中…"));
+    const pendingWrap = $("gs-pending-wrap");
+    if (pendingWrap) pendingWrap.classList.toggle("hidden", !(data && data.pending_restart));
+    if (data && data.pending_restart) {
+      gsRenderChips("gs-pending", data.pending, true, "");
+    }
+    const status = $("gs-status");
+    if (status) {
+      status.textContent = GS.status || "";
+      status.className = "gs-status" + (GS.statusCls ? " " + GS.statusCls : "");
+    }
+    const loading = $("gs-loading");
+    if (loading) loading.classList.toggle("hidden", !GS.loading);
+    const errorBox = $("gs-error"), errorText = $("gs-error-text");
+    if (errorBox) errorBox.classList.toggle("hidden", !GS.error);
+    if (errorText) errorText.textContent = GS.error || "";
+    const emptyBox = $("gs-empty");
+    if (emptyBox) {
+      emptyBox.classList.toggle("hidden",
+        !(data && !GS.loading && !GS.error && !(data.joined || []).length));
+    }
+    const count = $("gs-count");
+    if (count) {
+      count.textContent = data && !GS.loading && (data.joined || []).length
+        ? `共 ${data.joined.length} 个` : "";
+    }
+    gsRenderList();
+    gsSyncSelectionUI();
+  }
+
+  async function gsLoad() {
+    if (GS.loading || GS.saving) return;
+    const seq = ++GS.seq;
+    GS.loading = true;
+    // 防旧数据：加载期间/失败后都不能沿用上一次的 can_edit / revision。
+    GS.data = null;
+    GS.selection = [];
+    GS.joinedIds = new Set();
+    GS.error = "";
+    gsSetStatus("正在读取已加入的群…", "");
+    gsRender();
+    let data;
+    try {
+      data = await api("/api/groups/settings");
+    } catch (e) {
+      if (seq !== GS.seq) return;            // 已关闭/重开：丢弃过期结果
+      GS.loading = false;
+      GS.error = e.message || "读取失败，请稍后重试。";
+      gsSetStatus("读取失败", "err");
+      gsRender();
+      return;
+    }
+    if (seq !== GS.seq) return;              // 关闭/重开使旧请求结果失效
+    GS.loading = false;
+    GS.data = data || {};
+    const joined = GS.data.joined || [];
+    GS.joinedIds = new Set(gsNormalizeGids(joined));
+    GS.selection = gsInitialSelection(GS.data.pending, GS.data.current, joined,
+                                      !!GS.data.pending_restart);
+    const missing = gsMissingConfigured(GS.data);
+    if (GS.data.error) {
+      GS.error = GS.data.error;
+      gsSetStatus("读取失败", "err");
+    } else if (missing.length) {
+      GS.error = "";
+      gsSetStatus("原配置中的群 " + missing.join("、")
+                  + " 已不在已加入列表里；保存时会从监控列表移除。", "warn");
+    } else if (GS.data.message) {
+      GS.error = "";
+      gsSetStatus(GS.data.message, GS.data.demo ? "warn" : "");
+    } else {
+      GS.error = "";
+      gsSetStatus("", "");
+    }
+    const side = $("btn-group-settings");
+    if (side) side.classList.toggle("pending", !!GS.data.pending_restart);
+    gsRender();
+  }
+
+  async function gsSave() {
+    if (GS.saving || !GS.data) return;
+    const err = gsSelectionError(GS.selection, (GS.data.joined || []).map((g) => g.gid));
+    if (err) {
+      GS.error = err;
+      gsSetStatus("未保存", "err");
+      gsRender();
+      return;
+    }
+    const seq = GS.seq;
+    GS.saving = true;
+    GS.error = "";
+    gsSetStatus("正在保存配置…", "");
+    gsRender();                             // 复选框/保存/取消/关闭全部冻结
+    let res;
+    try {
+      res = await api("/api/groups/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gids: GS.selection, base_revision: GS.data.revision || "" }),
+      });
+    } catch (e) {
+      if (seq !== GS.seq) return;
+      GS.saving = false;
+      GS.error = e.message || "保存失败，请稍后重试。";
+      gsSetStatus(e.code === "conflict" ? "配置已被修改，未保存" : "保存失败", "err");
+      // 冲突/配置失效后，旧 revision 已经不可信：强制重新加载才能再保存。
+      if (GS.data && ["conflict", "stale", "config_missing", "config_corrupt",
+                      "config_invalid", "restart_required"].indexOf(e.code) >= 0) {
+        GS.data.can_edit = false;
+      }
+      gsRender();
+      return;
+    }
+    if (seq !== GS.seq) return;
+    GS.saving = false;
+    GS.data = res || {};
+    const joined = GS.data.joined || [];
+    GS.joinedIds = new Set(gsNormalizeGids(joined));
+    GS.selection = gsInitialSelection(GS.data.pending, GS.data.current, joined,
+                                      !!GS.data.pending_restart);
+    GS.error = "";
+    gsSetStatus(res && res.message ? res.message : "已保存。", res && res.pending_restart ? "warn" : "ok");
+    const side = $("btn-group-settings");
+    if (side) side.classList.toggle("pending", !!(res && res.pending_restart));
+    gsRender();
+  }
+
+  function gsOpen() {
+    const dlg = $("group-settings-dialog");
+    if (!dlg || dlg.open) return;
+    GS.seq++;                       // 作废上一次打开时还在路上的请求
+    GS.trigger = document.activeElement;
+    GS.data = null;
+    GS.selection = [];
+    GS.joinedIds = new Set();
+    GS.error = "";
+    GS.loading = false;
+    GS.saving = false;
+    gsSetStatus("", "");
+    gsRender();
+    try {
+      if (typeof dlg.showModal === "function") dlg.showModal();
+      else dlg.setAttribute("open", "");
+    } catch (e) {
+      dlg.setAttribute("open", "");
+    }
+    const close = $("gs-close");
+    if (close) close.focus();
+    gsLoad();
+  }
+  function gsClose() {
+    const dlg = $("group-settings-dialog");
+    if (!dlg || GS.saving) return;  // 保存中不允许关闭（按钮也禁用）
+    GS.seq++;                       // 关闭后旧 GET/POST 结果一律失效
+    GS.loading = false;
+    try {
+      if (typeof dlg.close === "function") dlg.close();
+      else dlg.removeAttribute("open");
+    } catch (e) {
+      dlg.removeAttribute("open");
+    }
+    const trigger = GS.trigger;
+    GS.trigger = null;
+    if (trigger && typeof trigger.focus === "function") {
+      setTimeout(() => { try { trigger.focus(); } catch (e) {} }, 0);
+    }
+  }
+  function bindGroupSettings() {
+    const openBtn = $("btn-group-settings");
+    if (openBtn) openBtn.addEventListener("click", gsOpen);
+    const dlg = $("group-settings-dialog");
+    if (!dlg) return;
+    const closeBtn = $("gs-close"), cancelBtn = $("gs-cancel");
+    if (closeBtn) closeBtn.addEventListener("click", gsClose);
+    if (cancelBtn) cancelBtn.addEventListener("click", gsClose);
+    const saveBtn = $("gs-save");
+    if (saveBtn) saveBtn.addEventListener("click", gsSave);
+    const retryBtn = $("gs-retry");
+    if (retryBtn) retryBtn.addEventListener("click", gsLoad);
+    dlg.addEventListener("cancel", (e) => {
+      e.preventDefault();
+      gsClose();
+    });
+    dlg.addEventListener("click", (e) => {
+      if (e.target === dlg) gsClose();
+    });
+    document.addEventListener("click", (e) => {
+      if (e.target.closest && e.target.closest("[data-open-settings]")) {
+        e.preventDefault();
+        gsOpen();
+      }
+    });
+  }
+
+  // ── 视图级设置：左侧显示哪些群 / 合并时间线选哪些群 ─────────────
+  // 只影响本机显示（localStorage），不写 config.json：
+  //   • 左侧筛选：隐藏的群仍照常接收实时消息、累计未读，只是不在列表占位；
+  //   • 合并选择：勾选顺序就是左→右栏序，至少 2 个、最多 4 个（flex 等分栏）。
+  const LG = { sel: new Set(), trigger: null };
+  const MGS = { sel: [], trigger: null };
+
+  function openViewDialog(dlg) {
+    if (!dlg || dlg.open) return false;
+    try {
+      if (typeof dlg.showModal === "function") dlg.showModal();
+      else dlg.setAttribute("open", "");
+    } catch (e) { dlg.setAttribute("open", ""); }
+    return true;
+  }
+  function closeViewDialog(dlg) {
+    if (!dlg) return;
+    try {
+      if (typeof dlg.close === "function") dlg.close();
+      else dlg.removeAttribute("open");
+    } catch (e) { dlg.removeAttribute("open"); }
+  }
+  function restoreFocus(trigger) {
+    if (trigger && typeof trigger.focus === "function") {
+      setTimeout(() => { try { trigger.focus(); } catch (e) {} }, 0);
+    }
+  }
+
+  // 左侧显示哪些群
+  function lgRowEl(g) {
+    const gid = Number(g.gid);
+    const row = el("label", "vs-row");
+    row.dataset.gid = String(gid);
+    const unread = Number(g.unread) || 0;
+    const meta = [
+      g.member_count ? g.member_count + " 位成员" : "",
+      "本地 " + Number(g.total || 0).toLocaleString() + " 条",
+      unread ? unread + " 条未读" : "",
+    ].filter(Boolean).join(" · ");
+    row.innerHTML = `${g.avatar
+        ? `<img class="vs-av" src="${esc(proxyPic(g.avatar))}" loading="lazy" alt="">`
+        : `<div class="vs-av init" style="background:${colorFor(gid)}">${esc(initials(g.name))}</div>`}
+      <span class="vs-main"><span class="vs-name">${esc(g.name)}</span>
+      <span class="vs-meta">${esc(meta)}</span></span>`;
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = LG.sel.has(gid);
+    cb.setAttribute("aria-label", `左侧显示「${g.name}」`);
+    row.insertBefore(cb, row.firstChild);
+    return row;
+  }
+  function lgRender() {
+    const list = $("lg-list");
+    if (!list) return;
+    list.innerHTML = "";
+    S.groups.forEach((g) => list.appendChild(lgRowEl(g)));
+    lgSyncUI();
+  }
+  function lgSyncUI() {
+    const n = LG.sel.size;
+    const sel = $("lg-selection");
+    if (sel) sel.textContent = `已选 ${n} / ${S.groups.length} 个群`;
+    const save = $("lg-save");
+    if (save) save.disabled = n < 1;
+    const hint = $("lg-hint");
+    if (hint) hint.textContent = n < 1
+      ? "至少要保留 1 个群。"
+      : "未勾选的群仍会正常接收实时消息、累计未读，只是不在左侧列表显示。";
+  }
+  function lgOpen() {
+    const dlg = $("list-groups-dialog");
+    if (!dlg || dlg.open) return;
+    LG.trigger = document.activeElement;
+    LG.sel = new Set(visibleGroups().map((g) => Number(g.gid)));
+    lgRender();
+    if (!openViewDialog(dlg)) return;
+    const btn = $("lg-close");
+    if (btn) btn.focus();
+  }
+  function lgClose() {
+    closeViewDialog($("list-groups-dialog"));
+    const t = LG.trigger; LG.trigger = null;
+    restoreFocus(t);
+  }
+  function lgSave() {
+    if (!LG.sel.size) return;
+    const prev = S.current;
+    const hidden = S.groups.filter((g) => !LG.sel.has(Number(g.gid))).map((g) => Number(g.gid));
+    S.hiddenGids = new Set(hidden);
+    writeGidArray("wcd.hidegids", hidden);
+    lgClose();
+    renderGroups();
+    // 正在看的单群被隐藏：切到第一个仍显示的群，避免页面停在「列表里没有」的群上
+    if (!S.merge && S.hiddenGids.has(Number(prev))) {
+      const v = visibleGroups()[0];
+      const old = groupById(prev);
+      if (v) {
+        toast(`已隐藏「${old ? old.name : prev}」，切换到「${v.name}」`);
+        selectGroup(v.gid);
+      }
+    }
+  }
+
+  // 合并时间线显示哪些群（顺序=栏序）
+  function mgsRowEl(g) {
+    const gid = Number(g.gid);
+    const idx = MGS.sel.indexOf(gid);
+    const on = idx >= 0;
+    const row = el("div", "vs-row");
+    row.dataset.gid = String(gid);
+    const meta = [
+      g.member_count ? g.member_count + " 位成员" : "",
+      "本地 " + Number(g.total || 0).toLocaleString() + " 条",
+    ].filter(Boolean).join(" · ");
+    const hiddenTag = S.hiddenGids.has(gid) ? '<span class="vs-tag">左侧已隐藏</span>' : "";
+    row.innerHTML = `<label class="vs-check"><input type="checkbox" ${on ? "checked" : ""} aria-label="合并显示「${esc(g.name)}」"></label>
+      ${g.avatar
+        ? `<img class="vs-av" src="${esc(proxyPic(g.avatar))}" loading="lazy" alt="">`
+        : `<div class="vs-av init" style="background:${colorFor(gid)}">${esc(initials(g.name))}</div>`}
+      <span class="vs-main"><span class="vs-name">${esc(g.name)}${hiddenTag}</span>
+      <span class="vs-meta">${esc(meta)}</span></span>
+      ${on ? `<span class="vs-ord" title="第 ${idx + 1} 栏">${idx + 1}</span>` : ""}
+      <span class="vs-move">
+        <button type="button" class="vs-up" title="向左移一栏" aria-label="向左移一栏" ${idx <= 0 ? "disabled" : ""}>↑</button>
+        <button type="button" class="vs-down" title="向右移一栏" aria-label="向右移一栏" ${idx < 0 || idx >= MGS.sel.length - 1 ? "disabled" : ""}>↓</button>
+      </span>`;
+    // 行空白处也能勾选（复选框 / 上下移按钮除外）
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button") || e.target.closest(".vs-check")) return;
+      const cb = row.querySelector('input[type="checkbox"]');
+      cb.checked = !cb.checked;
+      cb.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    return row;
+  }
+  function mgsRender() {
+    const list = $("mgset-list");
+    if (!list) return;
+    list.innerHTML = "";
+    S.groups.forEach((g) => list.appendChild(mgsRowEl(g)));
+    mgsSyncUI();
+  }
+  function mgsSyncUI() {
+    const n = MGS.sel.length;
+    const names = MGS.sel.map((gid) => { const g = groupById(gid); return g ? g.name : String(gid); });
+    const sel = $("mgset-selection");
+    if (sel) {
+      sel.textContent = n
+        ? `已选 ${n} 个群` + (n >= 2 ? "：" + names.join(" → ") : "")
+        : "尚未选择群";
+    }
+    const save = $("mgset-save");
+    if (save) save.disabled = n < 2 || n > 4;
+    const hint = $("mgset-hint");
+    if (hint) hint.textContent = n < 2
+      ? "至少选择 2 个群才能显示合并时间线。"
+      : (n >= 4 ? "已选 4 个群（上限）。栏序：左 → 右。" : "勾选顺序就是左→右栏序，可用 ↑↓ 调整。");
+  }
+  function mgsToggle(gid, on) {
+    const i = MGS.sel.indexOf(gid);
+    if (on) {
+      if (i >= 0) return true;
+      if (MGS.sel.length >= 4) {
+        toast("合并时间线最多选 4 个群");
+        return false;
+      }
+      MGS.sel.push(gid);
+    } else if (i >= 0) {
+      MGS.sel.splice(i, 1);
+    }
+    return true;
+  }
+  function mgsOpen() {
+    const dlg = $("merge-groups-dialog");
+    if (!dlg || dlg.open) return;
+    MGS.trigger = document.activeElement;
+    MGS.sel = S.mergeGids.slice(0, 4);
+    mgsRender();
+    if (!openViewDialog(dlg)) return;
+    const btn = $("mgset-close");
+    if (btn) btn.focus();
+  }
+  function mgsClose() {
+    closeViewDialog($("merge-groups-dialog"));
+    const t = MGS.trigger; MGS.trigger = null;
+    restoreFocus(t);
+  }
+  function mgsSave() {
+    if (MGS.sel.length < 2 || MGS.sel.length > 4) return;
+    const next = MGS.sel.slice();
+    const changed = next.length !== S.mergeGids.length
+      || next.some((g, i) => Number(g) !== Number(S.mergeGids[i]));
+    S.mergeGids = next;
+    writeGidArray("wcd.mergegids", next);
+    mgsClose();
+    renderGroups();
+    if (changed) {
+      S.groupCache["merge"] = null;    // 旧合并缓存只属于旧的群集合
+      if (S.merge) {
+        selectMerge({ reason: "user", force: true });
+        S.groupCache["merge"] = null;  // selectMerge 开头的 saveViewState 会写回旧集合，清掉
+      }
+    }
+    toast(changed ? "合并时间线设置已更新" : "合并时间线设置未变化");
+  }
+
+  function bindViewSettings() {
+    const lb = $("btn-list-filter");
+    if (lb) lb.addEventListener("click", lgOpen);
+    const ldlg = $("list-groups-dialog");
+    if (ldlg) {
+      const close = $("lg-close"), cancel = $("lg-cancel"), save = $("lg-save");
+      if (close) close.addEventListener("click", lgClose);
+      if (cancel) cancel.addEventListener("click", lgClose);
+      if (save) save.addEventListener("click", lgSave);
+      ldlg.addEventListener("cancel", (e) => { e.preventDefault(); lgClose(); });
+      ldlg.addEventListener("click", (e) => { if (e.target === ldlg) lgClose(); });
+      const list = $("lg-list");
+      if (list) {
+        list.addEventListener("change", (e) => {
+          const row = e.target.closest(".vs-row");
+          if (!row) return;
+          const gid = Number(row.dataset.gid);
+          if (e.target.checked) LG.sel.add(gid); else LG.sel.delete(gid);
+          lgSyncUI();
+        });
+      }
+    }
+    const mdlg = $("merge-groups-dialog");
+    if (mdlg) {
+      const close = $("mgset-close"), cancel = $("mgset-cancel"), save = $("mgset-save");
+      if (close) close.addEventListener("click", mgsClose);
+      if (cancel) cancel.addEventListener("click", mgsClose);
+      if (save) save.addEventListener("click", mgsSave);
+      mdlg.addEventListener("cancel", (e) => { e.preventDefault(); mgsClose(); });
+      mdlg.addEventListener("click", (e) => { if (e.target === mdlg) mgsClose(); });
+      const list = $("mgset-list");
+      if (list) {
+        list.addEventListener("change", (e) => {
+          const row = e.target.closest(".vs-row");
+          if (!row) return;
+          const gid = Number(row.dataset.gid);
+          if (!mgsToggle(gid, e.target.checked)) {
+            e.target.checked = false;
+            return;
+          }
+          mgsRender();
+        });
+        list.addEventListener("click", (e) => {
+          const up = e.target.closest(".vs-up"), down = e.target.closest(".vs-down");
+          if (!up && !down) return;
+          e.preventDefault(); e.stopPropagation();
+          const row = e.target.closest(".vs-row");
+          if (!row) return;
+          const gid = Number(row.dataset.gid);
+          const i = MGS.sel.indexOf(gid);
+          if (i < 0) return;
+          const j = up ? i - 1 : i + 1;
+          if (j < 0 || j >= MGS.sel.length) return;
+          MGS.sel.splice(i, 1);
+          MGS.sel.splice(j, 0, gid);
+          mgsRender();
+        });
+      }
+    }
+  }
+
   // ── 合并视图辅助 ────────────────────────────────────────
   function mgColor(gid) { return S.mgc[String(gid)] || "#8a8f98"; }
+  // 左侧列表实际显示的群（隐藏的群仍在 S.groups 里：照常收消息、算未读）
+  function visibleGroups() {
+    return S.groups.filter((g) => !S.hiddenGids.has(Number(g.gid)));
+  }
+  const GEAR_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M6.9 1.1h2.2l.3 1.7c.3.1.7.3 1 .5l1.5-.9 1.5 1.6-.9 1.4c.1.3.2.7.2 1.1l1.5.8-.8 2.1-1.7-.1c-.2.3-.5.6-.8.8l.1 1.7-2 .8-.9-1.4a5 5 0 0 1-1.1 0l-.9 1.4-2-.8.1-1.7c-.3-.2-.6-.5-.8-.8l-1.7.1-.8-2.1 1.5-.8c0-.4.1-.8.2-1.1l-.9-1.4L3 2.4l1.5.9c.3-.2.7-.4 1-.5l.3-1.7ZM8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z"/></svg>';
+  // 「群聊」旁的筛选入口：有隐藏群时亮起，常驻一个小数字；标题里带上隐藏群的未读
+  function refreshGroupFilterBtn() {
+    const btn = $("btn-list-filter");
+    if (!btn) return;
+    const hidden = S.groups.filter((g) => S.hiddenGids.has(Number(g.gid)));
+    const hiddenUnread = hidden.reduce((s, g) => s + (Number(g.unread) || 0), 0);
+    const n = btn.querySelector(".gl-n");
+    btn.classList.toggle("has-hidden", hidden.length > 0);
+    if (n) {
+      n.textContent = hidden.length > 9 ? "9+" : String(hidden.length);
+      n.classList.toggle("hidden", hidden.length === 0);
+    }
+    const tip = hidden.length
+      ? `左侧显示 ${S.groups.length - hidden.length}/${S.groups.length} 个群 · 已隐藏 ${hidden.length} 个`
+        + (hiddenUnread ? `（${hiddenUnread} 条未读）` : "")
+      : "选择左侧列表显示哪些群";
+    btn.title = tip;
+    btn.setAttribute("aria-label", tip);
+  }
   function scopeQS(sep = "&") {
     // 当前视图的查询作用域：合并模式 → gids=a,b；单群 → gid=x
     return S.merge ? "gids=" + S.mergeGids.join(",") : "gid=" + S.current;
   }
+  // 合并时间线里的群：顺序必须跟 S.mergeGids（= 左→右栏序）一致，
+  // 不能用 S.groups 的顺序过滤——用户调过栏序后，条目/标题会跟实际栏位对不上。
+  function mergeGroups() {
+    return S.mergeGids.map((gid) => groupById(gid)).filter(Boolean);
+  }
   function mergeNames() {
-    return S.groups.filter((g) => S.mergeGids.includes(Number(g.gid))).map((g) => g.name);
+    return mergeGroups().map((g) => g.name);
   }
 
   function setBadge(gid, n) {
@@ -3402,9 +4515,9 @@
   }
   function renderGroups() {
     groupListEl.innerHTML = "";
-    // 合并时间线条目（≥2 个群时显示）
-    if (S.mergeGids.length >= 2) {
-      const mgs = S.groups.filter((g) => S.mergeGids.includes(Number(g.gid)));
+    // 合并时间线条目（≥2 个群时显示；不受左侧显示筛选影响，合并选择在齿轮里设置）
+    const mgs = mergeGroups();
+    if (S.mergeGids.length >= 2 && mgs.length >= 2) {
       const item = el("div", "group-item merged-item" + (S.merge ? " active" : ""));
       const avs = mgs.slice(0, 2).map((g, i) => g.avatar
         ? `<img class="g-avatar mg-av mg-av${i}" src="${esc(proxyPic(g.avatar))}" loading="lazy">`
@@ -3414,14 +4527,23 @@
       item.innerHTML = `<div class="mg-avs">${avs}</div>
         <div class="g-main">
           <div class="g-row1"><span class="g-name">合并时间线</span>
+            <button class="g-gear" type="button" title="合并时间线设置：显示哪些群、左右顺序"
+                    aria-label="合并时间线设置">${GEAR_SVG}</button>
             ${lastTs ? `<span class="g-time">${esc(fmtShort(lastTs))}</span>` : ""}</div>
-          <div class="g-row2"><span class="g-preview">${esc(mgs.map((g) => g.name).join(" + "))}</span>
+          <div class="g-row2"><span class="g-preview">${esc(mgs.length + " 个群 · " + mgs.map((g) => g.name).join(" + "))}</span>
             ${unread ? `<span class="g-badge">${unread > 999 ? "999+" : unread}</span>` : ""}</div>
         </div>`;
+      const gear = item.querySelector(".g-gear");
+      if (gear) {
+        gear.addEventListener("click", (e) => {
+          e.preventDefault(); e.stopPropagation();
+          mgsOpen();
+        });
+      }
       item.addEventListener("click", () => selectMerge());
       groupListEl.appendChild(item);
     }
-    S.groups.forEach((g) => {
+    visibleGroups().forEach((g) => {
       const item = el("div", "group-item"
         + (!S.merge && Number(g.gid) === Number(S.current) ? " active" : ""));
       const av = g.avatar
@@ -3437,13 +4559,13 @@
       item.addEventListener("click", () => selectGroup(g.gid));
       groupListEl.appendChild(item);
     });
+    refreshGroupFilterBtn();
   }
 
   function updateChatHeader() {
     if (S.merge) {
       const names = mergeNames();
-      const total = S.groups.filter((g) => S.mergeGids.includes(Number(g.gid)))
-        .reduce((s, g) => s + (g.total || 0), 0);
+      const total = mergeGroups().reduce((s, g) => s + (g.total || 0), 0);
       $("chat-name").textContent = "合并时间线";
       $("chat-sub").textContent = `${names.join(" + ")} · 本地共 ${total.toLocaleString()} 条消息`;
       const av = $("chat-avatar"), ini = $("chat-avatar-init");
@@ -3451,11 +4573,12 @@
       ini.classList.remove("hidden");
       ini.textContent = "合";
       ini.style.background = "linear-gradient(135deg, #4f8cff, #2fb37e)";
+      refreshGroupNotifyBtn();
       refreshComposer();
       return;
     }
     const g = groupById(S.current);
-    if (!g) { refreshComposer(); return; }
+    if (!g) { refreshGroupNotifyBtn(); refreshComposer(); return; }
     $("chat-name").textContent = g.name;
     $("chat-sub").textContent = `${g.member_count ? g.member_count + " 位成员 · " : ""}本地共 ${g.total.toLocaleString()} 条消息`;
     const av = $("chat-avatar"), ini = $("chat-avatar-init");
@@ -3467,6 +4590,7 @@
       ini.textContent = initials(g.name);
       ini.style.background = colorFor(g.gid);
     }
+    refreshGroupNotifyBtn();
     refreshComposer();
   }
 
@@ -3571,7 +4695,7 @@
     if (S.mergeGids.length < 2) { toast("至少需要配置两个群才能合并显示"); return; }
     if ((opts.reason || "user") === "user") clearJumpStack();   // 用户切换视图：作废返回链
     if (S.merge && S.mode === "live" && !opts.force) return;   // 已在该视图
-    viewGen++;
+    const gen = ++viewGen;
     saveViewState();
     hidePill();
     bootPinEnd();
@@ -3620,7 +4744,9 @@
     try {
       S.items = []; S.mids = new Set(); S.hasMore = true;
       const d = await api(`/api/messages?gids=${S.mergeGids.join(",")}&limit=80`);
+      if (gen !== viewGen) return;     // 期间切群 / 改了合并设置：旧集合的结果不能上屏
       await preloadImageDims(d.items);
+      if (gen !== viewGen) return;
       S.items = d.items;
       d.items.forEach((m) => S.mids.add(String(m.mid)));
       S.hasMore = d.items.length >= 80;
@@ -3634,10 +4760,12 @@
       scheduleMarkRead();
       saveViewState();
     } catch (e) {
+      if (gen !== viewGen) return;
       listEl.innerHTML = `<div class="empty-state">加载失败：${esc(e.message)}</div>`;
       bootPinEnd();
-    } finally { hideCtxLoading(); }
-    S.loading = false;
+    } finally {
+      if (gen === viewGen) { hideCtxLoading(); S.loading = false; }
+    }
   }
 
   // ── 实时 WebSocket ─────────────────────────────────────
@@ -3878,11 +5006,8 @@
       return;
     }
     if (ev.type === "attitude") {
-      const mid = String(ev.mid || "");
-      if (mid) {
-        S.attOv.set(mid, ev.attitudes || []);
-        updateAttitudeDom(mid);
-      }
+      // 校验 gid/mid、更新内存（当前列表 + 各群缓存）后再改 DOM；空数组=清除
+      applyAttitudeUpdate(ev);
       return;
     }
     if (ev.type === "messages") {
@@ -3902,6 +5027,10 @@
       });
       const items = (ev.items || []).filter((m) => !S.mids.has(String(m.mid)));
       if (!items.length) return;
+      // 实时文件消息先入库后下载：先占位「文件接收中…」，下载完成自动补真实文件名
+      items.forEach((m) => {
+        if (m.kind === "file" && m.file) { m._live = true; watchFileMessage(m); }
+      });
       const g = groupById(gid);
       if (g && items.length) {
         g.preview = previewText(items[items.length - 1]);
@@ -3947,13 +5076,107 @@
     }
   }
 
+  // ── 分群提醒规则（桌面通知的过滤条件）────────────────────
+  // 只影响系统通知；未读、徽标、实时上屏都不受影响。
+  // 规则结构：{mode:"all"|"selected", follow, followed:[{id,name}], mention, admins, keyword, keywords:[], redpacket}
+  function nfNormalize(raw) {
+    const r = (raw && typeof raw === "object") ? raw : {};
+    const followed = Array.isArray(r.followed) ? r.followed.map((x) => {
+      if (x && typeof x === "object") return { id: Number(x.id) || 0, name: String(x.name || "") };
+      return { id: Number(x) || 0, name: "" };
+    }).filter((x) => x.id) : [];
+    return {
+      mode: r.mode === "selected" ? "selected" : "all",
+      follow: !!r.follow,
+      followed,
+      mention: !!r.mention,
+      admins: !!r.admins,
+      guest: !!r.guest,
+      keyword: !!r.keyword,
+      keywords: Array.isArray(r.keywords)
+        ? [...new Set(r.keywords.map((x) => String(x || "").trim()).filter(Boolean))].slice(0, 20) : [],
+      redpacket: !!r.redpacket,
+    };
+  }
+  function notifRuleFor(gid) {
+    return nfNormalize((S.notifRules || {})[String(gid)]);
+  }
+  function nfRuleSummary(rule) {
+    if (!rule || rule.mode === "all") return "全部消息";
+    const parts = [];
+    if (rule.follow && rule.followed.length) parts.push("关注的人");
+    if (rule.mention) parts.push("@我");
+    if (rule.admins) parts.push("群主/管理员");
+    if (rule.guest) parts.push("特邀嘉宾");
+    if (rule.keyword && rule.keywords.length) parts.push("关键字");
+    if (rule.redpacket) parts.push("红包");
+    return parts.length ? parts.join("、") : "本群不提醒";
+  }
+  function nfRoleIds(gid) {
+    const g = groupById(gid) || {};
+    let adm = (S.admins && S.admins[String(gid)]) || g.admins || [];
+    if (typeof adm === "string") { try { adm = JSON.parse(adm); } catch (e) { adm = []; } }
+    if (!Array.isArray(adm)) adm = [];
+    const ids = new Set(adm.map(Number).filter(Boolean));
+    const owner = Number((S.owners && S.owners[String(gid)]) || g.owner_id || 0);
+    if (owner) ids.add(owner);
+    return [...ids];
+  }
+  function nfGuestIds(gid) {
+    const g = groupById(gid) || {};
+    let gs = (S.guests && S.guests[String(gid)]) || g.guests || [];
+    if (typeof gs === "string") { try { gs = JSON.parse(gs); } catch (e) { gs = []; } }
+    if (!Array.isArray(gs)) gs = [];
+    return [...new Set(gs.map(Number).filter(Boolean))];
+  }
+  function notifTextOf(m) {
+    return String((m && (m.own_text || m.text || m.system_text)) || "");
+  }
+  function notifMentionsMe(m) {
+    const me = String((S.send || {}).own_name || "").trim();
+    if (!me) return false;
+    const hay = notifTextOf(m).toLowerCase();
+    const needle = ("@" + me).toLowerCase();
+    let from = 0;
+    while (true) {
+      const idx = hay.indexOf(needle, from);
+      if (idx < 0) return false;
+      const after = hay.charAt(idx + needle.length);
+      // 名字后面不能再接名字字符，避免 @张三 命中 @张三丰
+      if (!after || !/[a-z0-9_\u4e00-\u9fa5.-]/.test(after)) return true;
+      from = idx + 1;
+    }
+  }
+  function notifMatch(m, gid, rule) {
+    if (!m) return false;
+    if (m.kind === "system" || m.kind === "recall") return false;   // 系统胶囊不弹桌面通知
+    const ownUid = Number((S.send || {}).own_uid || 0);
+    const sid = Number(m.sender_id || 0);
+    if (ownUid && sid === ownUid) return false;                     // 自己发的（多端同步）不提醒
+    if (rule.mode === "all") return true;
+    if (rule.follow && sid && rule.followed.some((x) => Number(x.id) === sid)) return true;
+    if (rule.mention && notifMentionsMe(m)) return true;
+    if (rule.admins && sid && nfRoleIds(gid).includes(sid)) return true;
+    if (rule.guest && sid && nfGuestIds(gid).includes(sid)) return true;
+    if (rule.keyword && rule.keywords.length) {
+      const t = notifTextOf(m).toLowerCase();
+      if (rule.keywords.some((k) => k && t.includes(k.toLowerCase()))) return true;
+    }
+    if (rule.redpacket && m.kind === "redpacket") return true;
+    return false;
+  }
+
   function notifyNew(items, gid) {
     if (!S.notif || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+    const rule = notifRuleFor(gid);
+    const hits = (items || []).filter((m) => notifMatch(m, gid, rule));
+    if (!hits.length) return;
     const g = groupById(gid);
-    const m = items[items.length - 1];
+    const m = hits[hits.length - 1];
+    const extra = hits.length > 1 ? `（另有 ${hits.length - 1} 条）` : "";
     try {
-      const n = new Notification(`${g ? g.name : "微博群聊"} · ${m.sender_name}`, {
-        body: previewText(m).slice(0, 120),
+      const n = new Notification(`${g ? g.name : "微博群聊"} · ${m.sender_name || ""}`, {
+        body: (previewText(m) || "").slice(0, 110) + extra,
         tag: `${gid}:${m.mid}`,
         silent: false,
       });
@@ -4537,6 +5760,16 @@
   window.__wcd.select = (g) => selectGroup(g, { force: true });
   window.__wcd.goto = (g) => selectGroup(g);              // DEBUG: 走缓存恢复路径切群（不强制重载）
   window.__wcd.state = () => S;
+  // DEBUG: 视图级设置（左侧显示 / 合并选择）——浏览器回归测试用
+  window.__wcd.view = {
+    state: () => ({
+      hidden: [...S.hiddenGids],
+      merge: S.mergeGids.slice(),
+      visible: visibleGroups().map((g) => Number(g.gid)),
+    }),
+    list: () => lgOpen(),
+    merge: () => mgsOpen(),
+  };
   window.__wcd.event = handleEvent;                          // DEBUG: 模拟 WS 事件（测试用）
   window.__wcd.ctx = (gid, mid) => contextJump(gid, mid);   // DEBUG: 跳到某条消息的上下文
   window.__wcd.lbgal = () => lbGal;                          // DEBUG: 灯箱图集状态
@@ -4709,6 +5942,58 @@
     e.preventDefault(); e.stopPropagation();
     openRecallPop(rb);
   });
+
+  // 悬停「引用」按钮：把被引用消息放进发送栏（分享挑选模式下按钮已隐藏）
+  listEl.addEventListener("click", (e) => {
+    const qb = e.target.closest && e.target.closest(".m-quote-btn");
+    if (!qb) return;
+    e.preventDefault(); e.stopPropagation();
+    const node = qb.closest(".msg");
+    const m = node ? msgOfNode(node) : null;
+    if (m) startQuote(m); else toast("这条消息不在当前视图里");
+  });
+
+  // 悬停「撤回」按钮：撤自己发的消息（服务端按 mid 定位）。
+  // 成功后先在本页乐观标记（不依赖 331 推送），推送到达时走同一套标记逻辑、幂等。
+  listEl.addEventListener("click", (e) => {
+    const rb = e.target.closest && e.target.closest(".m-recall-btn");
+    if (!rb) return;
+    e.preventDefault(); e.stopPropagation();
+    const node = rb.closest(".msg");
+    const m = node ? msgOfNode(node) : null;
+    if (m) recallMessage(m, rb); else toast("这条消息不在当前视图里");
+  });
+
+  async function recallMessage(m, btn) {
+    const gid = Number(m.gid) || Number(S.current) || 0;
+    const mid = String(m.mid || "");
+    if (!gid || !mid) return;
+    const own = String((S.send || {}).own_name || "").trim();
+    const peek = String(m.own_text != null ? m.own_text : (m.text || ""))
+      .trim().replace(/\s+/g, " ");
+    // 微博网页版点了就撤、没有二次确认；这里加一道确认，避免误点
+    if (!window.confirm(`撤回这条消息？\n${peek.slice(0, 40)}${peek.length > 40 ? "…" : ""}\n\n`
+        + `群里会显示「${own ? own + " 撤回了一条消息" : "你撤回了一条消息"}」，本地仍保留原文。`)) return;
+    if (btn) { btn.disabled = true; btn.classList.add("busy"); }
+    try {
+      const d = await api("/api/recall", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gid, mid }),
+      });
+      const who = String((d && d.recalled_by) || own);
+      markRecalledData(mid, who);
+      markRecalledNode(mid, who);
+      // 标签打上后就别再留撤回入口（重渲染时 m.recalled=true 也不会再生成）
+      const node = listEl.querySelector(`.msg[data-mid="${CSS.escape(mid)}"]`);
+      if (node) node.querySelectorAll(".m-acts").forEach((x) => x.remove());
+      toast("已撤回");
+      scheduleSticky(0);
+    } catch (e) {
+      toast("撤回失败：" + (e.message || "未知错误"), 5200);
+    } finally {
+      if (btn) { btn.disabled = false; btn.classList.remove("busy"); }
+    }
+  }
   // 关气泡：点外面 / Esc / 锚点滚出视野
   document.addEventListener("mousedown", (e) => {
     if (!RCL.el || RCL.el.hidden) return;
@@ -5671,6 +6956,7 @@
 
   function refreshNotifyBtn() {
     $("btn-notify").classList.toggle("active", S.notif);
+    refreshGroupNotifyBtn();
   }
   function refreshCompactBtn() {
     $("btn-compact").classList.toggle("active", S.compact);
@@ -5782,10 +7068,397 @@
     if (S.notif) { S.notif = false; localStorage.setItem("wcd.notif", "0"); refreshNotifyBtn(); toast("已关闭桌面通知"); return; }
     if (typeof Notification === "undefined") { toast("当前浏览器不支持通知"); return; }
     const p = await Notification.requestPermission();
-    if (p === "granted") { S.notif = true; localStorage.setItem("wcd.notif", "1"); toast("已开启桌面通知（页面隐藏时提醒）"); }
+    if (p === "granted") { S.notif = true; localStorage.setItem("wcd.notif", "1"); toast("已开启桌面通知（页面隐藏时提醒；可按群设置规则）"); }
     else toast("浏览器未授权通知权限");
     refreshNotifyBtn();
   });
+
+  // ── 本群提醒设置（按群细分过滤；只影响系统通知）────────────────
+  const NF = {
+    gid: 0, mode: "all", followed: new Map(), keywords: [],
+    members: [], membersLoaded: false, membersBusy: false, membersToken: 0, membersSource: "",
+  };
+
+  function nfFollowSummary() {
+    const names = [...NF.followed.values()];
+    return names.length
+      ? `已选 ${names.length} 人：${names.slice(0, 6).join("、")}${names.length > 6 ? " 等" : ""}`
+      : "还没有选择关注的人";
+  }
+  function nfRenderKeywords() {
+    const box = $("nf-kw-chips");
+    if (!box) return;
+    box.innerHTML = NF.keywords.map((k, i) =>
+      `<span class="nf-chip">${esc(k)}<button type="button" data-kw-i="${i}" title="删除关键字" aria-label="删除关键字">✕</button></span>`
+    ).join("");
+    box.classList.toggle("hidden", !NF.keywords.length);
+  }
+  function nfEffectiveParts() {
+    const parts = [];
+    if ($("nf-follow").checked && NF.followed.size) parts.push("关注的人");
+    if ($("nf-mention").checked) parts.push("@我");
+    if ($("nf-admins").checked) parts.push("群主/管理员");
+    if ($("nf-guest").checked) parts.push("特邀嘉宾");
+    if ($("nf-keyword").checked && NF.keywords.length) parts.push("关键字");
+    if ($("nf-redpacket").checked) parts.push("红包");
+    return parts;
+  }
+  function nfSetEnabledNote() {
+    const box = $("nf-enabled-note");
+    if (!box) return;
+    if (typeof Notification === "undefined") {
+      box.textContent = "当前浏览器不支持系统通知，只能保存提醒规则。";
+    } else if (S.notif) {
+      box.textContent = "页面隐藏时，用系统通知提醒你；关闭后所有群都不弹通知。";
+    } else {
+      box.textContent = "桌面通知当前关闭：下面的规则会保存，但需要打开此开关才会生效。";
+    }
+  }
+  function nfSync() {
+    if (!NF.gid) return;
+    const all = NF.mode === "all";
+    $("nf-mode-all").checked = all;
+    $("nf-mode-selected").checked = !all;
+    $("nf-mode-all-card").classList.toggle("on", all);
+    $("nf-mode-selected-card").classList.toggle("on", !all);
+    $("nf-rules").classList.toggle("disabled", all);
+    ["nf-follow", "nf-mention", "nf-admins", "nf-guest", "nf-keyword", "nf-redpacket"].forEach((id) => {
+      $(id).disabled = all;
+    });
+    const followOn = !all && $("nf-follow").checked;
+    const kwOn = !all && $("nf-keyword").checked;
+    $("nf-follow-body").classList.toggle("hidden", !followOn);
+    $("nf-keyword-body").classList.toggle("hidden", !kwOn);
+    if (!followOn) $("nf-follow-panel").classList.add("hidden");
+    $("nf-followed-summary").textContent = nfFollowSummary();
+
+    const parts = nfEffectiveParts();
+    const count = parts.length;
+    const sel = $("nf-selection");
+    const off = !S.notif;
+    const badge = off ? ' <span class="nf-off">桌面通知未开启</span>' : "";
+    if (all) sel.innerHTML = "全部消息" + badge;
+    else if (!count) sel.innerHTML = "一个类型都没选：本群不提醒" + badge;
+    else sel.innerHTML = `已选 ${count} 类` + badge;
+    sel.classList.toggle("warn", !all && !count);
+    $("nf-follow-pick").textContent = NF.followed.size ? "修改" : "选择";
+    $("nf-scope-note").textContent = all ? "全部消息" : (count ? `${count} 类消息` : "不提醒");
+
+    if (all) {
+      $("nf-hint").textContent = "这个群的每条新消息都会提醒（自己发的除外）。";
+    } else {
+      const missing = [];
+      if ($("nf-follow").checked && !NF.followed.size) missing.push("「关注的人」还没选具体成员");
+      if ($("nf-keyword").checked && !NF.keywords.length) missing.push("「关键字」还没输入内容");
+      if (!count) {
+        $("nf-hint").textContent = `一个类型都没选${missing.length ? "（" + missing.join("；") + "）" : ""}：这个群不会弹通知，未读仍会照常累计。`;
+      } else if (missing.length) {
+        $("nf-hint").textContent = missing.join("；") + "，这些项暂时不会命中；其余已选类型照常生效。";
+      } else {
+        $("nf-hint").textContent = "";
+      }
+    }
+  }
+
+  function refreshGroupNotifyBtn() {
+    const b = $("btn-group-notify");
+    if (!b) return;
+    const g = groupById(S.current);
+    const show = !S.merge && !!g;
+    b.hidden = !show;
+    if (!show) return;
+    const rule = notifRuleFor(S.current);
+    const summary = nfRuleSummary(rule);
+    b.classList.toggle("active", rule.mode === "selected");
+    const dot = $("cg-notify-dot");
+    if (dot) dot.classList.toggle("hidden", rule.mode !== "selected");
+    b.title = `本群提醒：${summary}${S.notif ? "" : "（桌面通知未开启）"}；点击设置`;
+  }
+
+  function openNotifDialog(gid) {
+    gid = Number(gid);
+    const g = groupById(gid);
+    if (!g) { toast("请先选择一个群，再设置本群提醒"); return; }
+    const dlg = $("notif-dialog");
+    if (!dlg) return;
+    NF.gid = gid;
+    const rule = notifRuleFor(gid);
+    NF.mode = rule.mode;
+    NF.followed = new Map(rule.followed.map((x) => [Number(x.id), x.name || String(x.id)]));
+    NF.keywords = rule.keywords.slice();
+    NF.members = [];
+    NF.membersLoaded = false;
+    NF.membersBusy = false;
+    NF.membersSource = "";
+
+    $("nf-title").textContent = "本群提醒";
+    $("nf-desc").textContent = `只对「${g.name}」生效；页面隐藏时用系统通知提醒。`;
+    const noNotify = typeof Notification === "undefined";
+    $("nf-enabled").checked = !!S.notif;
+    $("nf-enabled").disabled = noNotify;
+    nfSetEnabledNote();
+
+    $("nf-follow").checked = rule.follow;
+    $("nf-mention").checked = rule.mention;
+    $("nf-admins").checked = rule.admins;
+    $("nf-guest").checked = rule.guest;
+    $("nf-keyword").checked = rule.keyword;
+    $("nf-redpacket").checked = rule.redpacket;
+    const roles = nfRoleIds(gid);
+    $("nf-admins-desc").textContent = roles.length
+      ? `当前识别到 ${roles.length} 人（群主/管理员）`
+      : "当前还没有识别到群主/管理员，这一项暂时不会命中";
+    const guestIds = nfGuestIds(gid);
+    $("nf-guest-desc").textContent = guestIds.length
+      ? `当前识别到 ${guestIds.length} 位特邀嘉宾`
+      : "当前没有特邀嘉宾";
+
+    $("nf-follow-search").value = "";
+    $("nf-follow-list").innerHTML = "";
+    $("nf-follow-note").textContent = "";
+    $("nf-follow-panel").classList.add("hidden");
+    $("nf-kw-input").value = "";
+    nfRenderKeywords();
+    nfSync();
+    try { dlg.showModal(); } catch (e) { dlg.setAttribute("open", ""); }
+  }
+
+  function closeNotifDialog() {
+    const dlg = $("notif-dialog");
+    if (!dlg) return;
+    $("nf-follow-panel").classList.add("hidden");
+    if (dlg.open) dlg.close(); else dlg.removeAttribute("open");
+  }
+
+  async function nfLoadMembers() {
+    if (NF.membersLoaded || NF.membersBusy) { nfRenderMembers(); return; }
+    const gid = NF.gid;
+    const token = ++NF.membersToken;
+    NF.membersBusy = true;
+    NF.membersSource = "";
+    const box = $("nf-follow-list");
+    box.innerHTML = '<div class="gs-loading">正在读取成员…</div>';
+    try {
+      // 官方 query_group.json 全量成员（群主/管理员/嘉宾 + 全部成员，约 0.1s）
+      // 旧版后端没有 /api/group_members 时回落到本地发言人，保证弹窗不空。
+      let d;
+      let source = "official";
+      try {
+        d = await api(`/api/group_members?gid=${encodeURIComponent(gid)}`);
+      } catch (e) {
+        source = "local";
+        d = await api(`/api/members?gid=${encodeURIComponent(gid)}`);
+      }
+      if (token !== NF.membersToken || NF.gid !== gid) return;   // 等待期间关了弹窗/换了群
+      if (d && typeof d.source === "string") source = d.source;
+      const owner = Number(d.owner || (S.owners && S.owners[String(gid)]) || 0);
+      if (d.owner) S.owners[String(gid)] = owner;
+      if (Array.isArray(d.admins)) S.admins[String(gid)] = d.admins;
+      if (Array.isArray(d.guests)) S.guests[String(gid)] = d.guests;
+      NF.members = (Array.isArray(d.items) ? d.items : []).map((m) => {
+        const id = Number(m.sender_id || m.uid || 0);
+        const isOwner = !!m.owner || m.role === "owner" || (!!owner && id === owner);
+        const isAdmin = !!m.admin || m.role === "admin";
+        const isGuest = !!m.guest || m.role === "guest";
+        return {
+          id,
+          name: String(m.sender_name || m.name || id),
+          jp: String(m.jp || ""),
+          owner: isOwner,
+          admin: isAdmin,
+          guest: isGuest,
+          role: isOwner ? "owner" : isAdmin ? "admin" : isGuest ? "guest" : "member",
+        };
+      }).filter((m) => m.id);
+      NF.membersSource = source;
+      NF.membersLoaded = true;
+      NF.followed.forEach((name, id) => {
+        const hit = NF.members.find((m) => Number(m.id) === Number(id));
+        if (hit && hit.name) NF.followed.set(Number(id), hit.name);
+      });
+      nfRenderMembers();
+      nfSync();
+    } catch (e) {
+      if (token !== NF.membersToken || NF.gid !== gid) return;
+      box.innerHTML = '<div class="gs-error"><span>成员读取失败，请稍后重试。</span></div>';
+    } finally {
+      if (token === NF.membersToken) NF.membersBusy = false;
+    }
+  }
+
+  function nfRenderMembers() {
+    const box = $("nf-follow-list");
+    if (!box) return;
+    const q = ($("nf-follow-search").value || "").trim().toLowerCase();
+    const rows = NF.members.filter((m) => {
+      if (!q) return true;
+      return String(m.name || "").toLowerCase().includes(q) || String(m.id || "").includes(q);
+    });
+    // 官方接口已按 sort_by_jp 返回：群主/管理员置顶、其余按名字拼音升序，直接沿用服务端顺序，
+    // 不要再用 Intl.Collator 重排（numeric 会把 0123… 当成超大数字排到最后，破坏拼音顺序）。
+    // 只有旧后端回落到本地发言人（按消息数）时，才在前端按名字补一次排序。
+    if (NF.membersSource !== "official") {
+      const rank = (m) => (m.owner ? 0 : m.admin ? 1 : 2);
+      const coll = new Intl.Collator("zh-Hans-CN", { sensitivity: "base" });
+      rows.sort((a, b) =>
+        (rank(a) - rank(b)) ||
+        coll.compare(String(a.name), String(b.name)) ||
+        (a.id - b.id));
+    }
+    if (!rows.length) {
+      box.innerHTML = `<div class="gs-empty">${NF.members.length ? "没有匹配的成员" : "暂时读取不到成员"}</div>`;
+      return;
+    }
+    box.innerHTML = rows.map((m) => {
+      const on = NF.followed.has(m.id);
+      const tags = [];
+      if (m.owner) tags.push('<span class="m-owner-tag">群主</span>');
+      else {
+        if (m.admin) tags.push('<span class="m-admin-tag">管理员</span>');
+        if (m.guest) tags.push('<span class="m-guest-tag">特邀嘉宾</span>');
+      }
+      return `<label class="gs-item"><input type="checkbox" data-follow-id="${m.id}"${on ? " checked" : ""}>` +
+        `<span class="gs-item-main"><span class="gs-item-name">${esc(m.name)}</span></span>` +
+        `<span class="nf-member-tags">${tags.join("")}</span></label>`;
+    }).join("");
+    const src = NF.membersSource === "official" ? "群成员" : "本地发言人";
+    $("nf-follow-note").textContent = `共 ${NF.members.length} 位${src}` +
+      (NF.membersSource === "official" ? "；群主和管理员置顶，其余按名字排序" : "") +
+      "；只提醒勾选的人。";
+  }
+
+  function nfAddKeyword() {
+    const input = $("nf-kw-input");
+    if (!input) return;
+    const raw = String(input.value || "");
+    let changed = false;
+    raw.split(/[，,、;；\n]/).forEach((x) => {
+      const k = x.trim().slice(0, 40);
+      if (k && !NF.keywords.includes(k) && NF.keywords.length < 20) {
+        NF.keywords.push(k);
+        changed = true;
+      }
+    });
+    if (raw.trim()) input.value = "";
+    if (changed) { nfRenderKeywords(); nfSync(); }
+  }
+
+  async function nfToggleEnabled() {
+    const box = $("nf-enabled");
+    if (!box.checked) {
+      S.notif = false;
+      localStorage.setItem("wcd.notif", "0");
+      refreshNotifyBtn();
+      nfSetEnabledNote();
+      nfSync();
+      return;
+    }
+    if (typeof Notification === "undefined") { box.checked = false; toast("当前浏览器不支持通知"); return; }
+    let p = Notification.permission;
+    if (p !== "granted") {
+      try { p = await Notification.requestPermission(); } catch (e) { p = "denied"; }
+    }
+    if (p === "granted") {
+      S.notif = true;
+      localStorage.setItem("wcd.notif", "1");
+      refreshNotifyBtn();
+      nfSetEnabledNote();
+      nfSync();
+    } else {
+      box.checked = false;
+      S.notif = false;
+      localStorage.setItem("wcd.notif", "0");
+      refreshNotifyBtn();
+      nfSetEnabledNote();
+      nfSync();
+      toast("浏览器未授权通知权限");
+    }
+  }
+
+  function nfSave() {
+    if (!NF.gid) return;
+    nfAddKeyword();
+    const rule = {
+      mode: NF.mode,
+      follow: $("nf-follow").checked,
+      followed: [...NF.followed.entries()].map(([id, name]) => ({ id: Number(id), name: String(name || "") })),
+      mention: $("nf-mention").checked,
+      admins: $("nf-admins").checked,
+      guest: $("nf-guest").checked,
+      keyword: $("nf-keyword").checked,
+      keywords: NF.keywords.slice(),
+      redpacket: $("nf-redpacket").checked,
+    };
+    S.notifRules[String(NF.gid)] = rule;
+    writeNotifRules(S.notifRules);
+    refreshGroupNotifyBtn();
+    const summary = nfRuleSummary(rule);
+    let msg = "已保存：全部消息";
+    if (rule.mode !== "all") msg = summary === "本群不提醒" ? "已保存：本群不会弹通知" : `已保存：${summary}`;
+    if (!S.notif) msg += "（桌面通知未开启，暂不生效）";
+    toast(msg);
+    closeNotifDialog();
+  }
+
+  (function bindNotifDialog() {
+    const btn = $("btn-group-notify");
+    if (btn) btn.addEventListener("click", () => openNotifDialog(S.current));
+    const dlg = $("notif-dialog");
+    if (!dlg) return;
+    $("nf-close").addEventListener("click", closeNotifDialog);
+    $("nf-cancel").addEventListener("click", closeNotifDialog);
+    $("nf-save").addEventListener("click", nfSave);
+    dlg.addEventListener("close", () => {
+      $("nf-follow-panel").classList.add("hidden");
+      NF.gid = 0;
+    });
+    $("nf-mode-all").addEventListener("change", () => {
+      if ($("nf-mode-all").checked) { NF.mode = "all"; nfSync(); }
+    });
+    $("nf-mode-selected").addEventListener("change", () => {
+      if ($("nf-mode-selected").checked) { NF.mode = "selected"; nfSync(); }
+    });
+    ["nf-follow", "nf-mention", "nf-admins", "nf-guest", "nf-keyword", "nf-redpacket"].forEach((id) => {
+      $(id).addEventListener("change", nfSync);
+    });
+    $("nf-follow-pick").addEventListener("click", () => {
+      const panel = $("nf-follow-panel");
+      if (!panel.classList.contains("hidden")) { panel.classList.add("hidden"); return; }
+      panel.classList.remove("hidden");
+      nfLoadMembers();
+      $("nf-follow-search").focus();
+    });
+    $("nf-follow-search").addEventListener("input", nfRenderMembers);
+    $("nf-follow-list").addEventListener("change", (e) => {
+      const cb = e.target.closest("input[data-follow-id]");
+      if (!cb) return;
+      const id = Number(cb.dataset.followId);
+      const hit = NF.members.find((m) => Number(m.id) === id);
+      if (cb.checked) NF.followed.set(id, (hit && hit.name) || String(id));
+      else NF.followed.delete(id);
+      nfSync();
+    });
+    $("nf-kw-input").addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" || e.key === "，" || e.key === "," || e.key === "、" || e.key === ";" || e.key === "；") {
+        e.preventDefault();
+        nfAddKeyword();
+      } else if (e.key === "Backspace" && !e.target.value && NF.keywords.length) {
+        NF.keywords.pop();
+        nfRenderKeywords();
+        nfSync();
+      }
+    });
+    $("nf-kw-chips").addEventListener("click", (e) => {
+      const b = e.target.closest("button[data-kw-i]");
+      if (!b) return;
+      NF.keywords.splice(Number(b.dataset.kwI), 1);
+      nfRenderKeywords();
+      nfSync();
+    });
+    $("nf-enabled").addEventListener("change", nfToggleEnabled);
+  })();
+
 
   // ── 搜索入口 / 快捷键 ──────────────────────────────────
   $("btn-load-top").addEventListener("click", loadOlder);
@@ -5852,6 +7525,9 @@
 
   // ── 灯箱 ───────────────────────────────────────────────
   let lbToken = 0, lbCtl = null, lbObjURL = "";
+  let lbOpenFrom = null;    // 打开灯箱时点击的缩略图矩形（FLIP 起点，只用一次）
+  let lbClosing = false;    // 退出动画进行中：屏蔽重复关闭
+  let lbFlightId = 0;       // 当前动画代号：新的进入/退出让旧的收尾回调失效
   // 灯箱图集：消息图片 / 微博链接附图 / 撤回存档各自成圈，左右翻页互不串联
   const lbGal = { items: [], idx: -1 };
   function lbBuildGallery(el) {
@@ -5899,14 +7575,14 @@
     lbGal.idx = i2;
     lbUpdateChrome();
     const it = lbGal.items[i2];
-    if (it) lbLoad(it.url, it.live);
+    if (it) lbLoad(it.url, it.live, it.el);
   }
   function lbJumpToMsg() {
     const it = lbGal.items[lbGal.idx];
     if (!it || !it.el) return;
     const msg = it.el.closest(".msg, .msg-system");
     if (!msg) return;
-    closeLightbox();
+    closeLightbox({ instant: true });   // 马上跳，别让收起动画和滚动抢位置
     scrollToMsg(msg);
     msg.classList.add("flash");
     setTimeout(() => msg.classList.remove("flash"), 1900);
@@ -5922,6 +7598,8 @@
     const badge = el("span", "live-badge", "◉ 实况");
     grid.appendChild(badge);
     let vid = null, errs = 0, active = false, ro = null, gen = 0;
+    let promoted = false;        // 已被"提升"进灯箱：同一个 <video> 正在灯箱里播
+    let lastRot = false;         // place() 判定的旋转纠正，提升时交给灯箱样式
     if (!img) return;
 
     // 图片 border-box 相对 grid 内边（绝对定位的包含块原点）的偏移与尺寸
@@ -5946,7 +7624,7 @@
     // 幂等、可重复调用：尺寸/旋转/偏移每次都按当前实测值整份写入（resize、图片加载、
     // 悬停中途换栏宽都会重新校准）。旋转判据用「照片自身」宽高比而不是容器比例。
     const place = () => {
-      if (!vid || !active) return;
+      if (!vid || !active || promoted) return;
       const g = geom();
       if (!g) return;
       placeBadge();
@@ -5962,6 +7640,7 @@
         const vr = vw / vh;
         rot = Math.abs(vr - 1) >= 0.02 && Math.abs(vr * cr - 1) <= 0.12;
       }
+      lastRot = rot;
       if (rot) {
         // 旋转 90°：元素自身宽高互换、绕图片中心摆放，旋转后的外接矩形正好等于图片矩形
         vid.style.width = g.h + "px";
@@ -5997,10 +7676,13 @@
     const release = () => {
       disarm();
       const v = vid;
+      const wasPromoted = promoted;
       vid = null;
+      promoted = false;
       if (!v) return;
       try { v.pause(); } catch (e) {}
       try { v.remove(); } catch (e) {}
+      if (wasPromoted) lbLiveLost(url);   // 提升中出错：灯箱退回静态照片
     };
     // 切群/重渲染会把 img/grid 从 DOM 摘掉，且不会触发 mouseleave：
     // resize / RO 回调里一旦发现节点已断开，就收起并释放，避免后台继续播放。
@@ -6013,7 +7695,7 @@
     // 微博的实况视频是「照片 + 拍摄后的 1.5 秒」：照片本身对应第 0 帧。
     // 之前从 50% 处起播，那时镜头已经移动，画面会相对照片明显偏移。
     const show = () => {
-      if (errs >= 2 || active) return;             // 防重入：一次悬停只起播一次
+      if (errs >= 2 || active || promoted) return; // 防重入：一次悬停只起播一次
       if (!img.isConnected || !grid.isConnected) return;
       active = true;
       const my = ++gen;                            // 本轮播放的代号
@@ -6053,6 +7735,7 @@
       arm();
     };
     const hide = () => {
+      if (promoted) return;   // 已搬进灯箱：覆盖层盖住图片会触发 mouseleave，不能停播
       active = false;
       gen++;                                       // 使上一轮 play() 的迟到拒绝失效
       disarm();
@@ -6060,9 +7743,83 @@
       try { vid.pause(); } catch (e) {}
       vid.style.display = "none";
     };
+    // ── 提升进灯箱：搬同一个 <video>，不重新加载 ──────────────────────
+    // 灯箱若另建 <video> 打开同一地址，等于重新请求 + 重新解首帧，点开要先黑一段。
+    // Chromium 移动 <video> 节点不重置媒体状态（缓冲、解码器、播放位置都跟着走），
+    // 所以点开时把悬停里正在播的这个直接搬进灯箱：画面连续，没有空白帧。
+    const promote = () => {
+      if (!vid || promoted || !active || !img.isConnected) return false;
+      const v = vid;
+      promoted = true;
+      active = false;
+      gen++;
+      disarm();
+      v.removeAttribute("style");        // 清掉 place() 写的绝对定位/宽高/行内旋转
+      v.classList.add("lb-live");
+      v.classList.toggle("rot", lastRot); // 旋转纠正交给灯箱样式（宽高约束对调）
+      v.controls = true;
+      v.muted = false;                   // 点击是用户手势，可以直接出声
+      v.volume = 1;
+      v.loop = true;
+      const lvid = $("lightbox-video");
+      if (lvid && lvid.parentNode) lvid.parentNode.insertBefore(v, lvid);
+      else $("lightbox").appendChild(v);
+      if (v.paused) {
+        try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+      }
+      return true;
+    };
+    const reclaim = () => {
+      if (!promoted) return;
+      promoted = false;
+      const v = vid;
+      if (!v) return;
+      v.classList.remove("lb-live", "rot");
+      v.controls = false;
+      v.muted = true;
+      try { v.pause(); } catch (e) {}
+      if (!img.isConnected || !grid.isConnected) {   // 切群把消息整块摘掉：不再挂回去
+        vid = null;
+        try { v.remove(); } catch (e) {}
+        return;
+      }
+      v.removeAttribute("style");
+      v.style.display = "none";
+      grid.appendChild(v);
+    };
+    img._liveCtl = { url, promote, reclaim, promoted: () => promoted };
     // 只认图片本身：grid 比图片宽时（见上）右侧空白不该触发播放
     img.addEventListener("mouseenter", show);
     img.addEventListener("mouseleave", hide);
+  }
+  // ── 实况视频"提升"：悬停那个 <video> 直接搬进灯箱 ─────────────
+  // 见 attachLive 里的 promote/reclaim：另建 <video> 打开同一地址仍要重新请求、
+  // 重新解首帧，点开就会先黑一段。这里只负责接管/归还，播放本身不中断。
+  let lbLiveCtl = null;
+  function lbLiveReclaim() {
+    const c = lbLiveCtl;
+    lbLiveCtl = null;
+    if (c && c.reclaim) { try { c.reclaim(); } catch (e) {} }
+  }
+  function lbLivePromote(el, liveUrl) {
+    if (!liveUrl || !el || !el._liveCtl) return false;
+    const c = el._liveCtl;
+    if (c.url !== liveUrl || (c.promoted && c.promoted())) return false;
+    let ok = false;
+    try { ok = c.promote() === true; } catch (e) { ok = false; }
+    if (ok) lbLiveCtl = c;
+    return ok;
+  }
+  // 提升中的视频出错/被切走：灯箱退回静态照片，别留一块黑
+  function lbLiveLost(liveUrl) {
+    if (lbLiveCtl && lbLiveCtl.url === liveUrl) lbLiveCtl = null;
+    const box = $("lightbox"), img = $("lightbox-img");
+    if (!box || box.classList.contains("hidden") || !img) return;
+    const it = lbGal.items[lbGal.idx];
+    if (!it || it.live !== liveUrl) return;    // 已经翻到别的图了，不要抢
+    img.classList.remove("hidden");
+    if (it.url) { try { img.src = it.url; } catch (e) {} }
+    $("lightbox-progress").classList.add("hidden");
   }
   function lbVideoStop() {
     const v = $("lightbox-video");
@@ -6073,12 +7830,13 @@
     try { v.load(); } catch (e) {}
   }
   function showLightbox(url, liveUrl, el) {
+    lbOpenFrom = lbSnap(el);      // FLIP 起点：点击的那张缩略图（滚动/布局已定）
     if (el) lbBuildGallery(el);
     else { lbGal.items = [{ el: null, url, live: liveUrl || null }]; lbGal.idx = 0; }
     if (!lbGal.items.length) { lbGal.items = [{ el: el || null, url, live: liveUrl || null }]; lbGal.idx = 0; }
     lbUpdateChrome();
     const it = lbGal.items[lbGal.idx];
-    lbLoad(it.url, it.live);
+    lbLoad(it.url, it.live, it.el);
   }
   // ── 灯箱大图解码缓存 ─────────────────────────────────────
   // 旧实现关灯箱时 revoke 掉 Blob URL，再点开同一张又要 fetch → 切块 → 建 Blob → 整张重新解码，
@@ -6119,13 +7877,14 @@
     }
   }
 
-  async function lbLoad(url, liveUrl) {
+  async function lbLoad(url, liveUrl, el) {
     const box = $("lightbox"), img = $("lightbox-img");
     const prog = $("lightbox-progress"), pct = $("lightbox-pct"), bar = $("lightbox-bar");
     const my = ++lbToken;
     if (lbCtl) { try { lbCtl.abort(); } catch (e) {} }
     const ctl = (lbCtl = new AbortController());
     clearTimeout(lbCloseTimer);
+    lbLiveReclaim();   // 换目标：先把上一张提升进灯箱的悬停视频收回消息列表
     // 命中解码缓存：不 fetch、不重建 Blob、不重新解码；同一张连 src 都不重设（无空白帧）
     const hitBlob = liveUrl ? "" : lbBlobPick(url);
     if (hitBlob) {
@@ -6137,7 +7896,7 @@
         img.style.width = ""; img.style.maxWidth = "";
       }
       $("lightbox-open").href = url;
-      box.classList.remove("hidden");
+      lbShowBox();
       prog.classList.add("hidden");
       // 上一张可能是实况照片（视频层盖在图片上）：命中缓存这条早退路径也必须收掉视频、恢复图片可见
       const lvid2 = $("lightbox-video");
@@ -6146,8 +7905,11 @@
       img.classList.remove("hidden");
       if (lbzImg && lbzImg.getAttribute("src") === hitBlob && lbzImg.naturalWidth > 0) {
         lbzSetup();                       // 已经解码好，直接摆位
+        lbPlayIn();
       } else {
-        img.onload = () => { if (my !== lbToken) return; prog.classList.add("hidden"); lbzSetup(); };
+        img.style.opacity = "0";            // 同下：加载期间先透明，避免先画一帧全尺寸
+        img.onload = () => { if (my !== lbToken) return; prog.classList.add("hidden"); lbzSetup(); lbPlayIn(); };
+        img.onerror = () => { img.style.opacity = ""; };
         img.src = hitBlob;
       }
       return;
@@ -6164,14 +7926,18 @@
     lbzReset(false);
     lbzShow(false);
     $("lightbox-open").href = liveUrl || url;
-    box.classList.remove("hidden");
+    lbShowBox();
     const lvid = $("lightbox-video");
     if (liveUrl) {
       // 实况照片：灯箱直接播放短视频（点击图片是用户手势，允许带声自动播放）
-      // 从视频中段（照片对应时刻）开始，首帧即与图片重合
-      lbVideoStop();
       img.classList.add("hidden");
       prog.classList.add("hidden");
+      lbVideoStop();                 // 兜底播放器先清空（提升失败时下面会重新赋值）
+      if (lvid) lvid.classList.add("hidden");   // 上一次没悬停时用过它，可能还留着可见空壳
+      // 悬停里已经在播的那个 <video> 直接搬进来：同一元素、同一缓冲区，
+      // 不重新请求、不重新解码，点开即续播（用户报「点开要先加载一段」）
+      if (lbLivePromote(el, liveUrl)) { lbPlayIn(); return; }
+      // 没悬停过（触摸/键盘）：退回独立播放器，从头（照片对应时刻）开始
       if (lvid) {
         lvid.classList.remove("hidden");
         lvid.src = liveUrl;
@@ -6185,6 +7951,9 @@
     if (lvid) lvid.classList.add("hidden");
     lbVideoStop();
     img.classList.remove("hidden");
+    // 先在加载期间透明：img 可能先于 onload 被画出来（全尺寸闪一帧），
+    // 起飞前不显形；lbPlayIn 里设好 FLIP 起始 transform 后再恢复。
+    img.style.opacity = "0";
     // 工具条/提示条等图load完由 lbzSetup() 再显示：长图不该先闪一下缩放条
     prog.classList.remove("hidden");
     prog.classList.add("indet");
@@ -6202,9 +7971,11 @@
       if (my !== lbToken) return;
       prog.classList.add("hidden");
       lbzSetup();          // 定模式（长图走滚动，普通图走缩放）+ 复位
+      lbPlayIn();          // 从缩略图位置飞进来（长图/无起点时自动跳过）
     };
     img.onerror = () => {
       if (my !== lbToken) return;
+      img.style.opacity = "";
       prog.classList.add("hidden");
     };
     try {
@@ -6261,9 +8032,125 @@
   const lbzImg = $("lightbox-img");
   let lbCloseTimer = 0;   // 单击关闭延迟（用于区分双击）
 
+  // ── 灯箱进入 / 退出动画（FLIP：从消息缩略图放大，关闭再缩回原位）──
+  // 只动 transform 和背景 opacity：都在合成层上跑，不触发布局/重绘循环；
+  // 真正贵的原图解码本来就要做（见 lbLoad 的 Blob 缓存），与动画无关。
+  const LB_ANIM_MS = 220;
+  const LB_EASE_IN = "cubic-bezier(.2,.7,.3,1)";
+  const LB_EASE_OUT = "cubic-bezier(.4,0,.8,.4)";
+  function lbReduced() {
+    try { return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); }
+    catch (e) { return false; }
+  }
+  function lbSnap(el) {
+    if (!el || !el.isConnected || !el.getClientRects().length) return null;
+    const r = el.getBoundingClientRect();
+    return r.width > 1 && r.height > 1
+      ? { left: r.left, top: r.top, width: r.width, height: r.height } : null;
+  }
+  // 元素"未变换"时的矩形：灯箱里的图片/提升视频都由 flex 居中在视口正中
+  function lbBaseOf(node, rot) {
+    const w = rot ? node.offsetHeight : node.offsetWidth;
+    const h = rot ? node.offsetWidth : node.offsetHeight;
+    if (!w || !h) return null;
+    return { w, h, cx: window.innerWidth / 2, cy: window.innerHeight / 2 };
+  }
+  function lbBackdrop(on, ms, ease) {
+    const b = $("lb-backdrop");
+    if (!b) return;
+    b.style.transition = ms > 0 ? "opacity " + ms + "ms " + (ease || "ease") : "none";
+    b.style.opacity = on ? "1" : "0";
+  }
+  function lbShowBox() {
+    const box = $("lightbox");
+    const wasHidden = box.classList.contains("hidden");
+    box.classList.remove("hidden");
+    const b = $("lb-backdrop");
+    if (!b) return;
+    if (!wasHidden) return;          // 翻页/换图不要把背景重新淡一遍
+    if (lbReduced()) { lbBackdrop(true, 0); return; }
+    b.style.transition = "none";
+    b.style.opacity = "0";
+    void b.offsetWidth;              // 先落一帧，后面的 opacity 才有的可过渡
+    lbBackdrop(true, 180);
+  }
+  // 从缩略图矩形飞进灯箱位置
+  function lbFlyIn(node, from, rot) {
+    const base = lbBaseOf(node, rot);
+    if (!base || !from) return false;
+    const k = Math.max(0.02, Math.min(1.2, from.width / base.w));
+    const dx = (from.left + from.width / 2) - base.cx;
+    const dy = (from.top + from.height / 2) - base.cy;
+    const rz = rot ? " rotate(90deg)" : "";
+    const fid = ++lbFlightId;
+    node.style.transformOrigin = "center center";
+    node.style.transition = "none";
+    node.style.transform = "translate3d(" + dx.toFixed(2) + "px," + dy.toFixed(2) + "px,0) scale(" + k.toFixed(4) + ")" + rz;
+    void node.offsetWidth;
+    requestAnimationFrame(() => {
+      node.style.transition = "transform " + LB_ANIM_MS + "ms " + LB_EASE_IN;
+      node.style.transform = "translate3d(0px,0px,0) scale(1)" + rz;
+      let done = false;
+      const end = () => {
+        node.removeEventListener("transitionend", end);
+        if (done || fid !== lbFlightId) return;
+        done = true;
+        node.style.transition = "";
+        node.style.transformOrigin = "";
+        if (node === lbzImg) lbzPaint(false);   // 交回缩放逻辑的标准 transform
+        else node.style.transform = "";         // 视频：交回 CSS（.rot 的 rotate 仍在）
+      };
+      node.addEventListener("transitionend", end);
+      setTimeout(end, LB_ANIM_MS + 120);        // 兜底：过渡被打断也要收尾
+    });
+    return true;
+  }
+  // 打开动画：用灯箱里当前的媒体节点（提升的视频 / 图片）；长图只淡背景
+  function lbPlayIn() {
+    const from = lbOpenFrom;
+    lbOpenFrom = null;
+    if (lbzImg) lbzImg.style.opacity = "";   // 加载期间先透明，起飞这一帧才显形（防全尺寸闪一帧）
+    if (!from || lbReduced()) return;
+    const v = $("lightbox").querySelector("video.lb-live");
+    if (v) { lbFlyIn(v, from, v.classList.contains("rot")); return; }
+    if (lbz.long || lbzImg.classList.contains("hidden") || !lbzImg.naturalWidth) return;
+    lbFlyIn(lbzImg, from, false);
+  }
+  // 关闭动画：缩回消息里的缩略图；缩略图已滚走/不存在就只淡背景
+  function lbFlyOut(done) {
+    const it = lbGal.items[lbGal.idx];
+    const to = it && lbSnap(it.el);
+    const v = $("lightbox").querySelector("video.lb-live");
+    const node = v || (!lbz.long && !lbzImg.classList.contains("hidden") && lbzImg.naturalWidth ? lbzImg : null);
+    const rot = !!v && v.classList.contains("rot");
+    const base = node && to && lbBaseOf(node, rot);
+    if (!base) { lbBackdrop(false, 150); setTimeout(done, 150); return; }
+    const k = Math.max(0.02, Math.min(1.2, to.width / base.w));
+    const dx = (to.left + to.width / 2) - base.cx;
+    const dy = (to.top + to.height / 2) - base.cy;
+    const rz = rot ? " rotate(90deg)" : "";
+    ++lbFlightId;                  // 使进行中的进入动画收尾失效
+    node.style.transformOrigin = "center center";
+    node.style.transition = "transform " + LB_ANIM_MS + "ms " + LB_EASE_OUT;
+    node.style.transform = "translate3d(" + dx.toFixed(2) + "px," + dy.toFixed(2) + "px,0) scale(" + k.toFixed(4) + ")" + rz;
+    lbBackdrop(false, LB_ANIM_MS, LB_EASE_OUT);   // 与回缩同一条曲线：图片还没小时背景别先亮
+    let fin = false;
+    const end = () => {
+      node.removeEventListener("transitionend", end);
+      if (fin) return;
+      fin = true;
+      node.style.transition = "";
+      node.style.transformOrigin = "";
+      done();
+    };
+    node.addEventListener("transitionend", end);
+    setTimeout(end, LB_ANIM_MS + 90);
+  }
+
   function lbzActive() {
     return !!lbzImg && !lbzImg.classList.contains("hidden")
-      && !$("lightbox").classList.contains("hidden");
+      && !$("lightbox").classList.contains("hidden")
+      && !lbClosing;   // 退出动画期间不再响应缩放/拖动，别把回缩的 transform 抢走
   }
   function lbzSyncBase() {
     if (!lbzImg) return;
@@ -6475,26 +8362,40 @@
     });
   }
 
-  function closeLightbox() {
+  function closeLightbox(opts) {
+    if (lbClosing) return;                 // 退出动画进行中：不重复关
     lbToken++;
     clearTimeout(lbCloseTimer);
     if (lbCtl) { try { lbCtl.abort(); } catch (e) {} lbCtl = null; }
-    $("lightbox").classList.add("hidden");
-    lbz.long = false;
-    $("lightbox").classList.remove("lb-long");
-    lbzImg.style.width = ""; lbzImg.style.maxWidth = "";
-    lbzReset(false);
-    lbzShow(false);
-    // 不清 <img src>、不 revokeObjectURL：同一张图再点开直接命中 LB_BLOBS（回收交给 LRU）
-    $("lightbox-progress").classList.add("hidden");
-    lbVideoStop();
-    lbObjURL = "";
-    lbGal.items = []; lbGal.idx = -1;
-    scheduleSticky(30);   // 关闭灯箱后恢复列表悬浮头像
+    const finish = () => {
+      $("lightbox").classList.add("hidden");
+      lbz.long = false;
+      $("lightbox").classList.remove("lb-long");
+      lbzImg.style.width = ""; lbzImg.style.maxWidth = ""; lbzImg.style.transform = ""; lbzImg.style.opacity = "";
+      lbzReset(false);
+      lbzShow(false);
+      // 不清 <img src>、不 revokeObjectURL：同一张图再点开直接命中 LB_BLOBS（回收交给 LRU）
+      $("lightbox-progress").classList.add("hidden");
+      lbLiveReclaim();   // 提升进灯箱的悬停视频收回消息列表（暂停、静音）
+      lbVideoStop();
+      lbObjURL = "";
+      lbGal.items = []; lbGal.idx = -1;
+      lbOpenFrom = null;
+      lbClosing = false;
+      lbBackdrop(false, 0);
+      scheduleSticky(30);   // 关闭灯箱后恢复列表悬浮头像
+    };
+    if ((opts && opts.instant) || lbReduced()) { finish(); return; }
+    lbClosing = true;
+    // 只收缩放条/提示；不动 transform（放大状态下要从当前画面缩回去）
+    const z = $("lb-zoom"), h = $("lb-hint");
+    if (z) z.classList.add("hidden");
+    if (h) h.classList.add("hidden");
+    lbFlyOut(finish);      // 缩回缩略图（找不到缩略图就只淡背景）
   }
   $("lightbox").addEventListener("click", (e) => {
     if (e.target.closest && e.target.closest("#lb-zoom")) return;   // 缩放工具条不触发关闭
-    if (e.target.id === "lightbox" || e.target.id === "lb-stage") { closeLightbox(); return; }
+    if (e.target.id === "lightbox" || e.target.id === "lb-stage" || e.target.id === "lb-backdrop") { closeLightbox(); return; }
     if (e.target.id === "lightbox-img") {
       if (lbz.long) return;                                         // 长图：读长图时点图不关（Esc/✕/背景关）
       if (lbz.movedAtEnd > 6) { lbz.movedAtEnd = 0; return; }       // 拖动结束的 click，不当作关闭
@@ -6523,10 +8424,15 @@
     if (!listEl.children.length) return;
     // ① 表态 chips：按 mid 重新取表态数据、重新套映射
     listEl.querySelectorAll(".msg[data-mid] .m-atts").forEach((d) => {
-      const mid = String((d.closest(".msg") || {}).dataset ? d.closest(".msg").dataset.mid : "");
-      const m = (S.items || []).find((x) => String(x.mid) === mid);
-      const atts = S.attOv.get(mid) || (m && m.attitudes) || [];
+      const node = d.closest(".msg");
+      const mid = String((node && node.dataset.mid) || "");
+      const gid = Number((node && node.dataset.gid) || 0);
+      const m = (S.items || []).find((x) => String(x.mid) === mid && Number(x.gid) === gid);
+      const key = attKey(gid, mid);
+      if (!m && !S.attOv.has(key)) return;
+      const atts = m ? attitudeFor(m) : (S.attOv.get(key) || []);
       if (atts.length) d.innerHTML = atts.slice(0, 12).map(attChipHtml).join("");
+      else d.remove();
     });
     // ② 正文里残留的 [短语] / :code 文本 → 表情图（仅处理含可映射 token 的文本节点）
     const hasTok = (v) => {
@@ -6727,6 +8633,9 @@
     busy: false,            // 正在发送文字
     pumping: false,         // 上传队列正在跑
     queue: [],              // [{file, kind}]
+    quote: null,            // 引用回复：{gid, mid, author, self, media, source, preview}
+    favorite: null,         // 已选中、待确认发送的本地收藏（不会自动发送）
+    favBusy: false,         // 正在读取待发送的收藏图片（防双击重复入队）
   };
   try { CP.gid = Number(localStorage.getItem("wcd.sendgid") || 0) || 0; } catch (e) {}
 
@@ -6765,7 +8674,8 @@
     const el2 = $("cp-status");
     if (!el2) return;
     el2.textContent = msg || "";
-    el2.className = cls || "";
+    // 浮层 toast：cp-toast 基础类不能丢（旧实现 className=cls 会把基础样式整个清掉）
+    el2.className = "cp-toast" + (cls ? " " + cls : "");
   }
   function cpSyncSendBtn() {
     const btn = $("cp-send"), ta = $("cp-text");
@@ -6799,6 +8709,186 @@
     sel.dataset.sig = sig;
     sel.value = String(cpTargetGid());
   }
+
+  // ── 选群菜单（发送键右侧的目标段）──────────────────────
+  // 原生的 select 只作为状态容器，可见 UI 是自定义菜单：群头像 + 名称 + 选中勾。
+  // 菜单只改「发送目标」，不动当前阅读视图（合并视图里的合并上下文）。
+  const CP_CHK_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">' +
+    '<path d="M3.4 8.5 6.4 11.5 12.6 5.2" fill="none" stroke="currentColor" stroke-width="1.8" ' +
+    'stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function cpTargetMenuOpen() {
+    const m = $("cp-target-menu");
+    return !!(m && m.classList.contains("open"));
+  }
+  function cpCloseTargetMenu(focusBtn) {
+    const m = $("cp-target-menu"), b = $("cp-target-btn");
+    if (m) m.classList.remove("open");
+    if (b) {
+      b.classList.remove("on");
+      b.setAttribute("aria-expanded", "false");
+    }
+    if (focusBtn && b) b.focus();
+  }
+  function cpOpenTargetMenu() {
+    const m = $("cp-target-menu"), b = $("cp-target-btn");
+    if (!m || !b || b.hidden) return;
+    cpCloseEmoji();
+    const first = m.querySelector(".cpt-item.sel") || m.querySelector(".cpt-item");
+    m.classList.add("open");
+    b.classList.add("on");
+    b.setAttribute("aria-expanded", "true");
+    if (first) {
+      // 同步聚焦：后台标签页里 rAF 会被节流，焦点会丢在触发按钮上
+      try { first.focus({ preventScroll: true }); } catch (e) { first.focus(); }
+    }
+  }
+  function cpRenderTargetMenu(sel) {
+    const menu = $("cp-target-menu");
+    if (!menu || !sel) return;
+    const sig = sel.dataset.sig || "";
+    if (menu.dataset.sig !== sig) {
+      const rows = Array.from(sel.options).map((o) => {
+        const gid = Number(o.value);
+        const g = groupById(gid);
+        const name = g ? g.name : String(o.textContent || "");
+        const bg = colorFor(gid);
+        const av = (g && g.avatar)
+          ? `<img class="cpt-av" src="${esc(proxyPic(g.avatar))}" alt="" loading="lazy" data-bg="${bg}" data-ini="${esc(initials(name))}">`
+          : `<span class="cpt-av cpt-av-init" style="background:${bg}">${esc(initials(name))}</span>`;
+        return `<button type="button" class="cpt-item" role="option" data-gid="${esc(gid)}" aria-selected="false">` +
+          av + `<span class="cpt-nm">${esc(name)}</span><span class="cpt-ck">${CP_CHK_SVG}</span></button>`;
+      }).join("");
+      menu.innerHTML = `<div class="cp-target-list">${rows}</div>` +
+        `<div class="cp-target-foot">只切换发送目标，不改变当前视图</div>`;
+      menu.dataset.sig = sig;
+      menu.querySelectorAll("img.cpt-av").forEach((img) => {
+        img.addEventListener("error", () => {
+          const sp = document.createElement("span");
+          sp.className = "cpt-av cpt-av-init";
+          sp.style.background = img.dataset.bg || colorFor(0);
+          sp.textContent = img.dataset.ini || "?";
+          img.replaceWith(sp);
+        }, { once: true });
+      });
+    }
+    const val = String(sel.value);
+    menu.querySelectorAll(".cpt-item").forEach((el) => {
+      const on = el.dataset.gid === val;
+      el.classList.toggle("sel", on);
+      el.setAttribute("aria-selected", String(on));
+    });
+  }
+  function cpSyncTargetBtn() {
+    const btn = $("cp-target-btn"), name = $("cp-target-name"), grp = $("cp-send-group"), sel = $("cp-target");
+    if (!btn || !grp) return;
+    const use = !!(S.merge && sel && sel.options.length);
+    btn.hidden = !use;
+    grp.classList.toggle("solo", !use);
+    if (!use) { cpCloseTargetMenu(); return; }
+    const g = groupById(cpTargetGid());
+    const text = g ? g.name : "选择群";
+    if (name) { name.textContent = text; name.title = text; }
+    btn.title = g ? `发送到「${text}」· 点击更换` : "选择发送到哪个群";
+  }
+  // ── 引用回复（发送栏里的引用条）──────────────────────────
+  // 平台报文里没有独立的 reply 字段：引用关系就是纯文本
+  // 「原文」+ 分隔行 + @作者 发言。后端按库内全文拼装，这里只保存 mid + 预览，
+  // 并给用户一个可见、可取消的引用条（同微信 / Telegram 的回复条）。
+  function cpQuoteAuthorText(q) {
+    if (!q) return "";
+    if (q.self) return "我";
+    const who = q.author || "群友";
+    return q.mention === false ? who : ("@" + who);
+  }
+  function refreshQuoteBar() {
+    const bar = $("cp-quote");
+    if (!bar) return;
+    const q = CP.quote;
+    bar.classList.toggle("hidden", !q);
+    if (q) {
+      const who = $("cpq-author");
+      if (who) who.textContent = cpQuoteAuthorText(q);
+      const txt = $("cpq-text");
+      if (txt) {
+        txt.textContent = "";
+        if (q.media) {
+          const ic = document.createElement("span");
+          ic.className = "cpq-ico";
+          ic.setAttribute("aria-hidden", "true");
+          ic.textContent = q.media;
+          txt.appendChild(ic);
+        }
+        txt.appendChild(document.createTextNode(q.preview || ""));
+      }
+      bar.title = `引用${q.self ? "自己" : " " + (q.author || "群友")}的消息：${(q.preview || "").slice(0, 80)}`;
+      // 「发送时 @TA」开关：引自己的消息本来就不 @，直接藏起来
+      const atWrap = $("cpq-at-wrap"), atBox = $("cpq-at");
+      if (atWrap) atWrap.classList.toggle("hidden", !!q.self);
+      if (atBox) atBox.checked = q.mention !== false;
+    }
+    // 快捷键提示只留在占位符里（一处），不再单独占一行；
+    // 引用回复时把「只能发文字 / Esc 取消」放进 title 和占位符。
+    const ta = $("cp-text");
+    if (ta) {
+      if (q) {
+        const who = q.author || "群友";
+        ta.placeholder = q.self
+          ? "回复自己的消息…（Enter 发送）"
+          : `回复${q.mention === false ? " " : " @"}${who}…（Enter 发送）`;
+        ta.title = "引用回复：只能发送文字 · Enter 发送 · Esc 取消引用";
+      } else {
+        ta.placeholder = "发消息…（Enter 发送，Ctrl+Enter 换行）";
+        ta.title = "Enter 发送 · Ctrl+Enter 换行 · 可粘贴或拖入图片/文件";
+      }
+    }
+  }
+  function startQuote(m) {
+    if (!m || !m.gid) return;
+    if (CP.favorite) { toast("发送栏里还有待发送的收藏图片：先发送或取消，再引用", 5600); return; }
+    if (!cpVisible()) { toast("当前没有可发送的目标群，无法引用"); return; }
+    if (m.recalled || m.kind === "system" || m.kind === "recall" || m.kind === "redpacket") {
+      toast("这条消息不能引用");
+      return;
+    }
+    const src = msgQuoteSource(m);
+    const preview = msgQuotePreviewOf(m) || msgQuotePreview(src);
+    if (!msgQuotePreview(src)) { toast("这条消息没有可引用的内容"); return; }
+    const gid = Number(m.gid) || 0;
+    // 合并视图里引用哪条就发到哪个群：不留「引的是 A 群、发到 B 群」的错配
+    if (S.merge && gid && cpTargetGid() !== gid) {
+      CP.gid = gid;
+      try { localStorage.setItem("wcd.sendgid", String(gid)); } catch (e) {}
+    }
+    const ownId = Number((S.send || {}).own_uid || 0);
+    CP.quote = {
+      gid,
+      mid: String(m.mid),
+      author: String(m.sender_name || ""),
+      self: !!ownId && Number(m.sender_id) === ownId,
+      mention: true,          // 默认按平台行为 @ 原作者；引用条上可取消
+      media: Q_MEDIA_ICON[String(src).trim()] || "",
+      source: String(src),
+      preview: preview.slice(0, 300),
+    };
+    refreshComposer();          // 目标群可能刚换：占位/下拉/发送按钮一起刷新
+    const ta = $("cp-text");
+    if (ta) {
+      ta.focus();
+      try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch (e) {}
+    }
+  }
+  function closeQuote(opts) {
+    if (!CP.quote) return;
+    CP.quote = null;
+    refreshQuoteBar();
+    cpResize();
+    if (!opts || opts.focus !== false) {
+      const ta = $("cp-text");
+      if (ta) ta.focus();
+    }
+  }
+
   function refreshComposer() {
     const box = $("composer");
     if (!box) return;
@@ -6806,20 +8896,20 @@
     const target = cpTargetGid();
     const on = !!(info.enabled && target && S.groups.length);
     box.classList.toggle("hidden", !on);
+    document.body.classList.toggle("can-send", on);   // 悬停「引用」按钮只在能发送时出现
     const main = $("main");
     if (main) main.classList.toggle("has-composer", on);
-    if (!on) { cpCloseEmoji(); return; }
-    const wrap = $("cp-target-wrap"), sel = $("cp-target");
-    const useSel = !!S.merge;             // 合并视图（含合并上下文）要显式选目标群
-    if (wrap) wrap.hidden = !useSel;
-    if (useSel && sel) cpFillTargets(sel);
-    const g = groupById(target);
-    const ta = $("cp-text");
-    if (ta) ta.placeholder = `发消息到「${g ? g.name : "本群"}」…（Enter 发送）`;
-    const hint = $("cp-hint");
-    if (hint) hint.textContent = "Enter 发送 · Ctrl+Enter 换行 · 可粘贴或拖入图片/文件";
+    if (!on) { CP.quote = null; CP.favorite = null; refreshQuoteBar(); cpFavRenderPreview(); cpCloseEmoji(); cpCloseTargetMenu(); return; }
+    // 切群 / 换发送目标后，旧引用不再属于当前会话：直接清掉，避免发错群
+    if (CP.quote && Number(CP.quote.gid) !== Number(target)) CP.quote = null;
+    const sel = $("cp-target");
+    if (S.merge && sel) cpFillTargets(sel);   // 合并视图：目标群清单（菜单也从它渲染）
+    cpRenderTargetMenu(sel);
+    cpSyncTargetBtn();
     cpResize();
     cpSyncSendBtn();
+    refreshQuoteBar();
+    cpFavRenderPreview();
   }
 
   // ── 发送的视图快照 ─────────────────────────────────────
@@ -6902,20 +8992,30 @@
     const gid = cpTargetGid();
     if (!gid) return;
     const snap = cpViewSnap(gid);         // 发起时的视图：迟到的结果只能落回这里
+    // 引用关系只传 quote_mid：正文由后端按库内全文拼装（见 backend/quoting.py）
+    const quote = (CP.quote && Number(CP.quote.gid) === Number(gid)) ? CP.quote : null;
     cpCloseEmoji();
+    cpCloseTargetMenu();
     CP.busy = true; cpSyncSendBtn();
     cpSetStatus("发送中…", "busy");
     try {
+      const payload = { gid, text };
+      if (quote) {
+        payload.quote_mid = quote.mid;
+        payload.quote_mention = quote.mention !== false;   // 引用条上的「发送时 @TA」
+      }
       const d = await api("/api/send", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gid, text }),
+        body: JSON.stringify(payload),
       });
       if (d && d.ok === false) throw new Error(d.error || "发送失败");
       // 等待期间用户可能已经在写下一句：只清「发出去的那一版」草稿。
       // 旧实现无条件 ta.value=""，会把等待期间输入的新草稿一起清掉。
       const sameDraft = ta.value === raw;
       if (sameDraft) ta.value = "";
-      cpResize(); cpSyncSendBtn();
+      // 引用条只在「这次引用的还是它」时清掉：等待期间用户可能又点了别的消息
+      if (quote && CP.quote && CP.quote.mid === quote.mid) CP.quote = null;
+      cpResize(); cpSyncSendBtn(); refreshQuoteBar();
       const archivePending = !!d.archive_pending;
       cpSetStatus(archivePending ? "已发送（本地归档待补）" : "已发送",
                   archivePending ? "busy" : "ok");
@@ -7005,6 +9105,12 @@
   }
 
   function cpQueueFiles(files, kindHint) {
+    // 引用回复在平台上是纯文本（正文=引用+分隔行+发言），附件走另一条接口，
+    // 两者不能同一条消息发出去：先明确拦住，别让用户以为附件带上了引用。
+    if (CP.quote) {
+      toast("引用回复只能发送文字：先点引用条右侧的 ✕ 取消引用，再发图片/文件", 5600);
+      return;
+    }
     const list = Array.from(files || []);
     if (!list.length) return;
     // 入队即固化目标群：队列是后台逐条异步发送的，发送过程中切群/切合并目标
@@ -7033,20 +9139,244 @@
     cpPump();
   }
 
-  // 表情：与网页版相同，插入 [短语]（发送时就是普通文字）
+  // 本地收藏：工具自有数据（data/favorites），不与微博 APP 的表情收藏同步。
+  CP.favoritesLoaded = false;
+  CP.favoritesBusy = false;
+  CP.favTab = "weibo";
+
+  function cpFavStatus(msg, cls) {
+    const el2 = $("cp-fav-status");
+    if (!el2) return;
+    el2.textContent = msg || "";
+    el2.className = "cp-fav-status" + (cls ? " " + cls : "");
+  }
+  function cpFavRender() {
+    const grid = $("cp-fav-grid"), empty = $("cp-fav-empty");
+    if (!grid || !empty) return;
+    const items = S.favorites || [];
+    grid.innerHTML = items.map((it) => {
+      const fid = String(it.id || "");
+      if (!/^[0-9a-f]{64}$/.test(fid)) return "";
+      const name = it.name || (it.animated ? "动画表情" : "表情");
+      const u = "/api/favorites/" + encodeURIComponent(fid) + "/raw";
+      return `<div class="cp-fav-item" data-fid="${fid}">` +
+        `<button type="button" class="cp-fav-pick" data-fid="${fid}" title="${esc(name)}（点击选中，发送前还会再确认）">` +
+        `<img src="${esc(u)}" alt="${esc(name)}" loading="lazy"></button>` +
+        (it.animated ? `<span class="cp-fav-anim">动图</span>` : "") +
+        `<button type="button" class="cp-fav-del" data-fid="${fid}" title="删除这个本地收藏" aria-label="删除这个本地收藏">✕</button>` +
+        `</div>`;
+    }).join("");
+    empty.classList.toggle("hidden", !!items.length);
+  }
+  async function cpFavRefresh() {
+    // 核心加载：不碰 favoritesBusy。上传流程自己已经占着 busy，完成后必须能
+    // 直接刷新列表，不能因为 cpLoadFavorites 的并发守卫而静默跳过。
+    const d = await api("/api/favorites");
+    S.favorites = Array.isArray(d.items) ? d.items : [];
+    CP.favoritesLoaded = true;
+    cpFavRender();
+  }
+  async function cpLoadFavorites(force) {
+    if (CP.favoritesBusy) return;
+    if (!force && CP.favoritesLoaded) { cpFavRender(); return; }
+    CP.favoritesBusy = true;
+    cpFavStatus("加载本地收藏…", "");
+    try {
+      await cpFavRefresh();
+      cpFavStatus("");
+    } catch (e) {
+      cpFavStatus("读取本地收藏失败：" + (e.message || "未知错误"), "err");
+    } finally {
+      CP.favoritesBusy = false;
+    }
+  }
+  function cpFavRenderPreview() {
+    const bar = $("cp-fav-preview");
+    if (!bar) return;
+    const f = CP.favorite;
+    bar.classList.toggle("hidden", !f);
+    if (!f) return;
+    const img = $("cp-fav-preview-img");
+    if (img) img.src = "/api/favorites/" + encodeURIComponent(f.id) + "/raw";
+    const name = $("cp-fav-preview-name");
+    if (name) {
+      name.textContent = (f.name || "表情") + (f.animated ? " · 动图" : "") +
+        " · " + (f.width || "?") + "×" + (f.height || "?") +
+        (f.animated && String(f.format).toUpperCase() === "WEBP" ? " · 发送时可能转为静图" : "");
+    }
+  }
+  function cpFavPick(fid) {
+    const f = (S.favorites || []).find((x) => String(x.id) === String(fid));
+    if (!f) { toast("这个收藏已经不存在，请刷新收藏列表"); return; }
+    if (CP.quote) {
+      toast("引用回复只能发送文字：先发送或取消引用，再选择收藏图片", 5600);
+      return;
+    }
+    // 只选中、只显示预览，不发送也不入队；必须再点「发送图片」。
+    CP.favorite = f;
+    cpFavRenderPreview();
+    cpCloseEmoji();
+    const ta = $("cp-text");
+    if (ta) ta.focus();
+  }
+  function cpFavCancel() {
+    if (!CP.favorite) return;
+    CP.favorite = null;
+    cpFavRenderPreview();
+  }
+  async function cpFavConfirm() {
+    const f = CP.favorite;
+    if (!f || CP.busy || CP.favBusy) return;
+    if (CP.quote) { toast("引用回复只能发送文字：先取消引用再发送图片"); return; }
+    // 发起时固化目标群、视图与所选条目：读图是异步的，期间切群/换目标/取消/改选
+    // 都不能让这张图落进别的群。完成后只有三者都没变才走原发送队列。
+    const gid = cpTargetGid();
+    if (!gid) { toast("没有可发送的目标群，收藏图片未发送"); return; }
+    const snap = cpViewSnap(gid);
+    const btn = $("cp-fav-send");
+    CP.favBusy = true;
+    if (btn) { btn.disabled = true; btn.textContent = "读取中…"; }
+    try {
+      const u = "/api/favorites/" + encodeURIComponent(f.id) + "/raw";
+      const r = await fetch(u, { credentials: "same-origin" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const blob = await r.blob();
+      if (CP.favorite !== f) {
+        toast("收藏图片已取消或改选，这张没有发送", 5200);
+        return;
+      }
+      if (CP.quote) {
+        toast("期间开始了引用回复，收藏图片没有发送；请先取消引用再重试", 6000);
+        return;
+      }
+      if (cpTargetGid() !== gid || !cpViewSame(snap)) {
+        toast("目标群或当前视图已变化，收藏图片没有发送（请重新选择后再发送）", 6000);
+        return;
+      }
+      // 此处保留原始字节；现有图片发送流程会原样上传 GIF，WebP 可能转换为 JPEG。
+      const file = new File([blob], f.name || "favorite.gif",
+                            { type: f.mime || blob.type || "application/octet-stream" });
+      CP.favorite = null;
+      cpFavRenderPreview();
+      cpCloseEmoji();
+      cpQueueFiles([file], "image");
+    } catch (e) {
+      toast("读取本地收藏图片失败：" + (e.message || "未知错误") + "（没有发送）", 6000);
+    } finally {
+      CP.favBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = "发送图片"; }
+    }
+  }
+  async function cpFavDelete(fid) {
+    const f = (S.favorites || []).find((x) => String(x.id) === String(fid));
+    const name = (f && f.name) || "这个收藏";
+    if (!window.confirm(`删除本地收藏「${name}」？删除后不能恢复。`)) return;
+    try {
+      await api("/api/favorites/" + encodeURIComponent(fid), { method: "DELETE" });
+      S.favorites = (S.favorites || []).filter((x) => String(x.id) !== String(fid));
+      if (CP.favorite && String(CP.favorite.id) === String(fid)) cpFavCancel();
+      cpFavRender();
+      cpFavStatus("已删除这个本地收藏", "ok");
+    } catch (e) {
+      cpFavStatus("删除失败：" + (e.message || "未知错误"), "err");
+    }
+  }
+  async function cpFavAddFiles(files) {
+    const list = Array.from(files || []);
+    if (!list.length || CP.favoritesBusy) return;
+    CP.favoritesBusy = true;
+    const limit = Number((S.send || {}).max_image) || 25 * 1048576;
+    let added = 0, dup = 0, failed = 0, refreshErr = "";
+    try {
+      for (const f of list) {
+        if (!f.size) { failed++; cpFavStatus(`${f.name} 是空文件，已跳过`, "err"); continue; }
+        if (f.size > limit) {
+          failed++;
+          cpFavStatus(`${f.name} 超过 ${Math.round(limit / 1048576)}MB，已跳过`, "err");
+          continue;
+        }
+        cpFavStatus(`正在添加 ${f.name}…`, "");
+        try {
+          const d = await api("/api/favorites/upload?name=" + encodeURIComponent(f.name || "表情"), {
+            method: "POST", body: f,
+          });
+          if (d && d.duplicate) dup++; else added++;
+        } catch (e) {
+          failed++;
+          cpFavStatus(`添加 ${f.name} 失败：${e.message || "未知错误"}`, "err");
+        }
+      }
+      CP.favoritesLoaded = false;
+      try {
+        await cpFavRefresh();         // 上传期间一直占着 busy，直接走核心刷新
+      } catch (e) {
+        refreshErr = e.message || "未知错误";
+      }
+      const bits = [];
+      if (added) bits.push(`已添加 ${added} 个`);
+      if (dup) bits.push(`${dup} 个已在收藏中（按内容去重）`);
+      if (failed) bits.push(`${failed} 个失败`);
+      if (refreshErr) bits.push("列表刷新失败：" + refreshErr);
+      if (bits.length) {
+        cpFavStatus(bits.join(" · "), (failed || refreshErr) ? "err" : "ok");
+      }
+    } finally {
+      CP.favoritesBusy = false;
+    }
+  }
+  async function cpFavFromMessage(m, index, btn) {
+    if (!m || m.mid == null || btn.classList.contains("busy")) return;
+    btn.classList.add("busy");
+    btn.textContent = "…";
+    try {
+      const d = await api("/api/favorites/from-message", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mid: String(m.mid), gid: Number(m.gid) || 0, index }),
+      });
+      CP.favoritesLoaded = false;       // 下次打开收藏分页时刷新
+      toast(d && d.duplicate ? "这张图片已经在「我的收藏」里了" : "已收藏到「我的收藏」（仅本机）", 3600);
+      btn.textContent = "★";
+    } catch (e) {
+      toast("收藏失败：" + (e.message || "未知错误"), 6000);
+      btn.textContent = "☆";
+    } finally {
+      btn.classList.remove("busy");
+    }
+  }
+
+  // 微博表情：与网页版相同，插入 [短语]（发送时就是普通文字）
   function cpBuildEmoji() {
-    const p = $("cp-emoji-panel");
-    if (!p) return false;
-    if (p.dataset.built === "1") return true;
+    const grid = $("cp-emoji-grid");
+    if (!grid) return false;
+    if (grid.dataset.built === "1") return true;
     const keys = Object.keys(S.emoji || {});
     if (!keys.length) return false;
-    p.innerHTML = keys.map((ph) => {
+    grid.innerHTML = keys.map((ph) => {
       const u = "/api/proxy?u=" + encodeURIComponent(S.emoji[ph]);
       return `<button type="button" class="cp-face" data-ph="${esc(ph)}" title="${esc(ph)}">` +
              `<img src="${esc(u)}" alt="${esc(ph)}" loading="lazy"></button>`;
     }).join("");
-    p.dataset.built = "1";
+    grid.dataset.built = "1";
     return true;
+  }
+  function cpEmojiTab(name) {
+    const fav = name === "fav";
+    CP.favTab = fav ? "fav" : "weibo";
+    const grid = $("cp-emoji-grid"), pane = $("cp-fav-pane");
+    if (grid) grid.classList.toggle("hidden", fav);
+    if (pane) pane.classList.toggle("hidden", !fav);
+    document.querySelectorAll("#cp-emoji-panel .cp-emoji-tab").forEach((b) => {
+      const on = b.dataset.emojiTab === CP.favTab;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const note = document.querySelector("#cp-emoji-panel .cp-emoji-note");
+    if (note) {
+      // 「仅本机保存」只属于我的收藏；官方表情页不显示这条说明
+      note.textContent = fav ? "本地收藏 · 不与 APP 同步" : "";
+      note.classList.toggle("hidden", !fav);
+    }
+    if (fav) cpLoadFavorites(false);
   }
   function cpCloseEmoji() {
     const p = $("cp-emoji-panel"), b = $("cp-emoji");
@@ -7057,14 +9387,19 @@
     const p = $("cp-emoji-panel"), b = $("cp-emoji");
     if (!p || !b) return;
     if (!p.classList.contains("hidden")) { cpCloseEmoji(); return; }
-    if (!cpBuildEmoji()) {
-      toast("表情还在加载，请稍后再试");
-      loadEmotions().then(() => { if (cpBuildEmoji()) cpToggleEmoji(); }).catch(() => {});
-      return;
-    }
+    cpCloseTargetMenu();
     p.classList.remove("hidden");
     b.classList.add("active");
     b.setAttribute("aria-expanded", "true");
+    if (CP.favTab === "fav") {
+      cpEmojiTab("fav");
+      return;
+    }
+    cpEmojiTab("weibo");
+    if (!cpBuildEmoji()) {
+      // 表情表迟到只填充官方表情网格，不抢走用户已经切到的收藏页。
+      loadEmotions().then(() => cpBuildEmoji()).catch(() => {});
+    }
   }
   function cpInsert(text) {
     const ta = $("cp-text");
@@ -7084,11 +9419,35 @@
     const ta = $("cp-text"), send = $("cp-send");
 
     send.addEventListener("click", cpSendText);
+    const qcancel = $("cp-quote-cancel");
+    if (qcancel) qcancel.addEventListener("click", (e) => { e.preventDefault(); closeQuote(); });
+    const qat = $("cpq-at");
+    if (qat) qat.addEventListener("change", () => {
+      if (!CP.quote) return;
+      CP.quote.mention = !!qat.checked;
+      refreshQuoteBar();
+    });
     ta.addEventListener("input", () => { cpResize(); cpSyncSendBtn(); });
     ta.addEventListener("keydown", (e) => {
+      // Esc 先取消引用（输入法组合中的 Esc 交给输入法）
+      if (e.key === "Escape" && CP.quote && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault(); e.stopPropagation();
+        closeQuote();
+        return;
+      }
       if (e.key !== "Enter") return;
-      if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;   // Ctrl/Shift+Enter 换行
       if (e.isComposing || e.keyCode === 229) return;                 // 输入法候选框
+      if (e.ctrlKey || e.metaKey) {
+        // Ctrl/Cmd+Enter 换行：浏览器默认不会在 textarea 里插换行，这里手动补一个。
+        // （Shift+Enter 是浏览器原生换行，下面直接放行）
+        e.preventDefault();
+        const s = ta.selectionStart == null ? ta.value.length : ta.selectionStart;
+        const en = ta.selectionEnd == null ? s : ta.selectionEnd;
+        ta.setRangeText("\n", s, en, "end");
+        cpResize(); cpSyncSendBtn();
+        return;
+      }
+      if (e.shiftKey || e.altKey) return;                             // 原生换行
       e.preventDefault();
       cpSendText();
     });
@@ -7116,11 +9475,69 @@
     const sel = $("cp-target");
     if (sel) sel.addEventListener("change", () => cpSetTarget(sel.value));
 
+    // 发送键右侧的选群段 + 自定义菜单
+    const tbtn = $("cp-target-btn"), tmenu = $("cp-target-menu");
+    if (tbtn && tmenu) {
+      tbtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (cpTargetMenuOpen()) cpCloseTargetMenu(); else cpOpenTargetMenu();
+      });
+      tmenu.addEventListener("click", (e) => {
+        const item = e.target.closest(".cpt-item");
+        if (!item) return;
+        cpSetTarget(item.dataset.gid);
+        cpCloseTargetMenu();
+        ta.focus();
+      });
+      tmenu.addEventListener("keydown", (e) => {
+        const items = Array.from(tmenu.querySelectorAll(".cpt-item"));
+        if (!items.length) return;
+        const idx = items.indexOf(document.activeElement);
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          e.preventDefault();
+          const next = e.key === "ArrowDown"
+            ? Math.min(items.length - 1, idx + 1)
+            : Math.max(0, idx - 1);
+          items[next].focus();
+        } else if (e.key === "Enter" || e.key === " ") {
+          const cur = document.activeElement && document.activeElement.closest(".cpt-item");
+          if (!cur) return;
+          e.preventDefault();
+          cur.click();
+        } else if (e.key === "Tab") {
+          // Tab 不把焦点留在菜单里（菜单关闭后 visibility 延迟 140ms，容易丢焦点）
+          e.preventDefault();
+          cpCloseTargetMenu();
+          ta.focus();
+        }
+      });
+      document.addEventListener("mousedown", (e) => {
+        if (!cpTargetMenuOpen()) return;
+        if (tmenu.contains(e.target) || (e.target.closest && e.target.closest("#cp-target-btn"))) return;
+        cpCloseTargetMenu();
+      });
+    }
+
     const panel = $("cp-emoji-panel");
     if (panel) panel.addEventListener("click", (e) => {
+      const tab = e.target.closest(".cp-emoji-tab");
+      if (tab && tab.dataset.emojiTab) { cpEmojiTab(tab.dataset.emojiTab); return; }
+      const pick = e.target.closest(".cp-fav-pick");
+      if (pick && pick.dataset.fid) { cpFavPick(pick.dataset.fid); return; }
+      const del = e.target.closest(".cp-fav-del");
+      if (del && del.dataset.fid) { cpFavDelete(del.dataset.fid); return; }
       const b = e.target.closest(".cp-face");
       if (b && b.dataset.ph) cpInsert(b.dataset.ph);
     });
+    const favAdd = $("cp-fav-add"), favInput = $("cp-fav-input");
+    if (favAdd && favInput) favAdd.addEventListener("click", () => favInput.click());
+    if (favInput) favInput.addEventListener("change", (e) => {
+      cpFavAddFiles(e.target.files);
+      e.target.value = "";
+    });
+    const favSend = $("cp-fav-send"), favCancel = $("cp-fav-cancel");
+    if (favSend) favSend.addEventListener("click", cpFavConfirm);
+    if (favCancel) favCancel.addEventListener("click", cpFavCancel);
     document.addEventListener("mousedown", (e) => {
       if (!cpVisible()) return;
       const p = $("cp-emoji-panel");
@@ -7129,7 +9546,10 @@
       cpCloseEmoji();
     });
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") cpCloseEmoji();
+      if (e.key !== "Escape") return;
+      if (CP.favorite) { cpFavCancel(); return; }
+      if (cpTargetMenuOpen()) { cpCloseTargetMenu(true); return; }
+      cpCloseEmoji();
     });
 
     // 拖文件进窗口 = 发送（拖拽期间只高亮，不拦截输入框自身的拖放）
@@ -7191,6 +9611,8 @@
 .sc-list .msg.target{background:transparent;animation:none}
 /* 打码头像：数字灰圆点 */
 .sc-avmask{background:#c3c9d1;color:#fff;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:700}
+/* 分享图是静态快照：收藏按钮不参与渲染（renderMsg 也用 SC_STATIC 跳过） */
+.sc-list .m-fav-btn{display:none}
 `;
 
   // 同源图片 → data URL（跨域/404 时抛错，由调用方降级）
@@ -7723,6 +10145,10 @@
 
   bindShare();
 
+  bindGroupSettings();
+
+  bindViewSettings();
+
   bindComposer();
 
   async function boot() {
@@ -7745,13 +10171,30 @@
     S.groups = boot.groups || [];
     S.read = boot.read || {};
     S.owners = boot.owners || {};
+    S.admins = boot.admins || {};
+    S.guests = boot.guests || {};
     S.aiConf = boot.ai || null;
     S.send = boot.send || null;
     S.live = boot.live;
-    // 合并视图：按群顺序分配配色（蓝 / 绿 / 紫 / 橙）
-    const MG_COLORS = ["#4f8cff", "#2fb37e", "#c17cf2", "#e8a33d"];
-    S.mergeGids = S.groups.map((g) => Number(g.gid));
-    S.mergeGids.forEach((g, i) => { S.mgc[String(g)] = MG_COLORS[i % MG_COLORS.length]; });
+    // 合并视图：按群顺序分配配色（蓝 / 绿 / 紫 / 橙 / 粉 / 青）
+    const MG_COLORS = ["#4f8cff", "#2fb37e", "#c17cf2", "#e8a33d", "#e0576f", "#2fb7c8"];
+    S.mgc = {};
+    S.groups.forEach((g, i) => { S.mgc[String(g.gid)] = MG_COLORS[i % MG_COLORS.length]; });
+    // 视图级偏好校验：只保留仍被监控的群。
+    //   • 左侧隐藏：新加的群默认显示（存的是隐藏集合，不是白名单）；
+    //   • 合并选择：保留勾选顺序，去重、最多 4 个；不足 2 个时回落到全部群。
+    const allGids = S.groups.map((g) => Number(g.gid));
+    S.hiddenGids = new Set([...S.hiddenGids].filter((g) => allGids.includes(g)));
+    if (!visibleGroups().length && S.groups.length) S.hiddenGids = new Set();
+    const mgSeen = new Set();
+    const mgSel = [];
+    S.mergeGids.forEach((g) => {
+      const gid = Number(g);
+      if (allGids.includes(gid) && !mgSeen.has(gid) && mgSel.length < 4) {
+        mgSeen.add(gid); mgSel.push(gid);
+      }
+    });
+    S.mergeGids = mgSel.length >= 2 ? mgSel : allGids.slice(0, 4);
     renderGroups(); setLive(S.live);
     refreshComposer();
     connectWS();
@@ -7759,18 +10202,24 @@
     const idlePf = window.requestIdleCallback || ((fn) => setTimeout(fn, 1200));
     idlePf(() => { loadProfiles().catch(() => {}); });
     const saved = localStorage.getItem("wcd.gid");
+    const visGroups = visibleGroups();
     if (saved === "merge" && S.mergeGids.length >= 2) {
       selectMerge({ reason: "boot" });
     } else {
-      const g = S.groups.find((x) => String(x.gid) === saved) || S.groups[0];
+      // 上次看的群被隐藏了：回落到第一个仍显示的群
+      const g = visGroups.find((x) => String(x.gid) === saved) || visGroups[0];
       if (g) selectGroup(g.gid);
       else {
         listEl.innerHTML = '<div class="empty-state empty-guide">'
           + '<b>还没有配置要展示的群</b>'
           + '<div class="empty-guide-steps">'
-          + '1. 双击项目里的 setup.bat（Windows）或 setup.command（macOS），粘贴自己的微博 Cookie，并勾选至少一个已加入的群<br>'
-          + '2. 停止原服务，双击 start.bat（Windows）或 start.command（macOS）重新启动，再刷新页面<br>'
-          + '3. 只想先看看界面：双击 demo.bat（Windows）或 demo.command（macOS），查看示例数据，无需账号'
+          + '1. 点左下角「监控群设置」，从已加入的群里勾选要监控的群并保存<br>'
+          + '2. 重启 start.bat（Windows）或 start.command（macOS）（保存只改配置，不会自动重启服务）<br>'
+          + '3. 如果还没有 Cookie：先双击项目里的 setup.bat（Windows）或 setup.command（macOS）完成首次配置<br>'
+          + '4. 只想先看看界面：双击 demo.bat（Windows）或 demo.command（macOS），查看示例数据，不需要账号'
+          + '</div>'
+          + '<div class="empty-guide-actions">'
+          + '<button type="button" class="primary-btn" data-open-settings>打开监控群设置</button>'
           + '</div>'
           + '<div class="empty-guide-tip">也可以手动把群号填进 config.json 的 watched_gids，然后停止原服务，重新运行 start.bat（Windows）或 start.command（macOS）。</div>'
           + '</div>';

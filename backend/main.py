@@ -21,9 +21,10 @@ import tempfile
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
-from urllib.parse import quote as urlquote, urljoin, urlparse
+from urllib.parse import parse_qs, quote as urlquote, unquote, unquote_plus, urljoin, urlparse
 
 import requests
 from starlette.applications import Starlette
@@ -35,8 +36,10 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import aihelper, linkpreview, profiles, readstate, send, settings, store
+from . import (aihelper, config_store, favorites, group_settings, linkpreview,
+               profiles, quoting, readstate, send, settings, store, weibo_groups)
 from .imaging import heic_to_jpeg, is_heif
+from weibo_im import crawler as bundled_crawler
 from .live import LiveClient
 from .pipeline import CookieExpiredError, Pipeline
 
@@ -74,6 +77,11 @@ QUOTE_NEG_TTL = 600
 QUOTE_POS_TTL = 3600
 LINK_CACHE = CACHE_DIR / "links"
 EMOTIONS_CACHE = CACHE_DIR / "emotions.json"
+# 本地表情收藏：跟数据目录走（演示模式在 data/demo/favorites，正式模式在
+# data/favorites），不进 Git，也不与微博 APP 的收藏互通。
+FAVORITES_ROOT = DATA_BASE / "favorites"
+FAVORITES = favorites.FavoritesStore(FAVORITES_ROOT)
+FAVORITE_MAX_BYTES = send.MAX_IMAGE
 
 
 def quote_cache_key(gid: int, text: str, ts: int, excl: str | None, clipped: bool,
@@ -150,6 +158,10 @@ def _catchup_mode() -> str:
 def _on_live_events(events: list[dict]):
     global _LAST_CONNECTED_MS
     for ev in events:
+        if ev.get("type") == "attitude":
+            # 已在 LiveClient 里校验并写入本地库；这里只负责转进事件队列广播
+            _emit_threadsafe(ev)
+            continue
         if ev.get("type") == "live_status":
             st = ev.get("status") or {}
             _emit_threadsafe({"type": "status", "status": {**st,
@@ -510,41 +522,242 @@ async def favicon(request):
 # 留空即可——正常情况下会通过 contacts.json 动态获取；
 # 这里只是给「拉取失败也想显示群主标识」的用户一个手动补充的位置。
 OWNERS_FALLBACK: dict = {}
-_OWNERS = {"ts": 0.0, "data": {}}
+_ROLES = {"ts": 0.0, "owners": {}, "admins": {}}
 
 
-def _fetch_owners() -> dict:
-    """contacts.json → {gid: owner_id}（群主映射）。"""
+def _fetch_roles() -> tuple[dict, dict]:
+    """contacts.json → ({gid: owner_id}, {gid: [admin_uids]})。"""
     cookie, _src = settings.read_cookie()
     if not cookie:
-        return {}
-    session = PIPELINE.crawler.make_session(cookie)
-    rows = PIPELINE.crawler.fetch_contacts(session)
-    out = {}
+        return {}, {}
+    # 与群成员接口一致：用随包内置 crawler，不依赖可能旧版的外部 crawler 项目
+    session = bundled_crawler.make_session(cookie)
+    rows = bundled_crawler.fetch_contacts(session)
+    owners, admins = {}, {}
     for r in rows or []:
         gid = r.get("gid") or r.get("id")
+        if not gid:
+            continue
         oid = r.get("owner_id")
-        if gid and oid:
-            out[str(gid)] = int(oid)
+        if oid:
+            owners[str(gid)] = int(oid)
+        ids = []
+        for x in (r.get("admins") or []):
+            try:
+                n = int(x)
+            except (TypeError, ValueError):
+                continue
+            if n:
+                ids.append(n)
+        if ids:
+            admins[str(gid)] = ids
+    return owners, admins
+
+
+def _roles_get() -> tuple[dict, dict]:
+    """群主 + 管理员映射（6 小时缓存；失败回落静态表）。"""
+    if DEMO:
+        # 演示模式只读本地示例库：不请求 contacts.json（否则首屏会带 Cookie 出网）
+        return {}, {}
+    if _ROLES["owners"] and time.time() - _ROLES["ts"] < 6 * 3600:
+        return _ROLES["owners"], _ROLES["admins"]
+    try:
+        owners, admins = _fetch_roles()
+        if owners:
+            _ROLES.update(ts=time.time(), owners=owners, admins=admins)
+    except Exception as e:
+        log.debug("roles fetch: %s", e)
+    # 兜底仅在监控列表中时生效（分享包/新用户不会带上他人的群主映射）
+    fb = {g: o for g, o in OWNERS_FALLBACK.items() if int(g) in CFG["watched_gids"]}
+    return (_ROLES["owners"] or fb), _ROLES["admins"]
+
+
+# ── 群成员 / 角色（官方 query_group.json）────────────────────
+# 角色：owner（群主）/ admins（管理员）/ guests（特邀嘉宾）。
+# 轻量请求（all_members=False）只取 20 条 member_infos，但角色字段照常返回，
+# 用于启动时给所有群拿角色；成员选择器走全量请求（query_all_member=1）。
+_GROUP_ROLES: dict = {}          # gid -> (ts, {owner, admins, guests})
+_GROUP_ROLES_TTL = 6 * 3600
+_GROUP_MEMBERS: dict = {}        # gid -> (ts, 全量成员)
+_GROUP_MEMBERS_TTL = 600
+_GROUP_LOCK = threading.Lock()
+
+
+def _id_list(v) -> list[int]:
+    out = []
+    for x in (v or []):
+        try:
+            n = int(x)
+        except (TypeError, ValueError):
+            continue
+        if n and n not in out:
+            out.append(n)
     return out
 
 
-def _owners_get() -> dict:
-    """群主映射（6 小时缓存；失败回落静态表）。"""
+def _parse_group_roles(d: dict) -> dict:
+    return {
+        "owner": int(d.get("owner") or 0),
+        "admins": _id_list(d.get("admins")),
+        "guests": _id_list(d.get("guests")),
+    }
+
+
+def _parse_group_members(d: dict) -> dict:
+    roles = _parse_group_roles(d)
+    owner = roles["owner"]
+    admins = set(roles["admins"])
+    guests = set(roles["guests"])
+    items = []
+    for m in (d.get("member_infos") or []):
+        try:
+            uid = int(m.get("uid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not uid:
+            continue
+        role = "owner" if uid == owner else "admin" if uid in admins else "guest" if uid in guests else "member"
+        items.append({
+            "sender_id": uid,
+            "sender_name": str(m.get("screen_name") or uid),
+            "jp": str(m.get("jp") or m.get("qp") or "").strip(),
+            "role": role,
+            "owner": uid == owner,
+            "admin": uid in admins,
+            "guest": uid in guests,
+        })
+
+    def _key(it):
+        rank = 0 if it["role"] == "owner" else 1 if it["role"] == "admin" else 2
+        # jp 是服务端按 sort_by_jp=1 返回的拼音；没有就退回名字
+        return (rank, (it["jp"] or it["sender_name"]).lower(), it["sender_name"], it["sender_id"])
+
+    items.sort(key=_key)
+    return {
+        "items": items,
+        "owner": owner,
+        "admins": roles["admins"],
+        "guests": roles["guests"],
+        "member_count": int(d.get("member_count") or 0),
+        "source": "official",
+    }
+
+
+def _fetch_group_roles(gid: int) -> dict:
+    cookie, _src = settings.read_cookie()
+    if not cookie:
+        raise RuntimeError("cookie missing")
+    # 用随包内置的 crawler：用户 config 的 crawler_project_dir 可能是旧版外部包，
+    # 不一定有 query_group.json 的新方法；这里不依赖外部爬虫。
+    session = bundled_crawler.make_session(cookie)
+    raw = bundled_crawler.fetch_group_members(session, gid, all_members=False)
+    return _parse_group_roles(raw)
+
+
+def _fetch_group_members(gid: int) -> dict:
+    cookie, _src = settings.read_cookie()
+    if not cookie:
+        raise RuntimeError("cookie missing")
+    session = bundled_crawler.make_session(cookie)
+    raw = bundled_crawler.fetch_group_members(session, gid, all_members=True)
+    data = _parse_group_members(raw)
+    with _GROUP_LOCK:
+        _GROUP_ROLES[str(gid)] = (time.time(), {
+            "owner": data["owner"], "admins": data["admins"], "guests": data["guests"],
+        })
+    return data
+
+
+def _group_roles_get() -> tuple[dict, dict, dict]:
+    """所有监控群的群主/管理员/嘉宾映射（6h 缓存，并行取）。"""
     if DEMO:
-        # 演示模式只读本地示例库：不请求 contacts.json（否则首屏会带 Cookie 出网）
-        return {}
-    if _OWNERS["data"] and time.time() - _OWNERS["ts"] < 6 * 3600:
-        return _OWNERS["data"]
+        return {}, {}, {}
+    gids = [int(g) for g in CFG["watched_gids"]]
+    if not gids:
+        return {}, {}, {}
+    now = time.time()
+
+    def one(gid):
+        key = str(gid)
+        with _GROUP_LOCK:
+            hit = _GROUP_ROLES.get(key)
+            if hit and now - hit[0] < _GROUP_ROLES_TTL:
+                return gid, hit[1]
+        try:
+            roles = _fetch_group_roles(gid)
+        except Exception as e:
+            log.debug("group roles %s: %s", gid, e)
+            return gid, None
+        with _GROUP_LOCK:
+            _GROUP_ROLES[key] = (time.time(), roles)
+        return gid, roles
+
+    fetched = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(gids))) as ex:
+        for gid, roles in ex.map(one, gids):
+            if roles:
+                fetched[str(gid)] = roles
+
+    owners = {g: r["owner"] for g, r in fetched.items() if r.get("owner")}
+    admins = {g: r["admins"] for g, r in fetched.items() if r.get("admins")}
+    guests = {g: r["guests"] for g, r in fetched.items() if r.get("guests")}
+    missing = [g for g in gids if str(g) not in owners]
+    if missing:
+        try:
+            fo, fa = _roles_get()
+        except Exception:
+            fo, fa = {}, {}
+        for g, o in (fo or {}).items():
+            if int(g) in CFG["watched_gids"] and str(g) not in owners:
+                owners[str(g)] = int(o)
+        for g, a in (fa or {}).items():
+            if int(g) in CFG["watched_gids"] and str(g) not in admins:
+                admins[str(g)] = _id_list(a)
+    return owners, admins, guests
+
+
+def _group_members_get(gid: int, fallback: bool = True):
+    """群成员全量（官方 API，10 分钟缓存）；失败时可选回落到本地发言人。"""
+    key = str(gid)
+    now = time.time()
+    with _GROUP_LOCK:
+        hit = _GROUP_MEMBERS.get(key)
+        if hit and now - hit[0] < _GROUP_MEMBERS_TTL:
+            return hit[1]
+    data = None
     try:
-        data = _fetch_owners()
-        if data:
-            _OWNERS.update(ts=time.time(), data=data)
+        data = _fetch_group_members(gid)
     except Exception as e:
-        log.debug("owners fetch: %s", e)
-    # 兜底仅在监控列表中时生效（分享包/新用户不会带上他人的群主映射）
-    fb = {g: o for g, o in OWNERS_FALLBACK.items() if int(g) in CFG["watched_gids"]}
-    return _OWNERS["data"] or fb
+        log.debug("group members %s: %s", gid, e)
+    if data is None and fallback:
+        try:
+            owner = int((_roles_get()[0] or {}).get(key) or 0)
+        except Exception:
+            owner = 0
+        try:
+            local = store.members(gid, 400)
+        except Exception as e:
+            log.debug("local members %s: %s", gid, e)
+            local = []
+        items = [{
+            "sender_id": m["sender_id"],
+            "sender_name": m["sender_name"],
+            "role": "owner" if m["sender_id"] == owner else "member",
+            "owner": m["sender_id"] == owner,
+            "admin": False,
+            "guest": False,
+            "count": m["count"],
+        } for m in local]
+        items.sort(key=lambda x: (0 if x["role"] == "owner" else 1,
+                                  (x["sender_name"] or "").lower()))
+        data = {
+            "items": items, "owner": owner, "admins": [], "guests": [],
+            "member_count": len(items), "source": "local",
+        }
+    if data is not None:
+        with _GROUP_LOCK:
+            _GROUP_MEMBERS[key] = (now, data)
+    return data
 
 
 async def api_bootstrap(request):
@@ -566,10 +779,13 @@ async def api_bootstrap(request):
             groups.append({"gid": gid, "name": str(gid), "error": str(e),
                            "unread": 0, "total": 0, "last_ts": 0, "preview": ""})
     ai = aihelper.ai_config()
+    owners, admins, guests = await run_in_threadpool(_group_roles_get)
     return JSONResponse({
         "groups": groups, "read": read,
         "demo": DEMO,
-        "owners": await run_in_threadpool(_owners_get),
+        "owners": owners,
+        "admins": admins,
+        "guests": guests,
         "live": LIVE.snapshot() if LIVE else None,
         # 前端据此在 AI 面板里直接提示「未配置」，而不是等用户提交后才报错
         "ai": {"configured": bool(ai.get("configured")),
@@ -741,6 +957,17 @@ async def api_members(request):
     return JSONResponse({"items": items})
 
 
+async def api_group_members(request):
+    """官方 query_group.json 的全量群成员（群主/管理员置顶，其余按名字拼音排序）。"""
+    gid = _int(request.query_params, "gid")
+    if not gid:
+        return JSONResponse({"error": "gid required"}, status_code=400)
+    data = await run_in_threadpool(_group_members_get, gid)
+    if not data:
+        return JSONResponse({"error": "group not available"}, status_code=404)
+    return JSONResponse(data)
+
+
 async def api_stats(request):
     gid = _int(request.query_params, "gid")
     if not gid:
@@ -857,6 +1084,309 @@ async def api_sync(request):
         "partial": any(r.get("status") == "partial" for r in results),
         "failed": any(r.get("status") == "error" for r in results),
     })
+
+
+# ── 监控群设置（只改 watched_gids，需要重启服务后生效）──────────
+
+_GS_LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+_GS_LOCAL_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+def _gs_json(payload: dict, status: int = 200) -> JSONResponse:
+    # 群列表带账号信息，任何缓存（浏览器/代理）都不应该留下副本。
+    return JSONResponse(payload, status_code=int(status),
+                        headers={"Cache-Control": "no-store"})
+
+
+def _gs_error(code: str, message: str, status: int = 400) -> JSONResponse:
+    return _gs_json({"error": message, "code": code}, status)
+
+
+def _gs_port(scheme: str, port) -> int:
+    if port is None:
+        return 443 if scheme == "https" else 80
+    return int(port)
+
+
+def _gs_request_ok(request) -> bool:
+    """设置接口的防御边界：只接受本机页面发起的同源请求。
+
+    与全局发送接口共用逻辑会造成行为回归，所以这里单独实现：
+      * 实际来访端和 Host 必须是本机回环地址，且端口与服务实际监听端口一致；
+      * 浏览器标了 Sec-Fetch-Site 时，只允许 same-origin / none；
+      * 带 Origin 时必须与 request.url 的 scheme/hostname/port 完全一致
+        （拒绝 null、恶意 Origin、别的端口、别的本机地址）；
+      * 本机命令行/curl 这类不带 Origin 的请求放行（仍受 Host 限制）。
+    """
+    try:
+        url = request.url
+        scheme = (url.scheme or "").lower()
+        host = (url.hostname or "").lower()
+        rport = _gs_port(scheme, url.port)
+    except Exception:
+        return False
+    if scheme not in ("http", "https") or host not in _GS_LOCAL_HOSTS:
+        return False
+    # 即使用户手动将服务监听到局域网，也只允许本机维护监控群配置。
+    client = getattr(request, "client", None)
+    if client is None or (getattr(client, "host", "") or "").lower() not in _GS_LOCAL_PEERS:
+        return False
+    # Host 里的端口必须是实际监听端口（防 Host: 127.0.0.1:9999 绕过 Origin）。
+    scope = getattr(request, "scope", None) or {}
+    server = scope.get("server") if isinstance(scope, dict) else None
+    if server and len(server) > 1 and server[1] is not None:
+        try:
+            if int(server[1]) != rport:
+                return False
+        except (TypeError, ValueError):
+            return False
+
+    sfs = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sfs and sfs not in ("same-origin", "none"):
+        return False
+
+    origin = (request.headers.get("origin") or "").strip()
+    if not origin:
+        return True
+    try:
+        o = urlparse(origin)
+        oscheme = (o.scheme or "").lower()
+        ohost = (o.hostname or "").lower()
+        oport = _gs_port(oscheme, o.port)
+    except Exception:
+        return False
+    if not oscheme or not ohost:
+        return False
+    if o.username or o.password or o.params or o.query or o.fragment:
+        return False
+    if o.path not in ("", "/"):
+        return False
+    if oscheme != scheme or ohost != host or oport != rport:
+        return False
+    return True
+
+
+def _gs_names() -> dict:
+    try:
+        return store.group_names()
+    except Exception:
+        return {}
+
+
+def _gs_config_state(path):
+    """读磁盘配置快照；失败返回 (None, ConfigStoreError)。"""
+    try:
+        return config_store.read_snapshot(path), None
+    except config_store.ConfigStoreError as e:
+        return None, e
+
+
+def _gs_path_key(value) -> str:
+    s = str(value or "").strip()
+    if not s:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(s))
+    except Exception:
+        return s
+
+
+def _gs_tls_bool(value) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off", "")
+    return bool(value)
+
+
+def _gs_drift(snap) -> str:
+    """磁盘配置里会影响账号/数据源/网络边界的字段是否已与运行配置不同。
+
+    改了这些字段后，继续用当前进程里的 Cookie/数据库去编辑会把 watched_gids
+    写到另一套账号的配置里。此时必须提示重启，不能假装热更新。
+    """
+    try:
+        disk = settings.effective_config(snap.data)
+    except Exception:
+        return "磁盘配置无法按当前规则解析，请先重启服务后再编辑监控群。"
+    changed = (
+        bool(disk.get("demo_mode")) != bool(DEMO)
+        or _gs_path_key(disk.get("db_path")) != _gs_path_key(CFG.get("db_path"))
+        or _gs_path_key(disk.get("crawler_project_dir"))
+           != _gs_path_key(CFG.get("crawler_project_dir"))
+        or _gs_path_key(disk.get("cookie_env_path"))
+           != _gs_path_key(CFG.get("cookie_env_path"))
+        or _gs_tls_bool(disk.get("tls_verify")) != _gs_tls_bool(CFG.get("tls_verify"))
+    )
+    if not changed:
+        return ""
+    return ("磁盘配置里的凭证来源、数据库路径、抓取项目目录、演示模式或证书校验"
+            "已与当前运行配置不同。请先重启服务，让新配置生效后再编辑监控群。")
+
+
+async def api_group_settings(request):
+    """GET /api/groups/settings
+
+    返回已加入群（仅 gid/name/member_count）、当前进程实际生效的群、
+    磁盘配置里待重启生效的群，以及保存所需的 revision。不返回 Cookie、
+    配置全文或任何本机路径。
+    """
+    if not _gs_request_ok(request):
+        return _gs_error("forbidden", "forbidden", 403)
+    current = [int(g) for g in CFG["watched_gids"]]
+
+    if DEMO:
+        # 演示模式：在 config_path()/read_snapshot 之前短路，不读正式配置、
+        # 不读 Cookie、不联网、不写盘；只展示当前运行里的示例群。
+        names = await run_in_threadpool(_gs_names)
+        joined = group_settings.entries(current, names)
+        payload = group_settings.build_payload(
+            demo=True, current=current, pending=current, names=names,
+            joined=joined, revision="", config_exists=False, config_ok=False,
+            can_edit=False,
+            message="演示模式：只显示示例群，界面修改不会写入任何配置，也不会连接微博。")
+        return _gs_json(payload)
+
+    path = settings.config_path()
+    snap, cfg_err = await run_in_threadpool(_gs_config_state, path)
+    names = await run_in_threadpool(_gs_names)
+    pending = list(snap.watched) if snap else current
+    revision = snap.revision if snap else ""
+
+    if cfg_err:
+        payload = group_settings.build_payload(
+            demo=False, current=current, pending=current, names=names, joined=[],
+            revision="", config_exists=False, config_ok=False, can_edit=False,
+            error=str(cfg_err), code=cfg_err.code)
+        return _gs_json(payload)
+
+    drift = _gs_drift(snap)
+    if drift:
+        payload = group_settings.build_payload(
+            demo=False, current=current, pending=pending, names=names, joined=[],
+            revision=revision, config_exists=True, config_ok=True, can_edit=False,
+            error=drift, code="restart_required")
+        return _gs_json(payload)
+
+    try:
+        cookie, _src = await run_in_threadpool(settings.read_cookie)
+    except Exception:
+        cookie = ""
+    if not cookie:
+        payload = group_settings.build_payload(
+            demo=False, current=current, pending=pending, names=names, joined=[],
+            revision=revision, config_exists=True, config_ok=True, can_edit=False,
+            error="未找到可用的微博 Cookie，请先运行 setup.bat 或更新 Cookie。",
+            code="no_cookie")
+        return _gs_json(payload)
+
+    try:
+        raw = await run_in_threadpool(
+            weibo_groups.fetch_joined_groups, cookie, settings.tls_verify())
+        joined = group_settings.sanitize_joined(raw)
+    except weibo_groups.GroupApiError as e:
+        payload = group_settings.build_payload(
+            demo=False, current=current, pending=pending, names=names, joined=[],
+            revision=revision, config_exists=True, config_ok=True, can_edit=False,
+            error=str(e), code=e.code)
+        return _gs_json(payload)
+    except Exception as e:
+        log.warning("读取已加入群失败：%s", type(e).__name__)
+        payload = group_settings.build_payload(
+            demo=False, current=current, pending=pending, names=names, joined=[],
+            revision=revision, config_exists=True, config_ok=True, can_edit=False,
+            error="读取已加入的群失败，请检查网络后重试。", code="network")
+        return _gs_json(payload)
+
+    message = ""
+    if not joined:
+        message = "没有查到已加入的群。请确认这个账号确实加入过群聊。"
+    payload = group_settings.build_payload(
+        demo=False, current=current, pending=pending, names=names, joined=joined,
+        revision=revision, config_exists=True, config_ok=True,
+        can_edit=bool(joined), message=message)
+    return _gs_json(payload)
+
+
+async def api_group_settings_save(request):
+    """POST /api/groups/settings {gids:[...], base_revision:"..."}
+
+    保存只原子改写 config.json 的 watched_gids，进程内生效配置保持不变：
+    用户必须重启服务，界面会显示「当前生效」与「待重启生效」两组群。
+    """
+    if not _gs_request_ok(request):
+        return _gs_error("forbidden", "forbidden", 403)
+    if DEMO:
+        return _gs_error("demo", "演示模式不会写入配置。", 403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    try:
+        gids, base_revision = group_settings.parse_save_body(body)
+    except group_settings.SettingsError as e:
+        return _gs_error(e.code, str(e), e.status)
+
+    # 保存前先验证磁盘配置：缺文件/损坏/字段非法/运行配置已漂移都直接拒绝，
+    # 不能用当前进程里的旧账号去写另一份配置。
+    path = settings.config_path()
+    snap, cfg_err = await run_in_threadpool(_gs_config_state, path)
+    if cfg_err:
+        return _gs_error(cfg_err.code, str(cfg_err), cfg_err.status)
+    drift = _gs_drift(snap)
+    if drift:
+        return _gs_error("restart_required", drift, 409)
+
+    try:
+        cookie, _src = await run_in_threadpool(settings.read_cookie)
+    except Exception:
+        cookie = ""
+    if not cookie:
+        return _gs_error("no_cookie",
+                         "未找到可用的微博 Cookie，请先运行 setup.bat 或更新 Cookie。", 400)
+
+    try:
+        raw = await run_in_threadpool(
+            weibo_groups.fetch_joined_groups, cookie, settings.tls_verify())
+        joined = group_settings.sanitize_joined(raw)
+    except weibo_groups.GroupApiError as e:
+        return _gs_error(e.code, str(e), e.status)
+    except Exception as e:
+        log.warning("保存前读取已加入群失败：%s", type(e).__name__)
+        return _gs_error("network", "读取已加入的群失败，请检查网络后重试。", 502)
+    if not joined:
+        return _gs_error("empty_joined",
+                         "没有查到已加入的群，无法保存。请确认账号仍加入过群聊。", 400)
+    try:
+        group_settings.ensure_joined(gids, joined)
+    except group_settings.SettingsError as e:
+        return _gs_error(e.code, str(e), e.status)
+
+    try:
+        res = await run_in_threadpool(
+            config_store.write_watched_gids, path, gids, base_revision)
+    except config_store.ConfigStoreError as e:
+        return _gs_error(e.code, str(e), e.status)
+    except Exception as e:
+        log.warning("保存监控群失败：%s", type(e).__name__)
+        return _gs_error("write_failed",
+                         "config.json 写入失败（目录权限/磁盘问题），配置未改变。", 500)
+
+    # 进程内 CFG / 群列表 / Pipeline / 实时连接一律不动：只有重启后新配置才生效。
+    current = [int(g) for g in CFG["watched_gids"]]
+    pending = list(res.get("pending") or gids)
+    names = await run_in_threadpool(_gs_names)
+    for g in joined:
+        names[int(g["gid"])] = g["name"]
+    payload = group_settings.build_payload(
+        demo=False, current=current, pending=pending, names=names, joined=joined,
+        revision=res.get("revision") or "", config_exists=True, config_ok=True,
+        can_edit=True,
+        message=("已保存。重启服务后生效：当前页面仍在用原来的群。"
+                 if pending != current else
+                 "已保存；所选群与当前生效一致，无需重启。"))
+    payload["saved"] = True
+    payload["written"] = bool(res.get("written"))
+    return _gs_json(payload)
+
 
 
 def _send_info() -> dict:
@@ -976,6 +1506,37 @@ async def api_send_text(request):
     text = str(body.get("text") or "")
     if not gid:
         return JSONResponse({"error": "gid required"}, status_code=400)
+    # 引用回复：前端只传被引用消息的 mid，正文由服务端按平台格式拼装
+    # （「原文」+ 分隔行 + @作者 发言，嵌套引用天然成立）。以库内全文为准，
+    # 不信任前端可能被截断/改写的文本。
+    quote_mid = str(body.get("quote_mid") or "").strip()
+    if quote_mid:
+        text = text.strip()
+        if not text:
+            return JSONResponse({"error": "回复内容不能为空", "code": "empty_text"},
+                                status_code=400)
+        try:
+            rows = store.fetch_by_mids(gid, [quote_mid])
+        except Exception as e:
+            log.warning("quote target lookup mid=%s gid=%s: %s", quote_mid, gid, e)
+            return JSONResponse({"error": "读取被引用的消息失败", "code": "quote_lookup"},
+                                status_code=500)
+        target = rows[0] if rows else None
+        if not target:
+            return JSONResponse({"error": "被引用的消息不在这个群，或还没有归档",
+                                 "code": "quote_missing"}, status_code=400)
+        if target.get("recalled") or target.get("kind") in ("system", "recall"):
+            return JSONResponse({"error": "这条消息不能引用（系统消息或已撤回）",
+                                 "code": "quote_unsupported"}, status_code=400)
+        own_uid = int((_send_info() or {}).get("own_uid") or 0)
+        # 引用条上的「@TA」开关：前端明确传 false 才不加 @；缺省保持平台默认行为
+        qm = body.get("quote_mention", True)
+        mention = not (qm is False or str(qm).strip().lower() in ("false", "0", "no", "off"))
+        try:
+            text = quoting.compose_reply(target, text, own_uid=own_uid, mention=mention)
+        except ValueError as e:
+            return JSONResponse({"error": str(e), "code": "quote_unsupported"},
+                                status_code=400)
     try:
         raw = await run_in_threadpool(send.send_group_text, gid, text)
     except Exception as e:
@@ -1049,6 +1610,67 @@ async def api_send_upload(request):
 
 async def api_send_info(request):
     return JSONResponse(_send_info())
+
+
+def _recall_error(e: Exception) -> JSONResponse:
+    if isinstance(e, send.CookieExpiredError):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=401)
+    if isinstance(e, send.RecallError):
+        # 「群 ID / 消息 ID 不合法」是请求侧问题，其余当上游失败
+        msg = str(e)
+        status = 400 if msg.startswith(("群 ID", "消息 ID")) else 502
+        return JSONResponse({"error": msg, "code": e.code, "detail": e.detail},
+                            status_code=status)
+    if isinstance(e, send.SendError):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=502)
+    log.exception("recall failed")
+    return JSONResponse({"error": f"撤回失败：{type(e).__name__}: {e}"}, status_code=500)
+
+
+async def api_recall(request):
+    """撤回自己发出的群消息：POST {gid, mid}。
+
+    微博撤回是服务端按 mid 定位（网页版右键菜单「撤回」直接发，无二次确认）。
+    这里只做两道本地护栏：写接口 Origin 校验、只能撤自己发的（库里有这条时核对作者）。
+    撤回成功后服务端会给在线端推 331（info.ids=原 mid），本地由既有链路打「已撤回」标签
+    并写入撤回通知；前端同时乐观标记，不等推送。
+    """
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not CFG.get("send_enabled", True):
+        return JSONResponse({"error": "当前配置下发送功能已关闭", "code": "disabled"},
+                            status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        gid = int(body.get("gid") or 0)
+    except Exception:
+        gid = 0
+    mid = str(body.get("mid") or "").strip()
+    if not gid:
+        return JSONResponse({"error": "gid required"}, status_code=400)
+    if not mid.isdigit():
+        return JSONResponse({"error": "消息 ID 不合法", "code": "bad_mid"}, status_code=400)
+    # 只能撤回自己发的消息：本地有这条就核对作者（没有的群交给微博判定）
+    try:
+        rows = store.fetch_by_mids(gid, [mid])
+    except Exception as e:
+        log.debug("recall lookup mid=%s: %s", mid, e)
+        rows = []
+    info = _send_info() or {}
+    own_uid = int(info.get("own_uid") or 0)
+    if rows and own_uid and int(rows[0].get("sender_id") or 0) != own_uid:
+        return JSONResponse({"error": "只能撤回自己发的消息", "code": "not_owner"},
+                            status_code=403)
+    try:
+        data = await run_in_threadpool(send.recall_group_message, gid, mid)
+    except Exception as e:
+        return _recall_error(e)
+    note = ((data.get("info") or {}) if isinstance(data.get("info"), dict) else {}).get("recall_text") or ""
+    return JSONResponse({"ok": True, "gid": gid, "mid": mid, "recall_text": note,
+                         "recalled_by": info.get("own_name") or ""})
 
 
 async def api_status(request):
@@ -1148,6 +1770,76 @@ def _file_response_headers(name: str) -> dict:
                                % (disposition, ascii_name, urlquote(name, safe="")),
         "X-Content-Type-Options": "nosniff",
     }
+
+
+# ── 文件元信息（下载前拿文件名/体积/类型）──────────────────────
+# 微博推送里只有 fids，没有文件名；但 msget 的响应头里一直有
+# Content-Disposition / Content-Length。下载前发一次「只看头」的 GET，
+# 卡片就能立刻显示真实文件名、格式和体积，不用等整包落盘。
+
+_FILEINFO_CACHE: dict[str, tuple[float, dict]] = {}
+_FILEINFO_LOCK = threading.Lock()
+
+
+def _filename_from_disposition(cd: str) -> str:
+    """从 Content-Disposition 解析原始文件名（filename*= 的 + 是字面加号）。"""
+    if not cd:
+        return ""
+    star = re.search(r"filename\*\s*=\s*(?:UTF-8'')?([^;\n]+)", cd, re.I)
+    if star:
+        return unquote(star.group(1).strip().strip('"'))
+    plain = re.search(r'filename\s*=\s*"?([^";\n]+)"?', cd, re.I)
+    if plain:
+        return unquote_plus(plain.group(1).strip().strip('"'))
+    return ""
+
+
+def _fileinfo_fetch(u: str) -> dict | None:
+    """只读响应头，不落盘、不读 body。成功结果缓存 1 小时。"""
+    now = time.time()
+    with _FILEINFO_LOCK:
+        hit = _FILEINFO_CACHE.get(u)
+        if hit and now - hit[0] < 3600:
+            return hit[1]
+    try:
+        r, ctype = _proxy_open(u)
+    except Exception as e:
+        log.debug("fileinfo fetch %s: %s", u[:120], e)
+        return None
+    try:
+        cd = r.headers.get("Content-Disposition") or ""
+        name = _filename_from_disposition(cd)
+        if name:
+            name = _safe_download_name(name)
+        try:
+            size = int(r.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        mime = (r.headers.get("Content-Type") or ctype or "").split(";")[0].strip()
+    finally:
+        try:
+            r.close()
+        except Exception:
+            pass
+    info = {"name": name, "size": size, "content_type": mime}
+    with _FILEINFO_LOCK:
+        if len(_FILEINFO_CACHE) > 512:
+            _FILEINFO_CACHE.clear()
+        _FILEINFO_CACHE[u] = (now, info)
+    return info
+
+
+async def api_fileinfo(request):
+    """文件消息下载前的元信息：{name, size, content_type}。"""
+    if DEMO:
+        return JSONResponse({"error": "演示模式不访问外部网络", "demo": True}, status_code=403)
+    u = request.query_params.get("u") or ""
+    if not u or not _proxy_allowed(u):
+        return JSONResponse({"error": "url not allowed"}, status_code=400)
+    info = await run_in_threadpool(_fileinfo_fetch, u)
+    if not info:
+        return JSONResponse({"error": "metadata unavailable"}, status_code=404)
+    return JSONResponse(info)
 
 
 async def media_file(request):
@@ -1874,6 +2566,227 @@ async def api_media_by_fid(request):
                         headers=headers)
 
 
+async def _favorite_raw(request):
+    try:
+        item, path = await run_in_threadpool(FAVORITES.resolve, request.path_params.get("fid"))
+    except favorites.NotFound:
+        return Response(status_code=404)
+    except favorites.FavoritesError as e:
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=500)
+    return FileResponse(
+        path, media_type=favorites.mime_for(item),
+        headers={"X-Content-Type-Options": "nosniff",
+                 "Cache-Control": "no-store", "Pragma": "no-cache"})
+
+
+async def api_favorites_list(request):
+    try:
+        items = await run_in_threadpool(FAVORITES.list_items)
+    except Exception as e:
+        log.warning("favorites list: %s", e)
+        return JSONResponse({"error": "读取本地收藏失败", "code": "store_error"},
+                            status_code=500)
+    return JSONResponse({"items": items})
+
+
+def _favorites_error(e: Exception):
+    if isinstance(e, favorites.NotFound):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=404)
+    if isinstance(e, favorites.TooLarge):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=413)
+    if isinstance(e, favorites.FavoritesError):
+        status = 500 if isinstance(e, favorites.StoreError) else 400
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=status)
+    log.exception("favorites failed")
+    return JSONResponse({"error": f"本地收藏操作失败：{type(e).__name__}: {e}"},
+                        status_code=500)
+
+
+async def api_favorites_upload(request):
+    """添加本机图片/GIF：裸字节上传（与发送上传一致，避免 multipart 大小限制）。"""
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    name = (request.query_params.get("name") or "表情").strip()
+    buf = bytearray()
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > FAVORITE_MAX_BYTES:
+                raise favorites.TooLarge(
+                    f"收藏图片不能超过 {FAVORITE_MAX_BYTES // (1024 * 1024)}MB")
+        item, dup = await run_in_threadpool(
+            FAVORITES.add_bytes, bytes(buf), name, "upload")
+    except Exception as e:
+        return _favorites_error(e)
+    return JSONResponse({"ok": True, "item": item, "duplicate": bool(dup)})
+
+
+def _read_message_image_bytes(url: str, limit: int) -> bytes:
+    """只读「这条消息已经允许的安全媒体地址」，绝不接受前端给的路径/URL。
+
+    支持两种 store 生成的地址：
+      * /media/<media_root 内相对路径>
+      * /api/proxy?u=<微博图床/图床直链>，且必须命中现有代理白名单
+    """
+    url = str(url or "")
+    if url.startswith("/media/"):
+        rel = unquote(url[len("/media/"):])
+        root = Path(CFG["media_root"]).resolve()
+        try:
+            target = (root / rel).resolve()
+            target.relative_to(root)
+        except Exception:
+            raise favorites.UnsupportedImage("图片路径不在本地媒体目录内")
+        if not target.is_file():
+            raise favorites.NotFound("图片还没有下载到本地")
+        # 有界读取：先 stat 再 read_bytes 会留下 TOCTOU 窗口（文件可能正在写入/
+        # 被替换），超大文件也会整份读进内存。最多读 limit+1 字节，超出即拒绝。
+        try:
+            with target.open("rb") as fh:
+                data = fh.read(limit + 1)
+        except OSError as e:
+            raise favorites.StoreError(f"读取本地图片失败：{e}")
+        if len(data) > limit:
+            raise favorites.TooLarge(
+                f"收藏图片不能超过 {limit // (1024 * 1024)}MB")
+        return data
+
+    parsed = urlparse(url)
+    if parsed.path == "/api/proxy":
+        vals = parse_qs(parsed.query).get("u") or []
+        if len(vals) != 1 or not _proxy_allowed(vals[0]):
+            raise favorites.UnsupportedImage("图片地址不在允许的媒体白名单内")
+        if DEMO:
+            raise favorites.UnsupportedImage(
+                "演示模式不访问外部网络；请从本机文件添加，或收藏演示库里已有的本地图片")
+        r, _ctype = _proxy_open(vals[0])
+        try:
+            cl = r.headers.get("Content-Length")
+            if cl and str(cl).isdigit() and int(cl) > limit:
+                raise favorites.TooLarge(
+                    f"收藏图片不能超过 {limit // (1024 * 1024)}MB")
+            buf = bytearray()
+            for chunk in r.iter_content(65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > limit:
+                    raise favorites.TooLarge(
+                        f"收藏图片不能超过 {limit // (1024 * 1024)}MB")
+            return bytes(buf)
+        finally:
+            try:
+                r.close()
+            except Exception:
+                pass
+    raise favorites.UnsupportedImage(
+        "这条消息的图片不是本地归档或允许的微博媒体地址，无法安全收藏")
+
+
+_FAVORITE_MEDIA_KIND = {1: "image", 9: "image", 15: "minicard"}  # 普通图片 / 图包 / 动画表情
+
+
+def _favorite_message_gid(value) -> int:
+    """请求里的 gid 必须是正整数（兼容纯数字字符串），0/缺失/非法一律拒绝。"""
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value if value > 0 else 0
+    if isinstance(value, str) and value.strip().isdigit():
+        gid = int(value.strip())
+        return gid if gid > 0 else 0
+    return 0
+
+
+def _favorite_row_matches(row: dict, *, mid: str, gid: int) -> bool:
+    """只认精确的 gid+mid，不能让别的群/同 mid 的库内记录混进来。"""
+    try:
+        return (str(row.get("mid") or "") == mid
+                and int(row.get("gid") or 0) == gid)
+    except (TypeError, ValueError):
+        return False
+
+
+async def api_favorites_from_message(request):
+    """从当前显示的消息图片收藏：只传 gid/mid/index，服务端回库取安全媒体地址。
+
+    安全边界：
+      * gid 必须是本地监控列表里的有效群（历史/隐藏群不在列表里，直接拒绝）；
+      * 必须精确命中 gid+mid；
+      * 只允许普通图片、动画表情（media_type=15）和明确支持的图包（media_type=9）；
+      * 撤回/系统/红包等非图片消息一律拒绝。
+    """
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    mid = str(body.get("mid") or "").strip()
+    if not mid or len(mid) > 80:
+        return JSONResponse({"error": "mid required"}, status_code=400)
+    gid = _favorite_message_gid(body.get("gid"))
+    if not gid:
+        return JSONResponse({"error": "gid required", "code": "gid_required"},
+                            status_code=400)
+    if gid not in CFG["watched_gids"]:
+        return JSONResponse({"error": "这个群不在本地监控列表，不能收藏",
+                             "code": "gid_not_watched"}, status_code=403)
+    try:
+        idx = int(body.get("index") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "index 无效"}, status_code=400)
+    if idx < 0:
+        return JSONResponse({"error": "index 无效"}, status_code=400)
+    try:
+        rows = await run_in_threadpool(store.by_mids, [mid])
+    except Exception as e:
+        log.warning("favorites message lookup mid=%s: %s", mid, e)
+        return JSONResponse({"error": "读取这条消息失败", "code": "lookup_failed"},
+                            status_code=500)
+    m = next((r for r in rows if _favorite_row_matches(r, mid=mid, gid=gid)), None)
+    if m is None:
+        return JSONResponse({"error": "这条消息不在本地归档里，无法读取图片"},
+                            status_code=404)
+    try:
+        mtype = int(m.get("media_type") or 0)
+    except (TypeError, ValueError):
+        mtype = 0
+    if (m.get("recalled")
+            or _FAVORITE_MEDIA_KIND.get(mtype) != str(m.get("kind") or "")):
+        return JSONResponse({"error": "这条消息不是可收藏的图片/动画表情",
+                             "code": "not_favoritable"}, status_code=400)
+    imgs = [u for u in (m.get("images") or []) if isinstance(u, str) and u]
+    if idx >= len(imgs):
+        return JSONResponse({"error": "这条消息没有可收藏的图片（可能尚未下载完成）"},
+                            status_code=400)
+    is_emoji = mtype == 15
+    name = "动画表情" if is_emoji else "图片"
+    try:
+        data = await run_in_threadpool(
+            _read_message_image_bytes, imgs[idx], FAVORITE_MAX_BYTES)
+        item, dup = await run_in_threadpool(
+            FAVORITES.add_bytes, data, name, "message")
+    except Exception as e:
+        return _favorites_error(e)
+    return JSONResponse({"ok": True, "item": item, "duplicate": bool(dup)})
+
+
+async def api_favorites_delete(request):
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        item = await run_in_threadpool(
+            FAVORITES.delete, request.path_params.get("fid"))
+    except Exception as e:
+        return _favorites_error(e)
+    return JSONResponse({"ok": True, "deleted": item.get("id")})
+
+
 # ── WebSocket ────────────────────────────────────────────────
 
 
@@ -1919,17 +2832,22 @@ routes = [
     Route("/api/day", api_day),
     Route("/api/search", api_search),
     Route("/api/members", api_members),
+    Route("/api/group_members", api_group_members),
     Route("/api/stats", api_stats),
     Route("/api/profiles", api_profiles),
     Route("/api/profile", api_profile),
     Route("/api/senders", api_senders),
     Route("/api/read", api_read, methods=["POST"]),
     Route("/api/sync", api_sync, methods=["POST"]),
+    Route("/api/groups/settings", api_group_settings, methods=["GET"]),
+    Route("/api/groups/settings", api_group_settings_save, methods=["POST"]),
     Route("/api/send", api_send_text, methods=["POST"]),
     Route("/api/send/upload", api_send_upload, methods=["POST"]),
     Route("/api/send/info", api_send_info),
+    Route("/api/recall", api_recall, methods=["POST"]),
     Route("/api/status", api_status),
     Route("/api/proxy", api_proxy),
+    Route("/api/fileinfo", api_fileinfo),
     Route("/api/video", api_video),
     Route("/api/videoinfo", api_videoinfo),
     Route("/api/audio", api_audio),
@@ -1939,6 +2857,11 @@ routes = [
     Route("/api/ws_kick", api_ws_kick, methods=["POST"]),
     Route("/api/quote_resolve", api_quote_resolve, methods=["POST"]),
     Route("/api/emotions", api_emotions),
+    Route("/api/favorites", api_favorites_list),
+    Route("/api/favorites/upload", api_favorites_upload, methods=["POST"]),
+    Route("/api/favorites/from-message", api_favorites_from_message, methods=["POST"]),
+    Route("/api/favorites/{fid}/raw", _favorite_raw),
+    Route("/api/favorites/{fid}", api_favorites_delete, methods=["DELETE"]),
     Route("/api/explain", api_explain, methods=["POST"]),
     Route("/api/media", api_media_by_fid),
     Route("/media/{path:path}", media_file),

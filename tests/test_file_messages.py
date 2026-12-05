@@ -86,6 +86,7 @@ class FileDisplayNameTest(unittest.TestCase):
 class EnrichFileTest(unittest.TestCase):
     def setUp(self):
         _env.fresh_db()
+        store._FILE_SIZE_CACHE.clear()
         self.root = Path(tempfile.mkdtemp(dir=_env.TMP)) / "media"
         (self.root / "files").mkdir(parents=True)
 
@@ -109,6 +110,22 @@ class EnrichFileTest(unittest.TestCase):
         self.assertTrue(msg["file"]["url"].startswith("/media/files/"))
         self.assertIn("name=" + quote("示例文档 (虚构作者).epub", safe=""),
                       msg["file"]["url"])
+
+
+    def test_file_size_from_local_stat(self):
+        local = self.root / "files" / "示例文档.epub"
+        local.write_bytes(b"PK")
+        msg = store.enrich_row(self.row("示例文档.epub", local), {"media_root": str(self.root)})
+        self.assertEqual(msg["file"]["size"], 2)
+
+    def test_file_size_falls_back_to_media_files(self):
+        from weibo_im import db as wdb
+        missing = self.root / "files" / "已删除.epub"       # 路径已失效，只能查 media_files
+        wdb.save_media_file("f1", _env.DEFAULT_GID, "m-file-1", 5,
+                            "https://upload.api.weibo.com/2/mss/msget?fid=f1&source=209678993")
+        wdb.update_media_status("f1", "done", str(missing), 1234, "md5")
+        msg = store.enrich_row(self.row("示例文档.epub", missing), {"media_root": str(self.root)})
+        self.assertEqual(msg["file"]["size"], 1234)
 
 
 class MediaResponseTest(unittest.TestCase):
@@ -291,6 +308,57 @@ class MediaResponseTest(unittest.TestCase):
                 _assert_sandbox_csp(self, resp)
         finally:
             m.PROXY_CACHE = old
+
+
+class FileInfoTest(unittest.TestCase):
+    """下载前元信息：只读响应头，不读 body；坏了也不能影响卡片显示。"""
+
+    def setUp(self):
+        m._FILEINFO_CACHE.clear()
+
+    def test_filename_from_disposition(self):
+        self.assertEqual(
+            m._filename_from_disposition(
+                'attachment;filename="weibo-1.6.161-release.apk"'),
+            "weibo-1.6.161-release.apk")
+        self.assertEqual(
+            m._filename_from_disposition('attachment; filename="The+Book.epub"'),
+            "The Book.epub")
+        self.assertEqual(
+            m._filename_from_disposition(
+                "attachment; filename*=UTF-8''C%2B%2B%20Primer.pdf"),
+            "C++ Primer.pdf")
+
+    def test_fetch_reads_headers_without_body_and_caches(self):
+        class Resp:
+            def __init__(self):
+                self.headers = {
+                    "Content-Disposition":
+                        'attachment;filename="weibo-1.6.161-release.apk"',
+                    "Content-Length": "12977452",
+                    "Content-Type": "application/octet-stream;charset=utf-8",
+                }
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        resp = Resp()
+        url = "https://upload.api.weibo.com/2/mss/msget?fid=1&source=2"
+        with mock.patch.object(m, "_proxy_open",
+                               return_value=(resp, "application/octet-stream")):
+            info = m._fileinfo_fetch(url)
+        self.assertEqual(info["name"], "weibo-1.6.161-release.apk")
+        self.assertEqual(info["size"], 12977452)
+        self.assertEqual(info["content_type"], "application/octet-stream")
+        self.assertTrue(resp.closed, "拿完响应头必须立刻关闭连接，不能续读 body")
+        # 第二次直接用缓存，不再碰网络
+        with mock.patch.object(m, "_proxy_open", side_effect=AssertionError("should cache")):
+            self.assertEqual(m._fileinfo_fetch(url)["size"], 12977452)
+
+    def test_disallowed_url_rejected(self):
+        resp = asyncio.run(m.api_fileinfo(_Req({"u": "http://example.com/a.pdf"})))
+        self.assertEqual(resp.status_code, 400)
 
 
 if __name__ == "__main__":

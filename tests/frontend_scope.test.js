@@ -151,7 +151,7 @@ function makeComposerCtx(opts) {
       merge: false, mergeGids: [111, 222], current: 111, mode: "live",
       loading: false, items: [], mids: new Set(), groupCache: {}, send: { enabled: true },
     }, opts.S || {}),
-    CP: { enabled: true, gid: 0, busy: false, pumping: false, queue: [] },
+    CP: { enabled: true, gid: 0, busy: false, pumping: false, queue: [], quote: null },
     viewGen: opts.viewGen == null ? 1 : opts.viewGen,
     readGen: opts.readGen == null ? 0 : opts.readGen,
     sc: { scrollTop: 0, scrollHeight: 1000, clientHeight: 600,
@@ -177,10 +177,11 @@ function makeComposerCtx(opts) {
     renderGroups: () => {},
     toast: (m) => base.toasts.push(m),
     setTimeout: () => 0, clearTimeout: () => {},
-    cpResize: () => {}, cpCloseEmoji: () => {},
+    cpResize: () => {}, cpCloseEmoji: () => {}, cpCloseTargetMenu: () => {},
     cpSetStatus: (msg, cls) => base.status.push([msg, cls]),
     cpSyncSendBtn: () => {},
     refreshComposer: () => {},
+    refreshQuoteBar: () => {},
     localStorage: { getItem: () => "", setItem: () => {} },
     cpPump: () => { base.pumpCalls += 1; },
     cpUploadOne: (job) => new Promise((resolve, reject) => base.uploads.push({ job, resolve, reject })),
@@ -232,6 +233,131 @@ function makeSendJumpCtx(opts) {
   return c;
 }
 
+function makeFavoriteCtx() {
+  const calls = [];
+  const state = { gid: 111, view: 1 };
+  const ctx = vm.createContext({
+    CP: { favorite: null, busy: false, favBusy: false },
+    S: { favorites: [{ id: "a".repeat(64), name: "表情.gif", mime: "image/gif",
+                       animated: true, width: 16, height: 12 }] },
+    $: () => ({ focus() {}, classList: { toggle() {} }, textContent: "", src: "" }),
+    toast: (m) => calls.push(["toast", m]),
+    cpCloseEmoji: () => {},
+    cpFavRenderPreview: () => calls.push(["preview"]),
+    cpTargetGid: () => state.gid,
+    cpViewSnap: (gid) => ({ gid, view: state.view }),
+    cpViewSame: (snap) => snap.view === state.view,
+    cpQueueFiles: (files, kind) => calls.push(["send", files[0].name, kind]),
+    fetch: async () => ({ ok: true, async blob() { return { size: 3, type: "image/gif" }; } }),
+    File: class {
+      constructor(parts, name, opts) {
+        this.parts = parts; this.name = name; this.type = (opts || {}).type; this.size = 3;
+      }
+    },
+    console,
+  });
+  ["cpFavPick", "cpFavConfirm", "cpFavCancel"].forEach((n) => vm.runInContext(extract(n), ctx));
+  return { ctx, calls, state };
+}
+
+test("本地收藏：点选只进入预览，确认后才走现有图片发送（不会误发）", async () => {
+  const { ctx, calls } = makeFavoriteCtx();
+  ctx.cpFavPick("a".repeat(64));
+  assert.strictEqual(ctx.CP.favorite.name, "表情.gif", "点选只保存待发送预览");
+  assert.ok(!calls.some((x) => x[0] === "send"), "点选收藏不能立即发送");
+  await ctx.cpFavConfirm();
+  const sent = calls.filter((x) => x[0] === "send");
+  assert.strictEqual(sent.length, 1, "只有点「发送图片」才入发送队列");
+  assert.strictEqual(sent[0][1], "表情.gif");
+  assert.strictEqual(sent[0][2], "image");
+  assert.strictEqual(ctx.CP.favorite, null, "确认后清掉预览");
+});
+
+test("本地收藏：读取图片期间切群或切换视图，取消入队", async () => {
+  const { ctx, calls, state } = makeFavoriteCtx();
+  let finish;
+  ctx.fetch = () => new Promise((resolve) => { finish = resolve; });
+  ctx.cpFavPick("a".repeat(64));
+  const pending = ctx.cpFavConfirm();
+  state.gid = 222;
+  state.view++;
+  finish({ ok: true, async blob() { return { size: 3, type: "image/gif" }; } });
+  await pending;
+  assert.ok(!calls.some((x) => x[0] === "send"));
+  assert.ok(calls.some((x) => x[0] === "toast" && x[1].includes("没有发送")));
+  assert.strictEqual(ctx.CP.favBusy, false);
+});
+
+test("本地收藏：延迟读取期间取消预览，双击确认不会重复发送", async () => {
+  const { ctx, calls } = makeFavoriteCtx();
+  let finish, fetches = 0;
+  ctx.fetch = () => {
+    fetches++;
+    return new Promise((resolve) => { finish = resolve; });
+  };
+  ctx.cpFavPick("a".repeat(64));
+  const pending = ctx.cpFavConfirm();
+  await ctx.cpFavConfirm();
+  assert.strictEqual(fetches, 1);
+  ctx.cpFavCancel();
+  finish({ ok: true, async blob() { return { size: 3, type: "image/gif" }; } });
+  await pending;
+  assert.ok(!calls.some((x) => x[0] === "send"));
+  assert.strictEqual(ctx.CP.favorite, null);
+  assert.strictEqual(ctx.CP.favBusy, false);
+});
+
+test("本地收藏：上传成功后即使上传仍占用 busy，也要加载最新列表", async () => {
+  const calls = [];
+  const fresh = { id: "b".repeat(64), name: "example.gif" };
+  const ctx = vm.createContext({
+    CP: { favoritesBusy: false, favoritesLoaded: false },
+    S: { send: { max_image: 100 }, favorites: [] },
+    api: async (url) => { calls.push(url); return url.startsWith("/api/favorites/upload") ? { item: fresh } : { items: [fresh] }; },
+    cpFavRender: () => calls.push("render"),
+    cpFavStatus: () => {},
+  });
+  ["cpFavRefresh", "cpFavAddFiles"].forEach((n) => vm.runInContext(extract(n), ctx));
+  await ctx.cpFavAddFiles([{ name: "example.gif", size: 20 }]);
+  assert.strictEqual(ctx.S.favorites[0].id, fresh.id);
+  assert.ok(calls.includes("/api/favorites"));
+  assert.ok(calls.includes("render"));
+  assert.strictEqual(ctx.CP.favoritesBusy, false);
+});
+
+test("本地收藏：用户取消删除确认时不发请求", async () => {
+  const ctx = vm.createContext({
+    S: { favorites: [{ id: "c".repeat(64), name: "example.gif" }] },
+    CP: { favorite: null },
+    window: { confirm: () => false },
+    api: async () => { throw new Error("取消后不应请求删除"); },
+  });
+  vm.runInContext(extract("cpFavDelete"), ctx);
+  await ctx.cpFavDelete("c".repeat(64));
+  assert.strictEqual(ctx.S.favorites.length, 1);
+});
+
+test("本地收藏：官方表情表迟到不抢走已切换的收藏页", async () => {
+  let done, builds = 0;
+  const panel = { classList: { contains: () => true, remove() {} } };
+  const button = { classList: { add() {} }, setAttribute() {} };
+  const ctx = vm.createContext({
+    CP: { favTab: "weibo" },
+    $: (id) => id === "cp-emoji-panel" ? panel : button,
+    cpEmojiTab: (name) => { ctx.CP.favTab = name; },
+    cpBuildEmoji: () => ++builds > 1,
+    cpCloseTargetMenu: () => {},
+    loadEmotions: () => new Promise((resolve) => { done = resolve; }),
+  });
+  vm.runInContext(extract("cpToggleEmoji"), ctx);
+  ctx.cpToggleEmoji();
+  ctx.CP.favTab = "fav";
+  done();
+  await Promise.resolve();
+  assert.strictEqual(builds, 2);
+  assert.strictEqual(ctx.CP.favTab, "fav");
+});
+
 test("cpQueueFiles：入队固化目标群，首个附件挂起时切群也不改目标", async () => {
   const c = makeComposerCtx({ fns: ["cpKindOf", "cpTargetGid", "cpViewSnap", "cpQueueFiles", "cpPump", "cpViewSame"] });
   c.cpQueueFiles([{ name: "A.txt", size: 10 }, { name: "B.txt", size: 20 }], "file");
@@ -274,6 +400,56 @@ test("cpQueueFiles：没有有效目标群时拒绝入队", () => {
   assert.strictEqual(c.CP.queue.length, 0);
   assert.strictEqual(c.pumpCalls, 0);
   assert.ok(c.toasts.some((t) => t.includes("目标群")), c.toasts.join("|"));
+});
+
+test("cpQueueFiles：引用回复中拒绝发附件（平台上是两条不同接口）", () => {
+  const c = makeComposerCtx({ fns: ["cpKindOf", "cpTargetGid", "cpViewSnap", "cpQueueFiles"] });
+  c.CP.quote = { gid: 111, mid: "900", author: "张三" };
+  c.cpQueueFiles([{ name: "F.txt", size: 5 }], "file");
+  assert.strictEqual(c.CP.queue.length, 0, "引用回复只能是文字，附件不能入队");
+  assert.strictEqual(c.pumpCalls, 0);
+  assert.ok(c.toasts.some((t) => t.includes("引用")), c.toasts.join("|"));
+});
+
+test("cpSendText：引用回复只传 quote_mid（正文由后端拼），成功后清引用条", async () => {
+  const c = makeComposerCtx({ fns: ["cpTargetGid", "cpViewSnap", "cpViewSame", "cpCacheAdd", "cpReceive", "cpReturnLive", "cpSendText"] });
+  c.$("cp-text").value = "我的回复";
+  c.CP.quote = { gid: 111, mid: "900", author: "张三", self: false };
+  c.answers.push({ ok: true, item: null });
+  await c.cpSendText();
+  const body = JSON.parse(c.requests[0].opts.body);
+  assert.strictEqual(body.text, "我的回复", "前端不拼引用文本，只传自己的发言");
+  assert.strictEqual(body.quote_mid, "900");
+  assert.strictEqual(body.quote_mention, true, "默认按平台行为 @ 原作者");
+  assert.strictEqual(c.CP.quote, null, "发送成功后引用条要清掉");
+});
+
+test("cpSendText：取消「发送时 @TA」→ quote_mention=false", async () => {
+  const c = makeComposerCtx({ fns: ["cpTargetGid", "cpViewSnap", "cpViewSame", "cpCacheAdd", "cpReceive", "cpReturnLive", "cpSendText"] });
+  c.$("cp-text").value = "不 @ 了";
+  c.CP.quote = { gid: 111, mid: "900", author: "张三", self: false, mention: false };
+  c.answers.push({ ok: true, item: null });
+  await c.cpSendText();
+  const body = JSON.parse(c.requests[0].opts.body);
+  assert.strictEqual(body.quote_mid, "900");
+  assert.strictEqual(body.quote_mention, false);
+});
+
+test("cpSendText：发送失败保留引用条，换群的旧引用不带上", async () => {
+  const c = makeComposerCtx({ fns: ["cpTargetGid", "cpViewSnap", "cpViewSame", "cpCacheAdd", "cpReceive", "cpReturnLive", "cpSendText"] });
+  c.$("cp-text").value = "我的回复";
+  c.CP.quote = { gid: 111, mid: "900", author: "张三" };
+  c.answers.push(Promise.reject(new Error("网络错误")));
+  await c.cpSendText();
+  assert.ok(c.CP.quote && c.CP.quote.mid === "900", "失败后引用条要保留，方便重试");
+
+  // 引用的是 222 群、发送目标是 111：不能把别的群的引用带上
+  c.CP.quote = { gid: 222, mid: "901", author: "李四" };
+  c.answers.push({ ok: true, item: null });
+  c.$("cp-text").value = "再来一条";
+  await c.cpSendText();
+  const body = JSON.parse(c.requests[1].opts.body);
+  assert.strictEqual(body.quote_mid, undefined, "跨群的旧引用不能发给当前目标群");
 });
 
 test("cpSendText：等待期间输入的新草稿不被清空，也不被自动跳转覆盖", async () => {
@@ -1301,6 +1477,196 @@ test("fileViewable：PDF/HTML 走新标签打开，zip/epub 直接下载", () =>
     .forEach((n) => assert.strictEqual(ctx.fileViewable(n), true, n + " 应内联打开"));
   ["书.epub", "包.zip", "报告.docx", "表.xlsx", "a.apk", "备份.7z", ""]
     .forEach((n) => assert.strictEqual(ctx.fileViewable(n), false, n + " 应直接下载"));
+});
+
+test("filePending：实时 APK 下载完成前先显示接收中，下载后不再算 pending", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("filePending"), ctx);
+  assert.strictEqual(ctx.filePending({ name: "未命名文件", local: false }), true);
+  assert.strictEqual(ctx.filePending({ name: "", local: false }), true);
+  assert.strictEqual(ctx.filePending({ name: "分享文件", local: false }), true);
+  assert.strictEqual(ctx.filePending({ name: "weibo-1.6.161-release.apk", local: false }), false);
+  assert.strictEqual(ctx.filePending({ name: "未命名文件", local: true }), false);
+  assert.strictEqual(ctx.filePending({ name: "未命名文件", local: false, _giveUp: true }), false);
+});
+
+test("fmtBytes / fileExtLabel：下载前卡片显示体积和类型", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("fmtBytes"), ctx);
+  vm.runInContext(extract("fileExtLabel"), ctx);
+  assert.strictEqual(ctx.fmtBytes(12977452), "12.4 MB");
+  assert.strictEqual(ctx.fmtBytes(1536), "1.5 KB");
+  assert.strictEqual(ctx.fmtBytes(0), "");
+  assert.strictEqual(ctx.fmtBytes(1024 * 1024 * 1024), "1 GB");
+  assert.strictEqual(ctx.fileExtLabel("weibo-1.6.161-release.apk"), "APK");
+  assert.strictEqual(ctx.fileExtLabel("README"), "FILE");
+  assert.strictEqual(ctx.fileExtLabel(""), "FILE");
+});
+
+// ── 分群提醒规则（桌面通知过滤）──────────────────────────
+function makeNotifCtx(opts) {
+  opts = opts || {};
+  const notes = [];
+  function FakeNotification(title, options) {
+    this.title = title;
+    this.options = options;
+    notes.push(this);
+  }
+  FakeNotification.permission = "granted";
+  FakeNotification.requestPermission = () => Promise.resolve("granted");
+  const ctx = vm.createContext({
+    S: {
+      notif: false,
+      notifRules: opts.rules || {},
+      send: { own_uid: opts.own_uid || 9001, own_name: opts.own_name || "王嘉伟" },
+      owners: opts.owners || {},
+      admins: opts.admins || {},
+      guests: opts.guests || {},
+    },
+    groupById: (gid) => ({ name: "测试群", gid: Number(gid) }),
+    previewText: (m) => m.text || "",
+    selectGroup: () => {},
+    Notification: FakeNotification,
+    NOTES: notes,
+  });
+  ["nfNormalize", "notifRuleFor", "nfRuleSummary", "nfRoleIds", "nfGuestIds", "notifTextOf", "notifMentionsMe", "notifMatch", "notifyNew"]
+    .forEach((n) => vm.runInContext(extract(n), ctx));
+  return ctx;
+}
+
+test("提醒规则：默认全部消息；自己发的、系统胶囊不提醒", () => {
+  const c = makeNotifCtx();
+  const rule = c.notifRuleFor(1);
+  assert.strictEqual(rule.mode, "all");
+  assert.strictEqual(c.notifMatch({ sender_id: 2, text: "hi" }, 1, rule), true);
+  assert.strictEqual(c.notifMatch({ sender_id: 9001, text: "自己" }, 1, rule), false);
+  assert.strictEqual(c.notifMatch({ sender_id: 2, kind: "system", system_text: "防诈" }, 1, rule), false);
+  assert.strictEqual(c.notifMatch({ sender_id: 2, kind: "recall" }, 1, rule), false);
+});
+
+test("提醒规则：关注的人按 uid 命中，不命中其他人", () => {
+  const rules = { "1": { mode: "selected", follow: true, followed: [{ id: 7, name: "张三" }] } };
+  const c = makeNotifCtx({ rules });
+  const rule = c.notifRuleFor(1);
+  assert.strictEqual(rule.mode, "selected");
+  assert.strictEqual(c.notifMatch({ sender_id: 7, text: "随便说说" }, 1, rule), true);
+  assert.strictEqual(c.notifMatch({ sender_id: 8, text: "随便说说" }, 1, rule), false);
+  const empty = makeNotifCtx({ rules: { "1": { mode: "selected", follow: true, followed: [] } } });
+  assert.strictEqual(empty.notifMatch({ sender_id: 7, text: "x" }, 1, empty.notifRuleFor(1)), false);
+});
+
+test("提醒规则：@我 精确到名字边界，不误命中近似名字", () => {
+  const c = makeNotifCtx({ rules: { "1": { mode: "selected", mention: true } } });
+  const r = c.notifRuleFor(1);
+  const m = (text) => ({ sender_id: 2, text });
+  assert.strictEqual(c.notifMatch(m("@王嘉伟 在吗"), 1, r), true);
+  assert.strictEqual(c.notifMatch(m("@王嘉伟，看下"), 1, r), true);
+  assert.strictEqual(c.notifMatch(m("请问 @王嘉伟 这个"), 1, r), true);
+  assert.strictEqual(c.notifMatch(m("@王嘉伟"), 1, r), true);
+  assert.strictEqual(c.notifMatch(m("@王嘉伟丰 在吗"), 1, r), false);
+  assert.strictEqual(c.notifMatch(m("没有 at"), 1, r), false);
+  assert.strictEqual(c.notifMatch({ sender_id: 9001, text: "@王嘉伟" }, 1, r), false);
+});
+
+test("提醒规则：群主/管理员按群角色命中", () => {
+  const rules = { "1": { mode: "selected", admins: true } };
+  const c = makeNotifCtx({ rules, owners: { "1": 5 }, admins: { "1": [5, 6] } });
+  const r = c.notifRuleFor(1);
+  assert.strictEqual(c.notifMatch({ sender_id: 5, text: "x" }, 1, r), true);
+  assert.strictEqual(c.notifMatch({ sender_id: 6, text: "x" }, 1, r), true);
+  assert.strictEqual(c.notifMatch({ sender_id: 7, text: "x" }, 1, r), false);
+  // 只有群主映射时也要命中
+  const c2 = makeNotifCtx({ rules, owners: { "1": 5 } });
+  assert.strictEqual(c2.notifMatch({ sender_id: 5, text: "x" }, 1, c2.notifRuleFor(1)), true);
+});
+
+test("提醒规则：特邀嘉宾按群角色命中", () => {
+  const rules = { "1": { mode: "selected", guest: true } };
+  const c = makeNotifCtx({ rules, guests: { "1": [6, 7] } });
+  const r = c.notifRuleFor(1);
+  assert.strictEqual(r.guest, true);
+  assert.strictEqual(c.notifMatch({ sender_id: 6, text: "x" }, 1, r), true);
+  assert.strictEqual(c.notifMatch({ sender_id: 8, text: "x" }, 1, r), false);
+  assert.strictEqual(c.notifRuleFor(1).guest, true);
+  // 不勾选嘉宾时，嘉宾发言不命中
+  const c2 = makeNotifCtx({ rules: { "1": { mode: "selected", mention: true } }, guests: { "1": [6] } });
+  assert.strictEqual(c2.notifMatch({ sender_id: 6, text: "普通" }, 1, c2.notifRuleFor(1)), false);
+});
+
+test("提醒规则：关键字大小写不敏感，可多个；红包按 kind 命中", () => {
+  const c = makeNotifCtx({ rules: { "1": { mode: "selected", keyword: true, keywords: ["会议", "API"] } } });
+  const r = c.notifRuleFor(1);
+  assert.strictEqual(c.notifMatch({ sender_id: 2, text: "明天开会，会议纪要" }, 1, r), true);
+  assert.strictEqual(c.notifMatch({ sender_id: 2, text: "api 文档更新了" }, 1, r), true);
+  assert.strictEqual(c.notifMatch({ sender_id: 2, text: "无关内容" }, 1, r), false);
+  const c2 = makeNotifCtx({ rules: { "1": { mode: "selected", redpacket: true } } });
+  const r2 = c2.notifRuleFor(1);
+  assert.strictEqual(c2.notifMatch({ sender_id: 2, kind: "redpacket", text: "" }, 1, r2), true);
+  assert.strictEqual(c2.notifMatch({ sender_id: 2, text: "普通" }, 1, r2), false);
+});
+
+test("提醒规则：一个类型都不选 = 不提醒；组合命中任一即可", () => {
+  const c = makeNotifCtx({ rules: { "1": { mode: "selected" } } });
+  assert.strictEqual(c.notifMatch({ sender_id: 2, text: "hi" }, 1, c.notifRuleFor(1)), false);
+  const c2 = makeNotifCtx({ rules: { "1": { mode: "selected", mention: true, redpacket: true } } });
+  const r = c2.notifRuleFor(1);
+  assert.strictEqual(c2.notifMatch({ sender_id: 2, text: "@王嘉伟" }, 1, r), true);
+  assert.strictEqual(c2.notifMatch({ sender_id: 2, kind: "redpacket" }, 1, r), true);
+  assert.strictEqual(c2.notifMatch({ sender_id: 2, text: "普通" }, 1, r), false);
+});
+
+test("提醒规则：本地存储结构异常时归一化，不抛错", () => {
+  const rules = {
+    "1": { mode: "weird", follow: "yes", followed: [7, { id: 8, name: "李四" }, null], keywords: [" 会议 ", "", "会议"], redpacket: 1 },
+  };
+  const c = makeNotifCtx({ rules });
+  const r = c.notifRuleFor(1);
+  assert.strictEqual(r.mode, "all");
+  assert.strictEqual(r.follow, true);
+  assert.strictEqual(r.followed.map((x) => x.id).join(","), "7,8");
+  assert.strictEqual(r.keywords.join("|"), "会议");
+  assert.strictEqual(r.redpacket, true);
+});
+
+test("提醒规则：摘要文案按生效类型组合", () => {
+  const c = makeNotifCtx();
+  assert.strictEqual(c.nfRuleSummary({ mode: "all" }), "全部消息");
+  assert.strictEqual(c.nfRuleSummary({ mode: "selected", follow: true, followed: [{ id: 1 }], mention: true, redpacket: true }), "关注的人、@我、红包");
+  assert.strictEqual(c.nfRuleSummary({ mode: "selected", mention: true, guest: true }), "@我、特邀嘉宾");
+  assert.strictEqual(c.nfRuleSummary({ mode: "selected", follow: true, followed: [], mention: false }), "本群不提醒");
+});
+
+test("notifyNew：按本群规则过滤，合批只弹一条", () => {
+  const rules = { "1": { mode: "selected", follow: true, followed: [{ id: 7, name: "张三" }] } };
+  const c = makeNotifCtx({ rules });
+  c.S.notif = true;
+  c.notifyNew([
+    { mid: 1, sender_id: 7, sender_name: "张三", text: "第一条" },
+    { mid: 2, sender_id: 8, sender_name: "李四", text: "不提醒" },
+    { mid: 3, sender_id: 7, sender_name: "张三", text: "第二条" },
+    { mid: 4, sender_id: 9001, sender_name: "我", text: "自己" },
+    { mid: 5, sender_id: 2, kind: "system", system_text: "系统" },
+  ], 1);
+  assert.strictEqual(c.NOTES.length, 1);
+  const n = c.NOTES[0];
+  assert.strictEqual(n.title, "测试群 · 张三");
+  assert.ok(n.options.body.includes("第二条"));
+  assert.ok(n.options.body.includes("另有 1 条"));
+  c.notifyNew([{ mid: 6, sender_id: 8, text: "不提醒" }], 1);
+  assert.strictEqual(c.NOTES.length, 1);
+});
+
+test("notifyNew：总开关关闭 / 全部消息模式下自己与系统不弹", () => {
+  const c = makeNotifCtx();
+  c.S.notif = false;
+  c.notifyNew([{ mid: 1, sender_id: 2, text: "hi" }], 1);
+  assert.strictEqual(c.NOTES.length, 0);
+  c.S.notif = true;
+  c.notifyNew([{ mid: 2, sender_id: 9001, text: "自己" }, { mid: 3, kind: "system", system_text: "系统" }], 1);
+  assert.strictEqual(c.NOTES.length, 0);
+  c.notifyNew([{ mid: 4, sender_id: 2, sender_name: "群友", text: "普通消息" }], 1);
+  assert.strictEqual(c.NOTES.length, 1);
+  assert.strictEqual(c.NOTES[0].title, "测试群 · 群友");
 });
 
 (async () => {

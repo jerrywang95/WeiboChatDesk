@@ -15,6 +15,7 @@ from urllib.parse import quote as _urlquote
 
 from . import settings
 from .quoting import parse_message_text
+from .shareurls import share_https_url
 
 log = logging.getLogger("weibochatdesk.store")
 
@@ -88,7 +89,18 @@ def ensure_search_index() -> bool:
 
 _COLS = ("id, mid, gid, msg_type, msg_type_name, media_type, sender_id, sender_name, "
          "text, fid, media_orig_url, media_local_path, url_objects, pic_infos, "
-         "template, template_data, recall_mids, recall_by, created_at, raw_json")
+         "template, template_data, recall_mids, recall_by, attitude_data, created_at, raw_json")
+
+
+def _message_query(conn, sql: str, params=()):
+    """旧外部爬虫库如果缺 attitude_data 列，继续按原始报文读取历史消息。"""
+    try:
+        return conn.execute(sql, params)
+    except sqlite3.OperationalError as e:
+        if "no such column: attitude_data" not in str(e):
+            raise
+        return conn.execute(sql.replace(_COLS, _COLS.replace(
+            "attitude_data", "'{}' AS attitude_data", 1), 1), params)
 
 
 # ── 富化：DB 行 → 前端消息对象 ────────────────────────────────
@@ -190,13 +202,61 @@ def _file_display_name(text: str, local_path: str = "", orig_url: str = "") -> s
     return title or "未命名文件"
 
 
+_FILE_SIZE_CACHE: dict[str, tuple[float, int]] = {}
+_FILE_SIZE_LOCK = threading.Lock()
+
+
+def _file_size_for_fid(fid: str) -> int:
+    """media_files.file_size（下载完成后才有）；只缓存非 0，避免下载前把 0 缓存住。"""
+    fid = str(fid or "").strip()
+    if not fid:
+        return 0
+    now = time.time()
+    with _FILE_SIZE_LOCK:
+        hit = _FILE_SIZE_CACHE.get(fid)
+        if hit and now - hit[0] < 3600:
+            return hit[1]
+    size = 0
+    try:
+        conn = connect_ro()
+        try:
+            row = conn.execute(
+                "SELECT file_size FROM media_files WHERE fid=? LIMIT 1", (fid,)).fetchone()
+            size = int(row[0] or 0) if row else 0
+        finally:
+            conn.close()
+    except Exception:
+        size = 0
+    if size > 0:
+        with _FILE_SIZE_LOCK:
+            if len(_FILE_SIZE_CACHE) > 1024:
+                _FILE_SIZE_CACHE.clear()
+            _FILE_SIZE_CACHE[fid] = (now, size)
+    return size
+
+
+def _file_size(fid: str, local_path: str = "") -> int:
+    """本地已落盘直接 stat（连没有 media_files 记录的老文件也能显示体积），
+    未落盘再查 media_files.file_size（下载完成后写入）。"""
+    if local_path:
+        try:
+            return Path(local_path).stat().st_size
+        except OSError:
+            pass
+    return _file_size_for_fid(fid)
+
+
 def _parse_attitude_list(alist) -> list[dict]:
     out = []
     if not isinstance(alist, list):
         return out
     for it in alist:
         if isinstance(it, dict) and it.get("name"):
-            out.append({"name": str(it["name"]), "count": int(it.get("count") or 0)})
+            try:
+                count = int(it.get("count") or 0)
+            except (TypeError, ValueError):
+                count = 0
+            out.append({"name": str(it["name"]), "count": max(0, count)})
         elif isinstance(it, str) and it.strip():
             out.append({"name": it.strip(), "count": 0})
     return out
@@ -207,7 +267,23 @@ def extract_attitudes(d: dict) -> list[dict]:
 
     历史接口（query_messages.json）的 raw 里带顶层 attitude_info（parser 只读 CometD
     包装层导致该列长期为空），故在展示层直接从 raw_json 重新提取。
+
+    实时表态更新只写 attitude_data（保留 raw_json 原始归档）。因此：
+      * 本地实时更新有 _wcd_live_attitude 标记，以该列显式的列表为准
+        （空列表 = 明确清除，不能回退到 raw_json 的旧数据）；
+      * 旧库或普通消息保留原有 raw_json 优先、attitude_data 兜底的顺序。
     """
+    ad = {}
+    # 1) 本地实时更新写入的权威列优先（显式空列表也要压过 raw_json 旧值）
+    try:
+        ad = _jload(d.get("attitude_data") or "", {})
+        if (isinstance(ad, dict) and ad.get("_wcd_live_attitude") is True
+                and isinstance(ad.get("attitudes"), list)):
+            return _parse_attitude_list(ad["attitudes"])
+    except Exception:
+        pass
+
+    # 2) 旧数据/普通消息：raw_json 里的多种承载位置
     holders = []
     try:
         raw = _jload(d.get("raw_json") or "", {})
@@ -227,12 +303,8 @@ def extract_attitudes(d: dict) -> list[dict]:
                         holders.append(ann["push_proc_ext"])
     except Exception:
         pass
-    try:
-        ad = _jload(d.get("attitude_data") or "", {})
-        if isinstance(ad, dict) and ad:
-            holders.append(ad)
-    except Exception:
-        pass
+    if isinstance(ad, dict) and ad:
+        holders.append(ad)
     for h in holders:
         if not isinstance(h, dict):
             continue
@@ -651,8 +723,8 @@ def _video_link_payload(uo_json: str) -> dict | None:
                 continue
             info = o.get("info") if isinstance(o.get("info"), dict) else {}
             links = inner.get("links") if isinstance(inner.get("links"), dict) else {}
-            page_url = str(inner.get("target_url") or links.get("url")
-                           or info.get("url_long") or o.get("url_ori") or "").strip()
+            page_url = share_https_url(str(inner.get("target_url") or links.get("url")
+                                           or info.get("url_long") or o.get("url_ori") or "").strip())
             cover = ""
             img = inner.get("image") if isinstance(inner.get("image"), dict) else {}
             if img.get("url"):
@@ -718,7 +790,7 @@ def _video_payload(d: dict) -> dict:
             if not isinstance(o, dict):
                 continue
             info = o.get("info") if isinstance(o.get("info"), dict) else {}
-            u = str(info.get("url_long") or "").strip()
+            u = share_https_url(str(info.get("url_long") or "").strip())
             if u.startswith(("http://", "https://")):
                 href = u
                 break
@@ -726,7 +798,7 @@ def _video_payload(d: dict) -> dict:
         pass
     t = str(d.get("text") or "").strip()
     if not href and re.fullmatch(r"https?://\S+", t):
-        href = t
+        href = share_https_url(t)
     push = _raw_find(raw, "push_content")
     if isinstance(push, str) and push.strip():
         title = push.strip()
@@ -865,14 +937,15 @@ def _cards_from_url_objects(uo_json: str) -> list[dict]:
     for obj in _jload(uo_json, []) or []:
         if not isinstance(obj, dict):
             continue
-        url = str(obj.get("url_ori") or "")
+        url = share_https_url(str(obj.get("url_ori") or ""))
         info = obj.get("info")
         if isinstance(info, dict):
-            long_url = str(info.get("url_long") or "")
+            long_url = share_https_url(str(info.get("url_long") or ""))
             # 短链（t.cn）优先换成展开后的长链：点击直达原站，预览缓存也稳定
-            if long_url.startswith("http") and (not url or re.search(r"https?://t\.cn/", url)):
+            if long_url.lower().startswith(("http://", "https://")) and (
+                    not url or re.match(r"^https?://t\.cn/", url, re.IGNORECASE)):
                 url = long_url
-            url = url or str(info.get("url_short") or "")
+            url = share_https_url(url or str(info.get("url_short") or ""))
 
         # 微博博文分享：url_objects.status 内已带正文（离线提取，无需联网）
         status = obj.get("status")
@@ -924,6 +997,7 @@ def _cards_from_url_objects(uo_json: str) -> list[dict]:
                     walk(v, depth + 1)
 
         walk(obj)
+        url = share_https_url(url)
         # 没有标题就不要拿 URL 顶替（卡片底部已有域名一行；裸 URL 当标题很丑）
         title = title or desc or ""
         cards.append({"url": url, "title": title[:200], "desc": desc[:300], "pic": pic,
@@ -1063,7 +1137,9 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
                 # name 让服务端回 Content-Disposition（原名、正确的下载/内联方式），
                 # 否则浏览器会拿 /media 下的落盘名或代理 URL 当文件名。
                 url += ("&" if "?" in url else "?") + "name=" + _urlquote(name, safe="")
-            out["file"] = {"name": name, "url": url, "local": bool(local_url)}
+            out["file"] = {"name": name, "url": url, "local": bool(local_url),
+                           "size": _file_size(d.get("fid") or "",
+                                              d.get("media_local_path") or "")}
         elif mtype == 14:
             out["kind"] = "card"
             out["cards"] = _cards_from_url_objects(d.get("url_objects") or "[]")
@@ -1239,7 +1315,7 @@ def _fetch_rows(gids, ids: list[int]) -> list[dict]:
     conn = connect_ro()
     try:
         marks = ",".join("?" * len(ids))
-        rows = conn.execute(
+        rows = _message_query(conn,
             f"SELECT {_COLS} FROM messages WHERE id IN ({marks}) AND {gsql}",
             (*ids, *gparam)).fetchall()
     finally:
@@ -1372,7 +1448,7 @@ def by_mids(mids: list) -> list[dict]:
     marks = ",".join("?" * len(mids))
     conn = connect_ro()
     try:
-        rows = conn.execute(
+        rows = _message_query(conn,
             f"SELECT {_COLS} FROM messages WHERE mid IN ({marks})", mids).fetchall()
     finally:
         conn.close()
@@ -1479,7 +1555,7 @@ def fetch_by_mids(gid: int, mids: list[str]) -> list[dict]:
     conn = connect_ro()
     try:
         marks = ",".join("?" * len(mids))
-        rows = conn.execute(
+        rows = _message_query(conn,
             f"SELECT {_COLS} FROM messages WHERE gid=? AND mid IN ({marks})",
             (gid, *[str(m) for m in mids])).fetchall()
     finally:
@@ -1501,7 +1577,7 @@ def group_overview(gid: int, read_ts: int = 0) -> dict:
         conn = connect_ro()
         try:
             g = conn.execute("SELECT * FROM groups WHERE gid=?", (gid,)).fetchone()
-            last = conn.execute(
+            last = _message_query(conn,
                 f"SELECT {_COLS} FROM messages INDEXED BY idx_msg_ctime WHERE gid=? "
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
                 (gid,)).fetchone()
@@ -1511,7 +1587,7 @@ def group_overview(gid: int, read_ts: int = 0) -> dict:
             conn.close()
             conn = connect_ro()
             g = conn.execute("SELECT * FROM groups WHERE gid=?", (gid,)).fetchone()
-            last = conn.execute(
+            last = _message_query(conn,
                 f"SELECT {_COLS} FROM messages WHERE gid=? ORDER BY created_at DESC, id DESC LIMIT 1",
                 (gid,)).fetchone()
             total = conn.execute(
@@ -1519,11 +1595,19 @@ def group_overview(gid: int, read_ts: int = 0) -> dict:
         finally:
             conn.close()
         cfg = settings.get()
+        try:
+            admins = json.loads(g["admins"] or "[]") if g else []
+            if not isinstance(admins, list):
+                admins = []
+        except Exception:
+            admins = []
         static = {
             "gid": gid,
             "name": (g["name"] if g else str(gid)),
             "avatar": ((g["round_avatar"] or g["avatar"]) if g else "") or "",
             "member_count": (g["member_count"] if g else 0) or 0,
+            "owner_id": (g["owner_id"] if g else 0) or 0,
+            "admins": admins,
             "total": total,
             "last_ts": int(last["created_at"]) if last else 0,
             "preview": "",

@@ -37,7 +37,8 @@ def bootstrap(**extra) -> Path:
         "catchup_mode": "on_anomaly",
         "download_media": True,
         "read_state_db": str(TMP / "read_state.db"),
-        "send_enabled": True,          # 测试夹具显式开启发送（产品默认是关闭）
+        "cache_root": str(TMP / "cache"),
+        "send_enabled": True,          # 测试夹具显式开启发送（产品默认也是开启）
         "tls_verify": True,
         "ai": {"api_key": "", "api_key_env": "WCD_TEST_UNSET_KEY",
                "api_key_file": "", "tavily_api_key": ""},

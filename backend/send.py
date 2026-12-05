@@ -11,6 +11,7 @@ docs/SEND-PROTOCOL.md。要点：
   （`X-Up-Auth` 头 + 每片 `sectioncheck`=该片 md5）→ media_type=10，封面 fid 放 annotations.video_pic_fid
 * 表情就是文字：`[流鼻血]` 这样的短语，media_type=0
 * 私信：`POST /webim/2/direct_messages/new.json`（uid=对方 uid；发给自己也行）
+* 撤回：`POST /webim/groupchat/recall.json`（gid + mid，只能撤自己发的；网页版实测）
 
 所有接口 HTTP 200 也可能是错误（`error_code=21301` = cookie 失效），必须看响应体。
 """
@@ -76,6 +77,12 @@ class SendUnconfirmed(SendError):
     """上游没有明确拒绝、但也没给消息 ID：结果未知，不能让界面当成功。"""
 
     code = "send_unconfirmed"
+
+
+class RecallError(SendError):
+    """撤回失败（给界面看的消息）。"""
+
+    code = "recall_failed"
 
 
 # ── 会话 / 请求 ──────────────────────────────────────────────
@@ -418,6 +425,87 @@ def send_group_text(gid: int, text: str, cookie: str | None = None) -> dict:
         "content": text, "media_type": str(MEDIA_TEXT), "is_encoded": "0",
         "setTimeout": "50",
     })
+
+
+# ── 撤回 ────────────────────────────────────────────────────
+
+def _recall_error_text(data: dict) -> str:
+    """把上游的撤回失败原因翻成界面能直接显示的话。
+
+    网页版前端自己也是按 error 字符串判别（见 app.js 的 recall 方法）：
+    "recall msg not allowed, over 3 mins!" / "只能撤销三分钟之内的消息"。
+    """
+    err = str(data.get("error") or "").strip()
+    low = err.lower()
+    if "over 3 mins" in low or "三分钟" in err:
+        return "微博不允许撤回超过 3 分钟的消息"
+    code = data.get("error_code")
+    if str(code) == "21216" or "不存在" in err or "已被刪除" in err or "已被删除" in err:
+        return "这条消息不存在或已经被删除（可能已经撤回过了）"
+    if err:
+        return f"撤回失败：{err}" + (f"（error_code={code}）" if code else "")
+    return f"撤回失败：微博没有确认结果（error_code={code}）"
+
+
+def recall_group_message(gid: int, mid: str, cookie: str | None = None) -> dict:
+    """撤回自己发在群里的消息。
+
+    协议（2026-12 用网页版聊天实测抓包）：
+        POST /webim/groupchat/recall.json
+        Content-Type: application/x-www-form-urlencoded
+        gid=<群 id>&mid=<消息 mid>&source=209678993
+    成功：
+        {"info": {"gid": 1234567890123456, "recall_text": "你撤回了一条消息",
+                  "id": 5000000000000001, "content_template": "你撤回了一条消息",
+                  "content_data": "{}"},
+         "result": true, "ts": 1796318815}
+    失败（HTTP 仍是 200）：
+        {"result": false, "request": "/groupchat/recall.json",
+         "error_code": 21216, "error": "消息不存在或已被刪除"}
+
+    注意：
+    * 只能撤自己发的消息（服务端校验，别人的会报 21216）。
+    * 网页版右键菜单点「撤回」没有任何二次确认，点了就发请求。
+    * 撤回后服务端把原消息**就地替换成 344 通知**（同一条 mid、content 变成
+      「你撤回了一条消息」），同时给在线端推 331 事件（info.ids=原 mid）。
+    * 普通成员超过 3 分钟不能撤回（服务端错误 `recall msg not allowed, over 3 mins!`），
+      群主/管理员实测可以撤回更早的消息——所以这里不做本地时间门槛，交给服务端判定。
+    """
+    try:
+        gid = int(gid)
+    except (TypeError, ValueError):
+        raise RecallError("群 ID 不合法")
+    mid = str(mid or "").strip()
+    if gid <= 0:
+        raise RecallError("群 ID 不合法")
+    if not mid.isdigit():
+        raise RecallError("消息 ID 不合法")
+    sess = _session(cookie)
+    try:
+        r = sess.post(f"{API}/webim/groupchat/recall.json",
+                      data={"gid": str(gid), "mid": mid, "source": SOURCE},
+                      timeout=20)
+    except requests.Timeout:
+        raise RecallError("撤回超时，请重试")
+    except requests.RequestException as e:
+        raise RecallError(f"撤回失败：{type(e).__name__}", detail=str(e)[:200])
+    try:
+        data = r.json()
+    except Exception:
+        raise RecallError(f"撤回失败：微博返回了非 JSON 响应（HTTP {r.status_code}）",
+                          detail=(r.text or "")[:300])
+    if not isinstance(data, dict):
+        raise RecallError("撤回失败：返回格式异常")
+    if data.get("error_code") == 21301:
+        raise CookieExpiredError("微博 cookie 已过期（error_code=21301）：请重新运行 setup.bat 更新 Cookie；"
+                                 "如果使用外置 Cookie 文件，检查 config.json 的 cookie_env_path")
+    if r.status_code >= 400:
+        raise RecallError(f"撤回失败：HTTP {r.status_code}", detail=str(data)[:300])
+    # result=true 才是撤掉了；result=false / 缺字段都当失败（HTTP 200 不代表成功）
+    if data.get("result") is not True and data.get("result") not in (1, "true", "True"):
+        raise RecallError(_recall_error_text(data), detail=str(data)[:300])
+    log.info("recalled gid=%s mid=%s", gid, mid)
+    return data
 
 
 def _enrich_resp(resp: dict, *, fid: str = "", media_type: int | None = None,

@@ -153,6 +153,94 @@ class SendArchiveTest(unittest.TestCase):
         self.assertEqual(res["status"], "ok", res)
         self.assertIn(1008, self._mids(), "解析失败的消息要能按原 mid 重抓回来")
 
+    # ── 引用回复（后端只收 quote_mid，正文由服务端拼）────────────
+    def _insert_target(self, mid: str, text: str, *, sender: str = "张三",
+                       sid: int = 77, media_type: int = 0,
+                       msg_type: int = 321) -> None:
+        wdb.get_conn().execute(
+            "INSERT INTO messages(mid,gid,msg_type,msg_type_name,media_type,"
+            "sender_id,sender_name,text,created_at,saved_at)"
+            " VALUES(?,?,?, '',?,?,?,?,?,?)",
+            (mid, GID, msg_type, media_type, sid, sender, text,
+             1700000000, 1700000000))
+        wdb.get_conn().commit()
+
+    def _quote_send(self, mid: str, text: str, *, own_uid: int = 0):
+        seen = {}
+
+        def fake(gid, content, cookie=None):
+            seen["gid"], seen["text"] = gid, content
+            return _raw(1008)
+
+        with mock.patch.object(self.m.send, "send_group_text", side_effect=fake):
+            with mock.patch.object(self.m, "_send_info",
+                                   return_value={"own_uid": own_uid}):
+                resp = asyncio.run(self.m.api_send_text(
+                    _Req({"gid": GID, "text": text, "quote_mid": mid})))
+        return resp, seen
+
+    def test_quote_reply_composes_platform_format(self):
+        self._insert_target("900", "原来那条")
+        resp, seen = self._quote_send("900", "我的回复", own_uid=99)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(seen["gid"], GID)
+        self.assertEqual(seen["text"],
+                         "「原来那条」\n" + "- " * 14 + "-\n@张三 我的回复")
+
+    def test_quote_nested_target_keeps_inner_quote(self):
+        # 目标消息自己就是引用消息：它的原文（带分隔行）要原样放进本层「」
+        self._insert_target("901", "「更早的原话」\n" + "- " * 14 + "-\n中间那句")
+        resp, seen = self._quote_send("901", "最后回复", own_uid=99)
+        self.assertEqual(resp.status_code, 200)
+        self.assertTrue(seen["text"].startswith("「「更早的原话」"))
+        self.assertTrue(seen["text"].endswith("\n@张三 最后回复"))
+
+    def test_quote_own_message_has_no_mention(self):
+        self._insert_target("902", "我自己的话", sender="我", sid=7)
+        resp, seen = self._quote_send("902", "补充一句", own_uid=7)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(seen["text"], "「我自己的话」\n" + "- " * 14 + "-\n补充一句")
+
+    def test_quote_media_target_uses_placeholder(self):
+        self._insert_target("903", "分享图片", media_type=1)
+        resp, seen = self._quote_send("903", "这张不错", own_uid=99)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(seen["text"], "「图片」\n" + "- " * 14 + "-\n@张三 这张不错")
+
+    def test_quote_mention_can_be_disabled(self):
+        self._insert_target("905", "原来那条")
+        seen = {}
+
+        def fake(gid, content, cookie=None):
+            seen["text"] = content
+            return _raw(1008)
+
+        with mock.patch.object(self.m.send, "send_group_text", side_effect=fake):
+            with mock.patch.object(self.m, "_send_info", return_value={"own_uid": 99}):
+                resp = asyncio.run(self.m.api_send_text(
+                    _Req({"gid": GID, "text": "不 @ 你", "quote_mid": "905",
+                          "quote_mention": False})))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(seen["text"], "「原来那条」\n" + "- " * 14 + "-\n不 @ 你")
+        self.assertNotIn("@张三", seen["text"])
+
+    def test_quote_missing_target_is_rejected_before_sending(self):
+        with mock.patch.object(self.m.send, "send_group_text") as fake:
+            resp = asyncio.run(self.m.api_send_text(
+                _Req({"gid": GID, "text": "hi", "quote_mid": "999"})))
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(_body(resp)["code"], "quote_missing")
+        fake.assert_not_called()
+
+    def test_quote_system_message_is_rejected(self):
+        self._insert_target("904", "我发布了新微博", msg_type=100)
+        with mock.patch.object(self.m.send, "send_group_text") as fake:
+            resp = asyncio.run(self.m.api_send_text(
+                _Req({"gid": GID, "text": "hi", "quote_mid": "904"})))
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(_body(resp)["code"], "quote_unsupported")
+        fake.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

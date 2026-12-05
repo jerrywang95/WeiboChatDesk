@@ -18,7 +18,7 @@
   var _uid = 7000;
 
   // ── 假后端 ───────────────────────────────────────────────
-  var FIX = { items: [], bootstrap: null };
+  var FIX = { items: [], bootstrap: null, favorites: [], favoriteCalls: [] };
   function jsonResp(obj) {
     var copy = obj == null ? obj : JSON.parse(JSON.stringify(obj));
     return { ok: true, status: 200, json: function () { return Promise.resolve(copy); } };
@@ -34,6 +34,14 @@
         }));
       }
       if (u.indexOf("/api/messages") === 0) return Promise.resolve(jsonResp({ items: FIX.items }));
+      if (u === "/api/favorites/from-message") {
+        FIX.favoriteCalls.push(JSON.parse((opts || {}).body || "{}"));
+        var item = { id: "a".repeat(64), name: "示例.gif", format: "GIF",
+          mime: "image/gif", animated: true, width: 16, height: 12 };
+        FIX.favorites = [item];
+        return Promise.resolve(jsonResp({ ok: true, item: item, duplicate: false }));
+      }
+      if (u === "/api/favorites") return Promise.resolve(jsonResp({ items: FIX.favorites }));
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
         return Promise.resolve(jsonResp({ items: [], dir: "", exists: false, configured: false }));
@@ -79,6 +87,7 @@
       get: function () { return src; },
       set: function (v) {
         src = String(v);
+        n.__srcSets = (n.__srcSets || 0) + 1;   // 记赋值次数：点开时不该重新设 src
         setTimeout(function () {
           if (VIDMETA.fail) { n.dispatchEvent(new Event("error")); return; }
           ready = true;
@@ -413,6 +422,97 @@
     leave(img);
     await wait(100);
     out.displayAfterLeave = v ? getComputedStyle(v).display : null;
+    return out;
+  });
+
+  // 8. 带发送栏时的实况/普通图片收藏入口，使用真实 DOM 验证选择只进入预览。
+  def("favoritePicker", async function () {
+    FIX.bootstrap.send = { enabled: true, own_uid: 11, max_image: 25 * 1048576 };
+    var msg = liveMsg(G1, 1, 1200, 600);
+    msg.media_type = 1;
+    FIX.items = [msg, plainMsg(G2, 2, "文字")];
+    await booted();
+    setCols(520, 340);
+    await wait(200);
+    var grid = liveGrid(G1), img = grid.querySelector("img.m-image");
+    await imgReady(img);
+    var out = { imageBefore: rect(img) };
+    var star = grid.querySelector(".m-fav-btn");
+    if (!star) throw new Error("图片没有收藏入口");
+    // 该场景永远不能发微博，若意外执行发送路径则直接失败。
+    window.XMLHttpRequest = function () { throw new Error("点选不应创建发送请求"); };
+    star.click();
+    await wait(150);
+    out.star = star.textContent;
+    out.calls = FIX.favoriteCalls;
+    document.getElementById("cp-emoji").click();
+    document.querySelector('[data-emoji-tab="fav"]').click();
+    await wait(200);
+    var pick = document.querySelector(".cp-fav-pick");
+    if (!pick) throw new Error("收藏列表没有出现新条目");
+    pick.click();
+    await wait(150);
+    var preview = document.getElementById("cp-fav-preview");
+    out.previewVisible = !preview.classList.contains("hidden");
+    out.previewName = document.getElementById("cp-fav-preview-name").textContent;
+    out.previewImageLoaded = await imgReady(document.getElementById("cp-fav-preview-img"));
+    document.getElementById("cp-fav-cancel").click();
+    out.previewCancelled = preview.classList.contains("hidden");
+    out.imageAfter = rect(img);
+    return out;
+  });
+
+  // 9. 悬停中直接点开：必须是同一个 <video> 搬进灯箱（不重新设 src、不重新加载），
+  //    关闭后收回消息列表并暂停/静音。
+  def("promoteContinuity", async function () {
+    FIX.items = [liveMsg(G1, 1, 1200, 600), plainMsg(G2, 2, "文字")];
+    VIDMETA.w = 1200; VIDMETA.h = 600;
+    await booted();
+    setCols(520, 340);
+    await wait(300);
+    var grid = liveGrid(G1), img = grid && grid.querySelector("img.m-image");
+    await imgReady(img);
+    hover(img);
+    await wait(300);
+    var vid = grid.querySelector("video");
+    var out = { srcSetsBefore: vid ? (vid.__srcSets || 0) : -1,
+                playingBefore: vid ? !vid.paused : null };
+
+    img.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await wait(600);                 // 进入动画 220ms + 兜底收尾
+    var lb = document.getElementById("lightbox");
+    var lvid = document.getElementById("lightbox-video");
+    out.open = !lb.classList.contains("hidden");
+    out.inLightbox = !!vid && vid.parentNode === lb;
+    out.sameNode = lb.querySelector("video.lb-live") === vid;
+    out.hasLbLive = !!lb.querySelector("video.lb-live");
+    out.fallbackHidden = lvid.classList.contains("hidden");
+    out.fallbackSrc = lvid.getAttribute("src") || "";
+    out.srcSetsAfterOpen = vid ? (vid.__srcSets || 0) : -1;
+    out.playingInLightbox = vid ? !vid.paused : null;
+    out.muted = vid ? vid.muted : null;
+    out.controls = vid ? vid.controls : null;
+    out.liveClass = vid ? vid.className : "";
+    out.inlineStyle = vid ? (vid.getAttribute("style") || "") : "missing";
+    out.imgHidden = document.getElementById("lightbox-img").classList.contains("hidden");
+
+    document.getElementById("lightbox-close").click();
+    await wait(500);                 // 退出动画 220ms + 兜底收尾
+    out.closed = lb.classList.contains("hidden");
+    out.backInGrid = !!vid && vid.parentNode === grid;
+    out.pausedAfterClose = vid ? vid.paused : null;
+    out.displayAfterClose = vid ? getComputedStyle(vid).display : null;
+    out.mutedAfterClose = vid ? vid.muted : null;
+    out.controlsAfterClose = vid ? vid.controls : null;
+    out.videosInGrid = grid.querySelectorAll("video").length;
+
+    // 再悬停：同一个元素、同一个 src，继续能播
+    hover(img);
+    await wait(250);
+    out.playingAgain = vid ? !vid.paused : null;
+    out.srcSetsFinal = vid ? (vid.__srcSets || 0) : -1;
+    leave(img);
+    await wait(100);
     return out;
   });
 
