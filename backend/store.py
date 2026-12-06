@@ -1313,6 +1313,22 @@ def _gids_clause(gids) -> tuple[str, list]:
     return "gid=?", [int(gids)]
 
 
+def _time_hint(gids) -> str:
+    """按时间序取消息时的索引提示（单群钉 (gid, created_at)，多群交给规划器）。
+
+    单群必须钉住 gid 索引：只钉 idx_msg_ctime 时 `WHERE gid=?` 退化成按时间
+    全表倒扫再逐行丢行 —— 消息密集的群很快凑够一页，稀疏群却要扫穿整库。
+    使用 idx_msg_gid_ctime 可直接定位到本群的时间范围，减少稀疏群的扫描。
+    多群（合并时间线）不能钉 gid 索引再强排序，交给规划器做 IN 归并。
+    """
+    g = gids if isinstance(gids, (list, tuple, set)) else [gids]
+    try:
+        n = len([x for x in g if int(x)])
+    except Exception:
+        n = 0
+    return " INDEXED BY idx_msg_gid_ctime" if n == 1 else ""
+
+
 def _fetch_rows(gids, ids: list[int]) -> list[dict]:
     if not ids:
         return []
@@ -1335,17 +1351,18 @@ def page(gids, before_ts: int | None = None, before_id: int | None = None,
          limit: int = 60) -> list[dict]:
     """按时间倒序翻页取更早消息；返回按时间正序的结果。gids 可为单群或列表（合并视图）。"""
     gsql, gparam = _gids_clause(gids)
+    hint = _time_hint(gids)
     conn = connect_ro()
     try:
         if before_ts is not None:
             rows = _q(conn,
-                f"""SELECT id FROM messages INDEXED BY idx_msg_ctime WHERE {gsql}
+                f"""SELECT id FROM messages{hint} WHERE {gsql}
                    AND (created_at < ? OR (created_at = ? AND id < ?))
                    ORDER BY created_at DESC, id DESC LIMIT ?""",
                 (*gparam, before_ts, before_ts, before_id or (1 << 62), limit)).fetchall()
         else:
             rows = _q(conn,
-                f"""SELECT id FROM messages INDEXED BY idx_msg_ctime WHERE {gsql}
+                f"""SELECT id FROM messages{hint} WHERE {gsql}
                    ORDER BY created_at DESC, id DESC LIMIT ?""",
                 (*gparam, limit)).fetchall()
         ids = [r["id"] for r in rows][::-1]
@@ -1364,17 +1381,18 @@ def newer_than(gids, after_ts: int, limit: int = 200,
     after_id 与 page() 的向前翻页用同一套复合游标。
     """
     gsql, gparam = _gids_clause(gids)
+    hint = _time_hint(gids)
     conn = connect_ro()
     try:
         if after_id:
             rows = _q(conn,
-                f"""SELECT id FROM messages INDEXED BY idx_msg_ctime WHERE {gsql}
+                f"""SELECT id FROM messages{hint} WHERE {gsql}
                    AND (created_at > ? OR (created_at = ? AND id > ?))
                    ORDER BY created_at ASC, id ASC LIMIT ?""",
                 (*gparam, int(after_ts), int(after_ts), int(after_id), limit)).fetchall()
         else:
             rows = _q(conn,
-                f"""SELECT id FROM messages INDEXED BY idx_msg_ctime WHERE {gsql} AND created_at >= ?
+                f"""SELECT id FROM messages{hint} WHERE {gsql} AND created_at >= ?
                    ORDER BY created_at ASC, id ASC LIMIT ?""",
                 (*gparam, after_ts, limit)).fetchall()
         ids = [r["id"] for r in rows]
@@ -1385,6 +1403,7 @@ def newer_than(gids, after_ts: int, limit: int = 200,
 
 def around(gids, mid: str, before: int = 30, after: int = 30) -> dict:
     gsql, gparam = _gids_clause(gids)
+    hint = _time_hint(gids)
     conn = connect_ro()
     try:
         row = conn.execute(
@@ -1394,12 +1413,12 @@ def around(gids, mid: str, before: int = 30, after: int = 30) -> dict:
             return {"items": [], "mid": str(mid)}
         ts, rid = row["created_at"], row["id"]
         older = _q(conn,
-            f"""SELECT id FROM messages INDEXED BY idx_msg_ctime WHERE {gsql}
+            f"""SELECT id FROM messages{hint} WHERE {gsql}
                AND (created_at < ? OR (created_at = ? AND id < ?))
                ORDER BY created_at DESC, id DESC LIMIT ?""",
             (*gparam, ts, ts, rid, before)).fetchall()
         newer = _q(conn,
-            f"""SELECT id FROM messages INDEXED BY idx_msg_ctime WHERE {gsql}
+            f"""SELECT id FROM messages{hint} WHERE {gsql}
                AND (created_at > ? OR (created_at = ? AND id > ?))
                ORDER BY created_at ASC, id ASC LIMIT ?""",
             (*gparam, ts, ts, rid, after)).fetchall()
@@ -1415,13 +1434,14 @@ def day(gids, date_str: str, limit: int = 500) -> dict:
     ts0 = int(dt.timestamp() * 1000)
     ts1 = ts0 + 86400000
     gsql, gparam = _gids_clause(gids)
+    hint = _time_hint(gids)
     conn = connect_ro()
     try:
         total = _q(conn,
-            f"SELECT COUNT(*) FROM messages INDEXED BY idx_msg_ctime WHERE {gsql} AND created_at>=? AND created_at<?",
+            f"SELECT COUNT(*) FROM messages{hint} WHERE {gsql} AND created_at>=? AND created_at<?",
             (*gparam, ts0, ts1)).fetchone()[0]
         rows = _q(conn,
-            f"""SELECT id FROM messages INDEXED BY idx_msg_ctime
+            f"""SELECT id FROM messages{hint}
                WHERE {gsql} AND created_at>=? AND created_at<? 
                ORDER BY created_at ASC, id ASC LIMIT ?""",
             (*gparam, ts0, ts1, limit)).fetchall()
@@ -1436,8 +1456,8 @@ def latest_ts(gid: int) -> int:
     """该群库内最新消息时间戳（毫秒）；无数据返回 0。"""
     conn = connect_ro()
     try:
-        row = conn.execute(
-            "SELECT created_at FROM messages INDEXED BY idx_msg_ctime WHERE gid=? "
+        row = _q(conn,
+            "SELECT created_at FROM messages INDEXED BY idx_msg_gid_ctime WHERE gid=? "
             "ORDER BY created_at DESC, id DESC LIMIT 1", (gid,)).fetchone()
         return int(row["created_at"]) if row else 0
     except Exception:
@@ -1584,7 +1604,7 @@ def group_overview(gid: int, read_ts: int = 0) -> dict:
         try:
             g = conn.execute("SELECT * FROM groups WHERE gid=?", (gid,)).fetchone()
             last = _message_query(conn,
-                f"SELECT {_COLS} FROM messages INDEXED BY idx_msg_ctime WHERE gid=? "
+                f"SELECT {_COLS} FROM messages INDEXED BY idx_msg_gid_ctime WHERE gid=? "
                 "ORDER BY created_at DESC, id DESC LIMIT 1",
                 (gid,)).fetchone()
             total = conn.execute(
@@ -1626,7 +1646,7 @@ def group_overview(gid: int, read_ts: int = 0) -> dict:
     conn = connect_ro()
     try:
         info["unread"] = _q(conn,
-            """SELECT COUNT(*) FROM messages INDEXED BY idx_msg_ctime
+            """SELECT COUNT(*) FROM messages INDEXED BY idx_msg_gid_ctime
                WHERE gid=? AND created_at>?""",
             (gid, read_ts or 0)).fetchone()[0]
     except sqlite3.OperationalError:

@@ -62,5 +62,42 @@ class NewerThanCursorTest(unittest.TestCase):
         self.assertEqual(len(ids), 70)
 
 
+class SparseGroupPlanTest(unittest.TestCase):
+    """稀疏群：单群时间序查询必须走 (gid, created_at) 索引。
+
+    只钉 idx_msg_ctime 时 `WHERE gid=? ORDER BY created_at DESC` 是按时间全表
+    倒扫再逐行过滤：消息多的群很快凑够一页，稀疏群却可能扫描大量其他群的消息。
+    """
+
+    def setUp(self):
+        _env.fresh_db()
+        insert("a1", TS0)
+        insert("a2", TS0 + 1000)
+        wdb.get_conn().commit()
+
+    def test_time_hint_single_gid(self):
+        from backend import store
+        self.assertEqual(store._time_hint(GID), " INDEXED BY idx_msg_gid_ctime")
+        self.assertEqual(store._time_hint([GID]), " INDEXED BY idx_msg_gid_ctime")
+
+    def test_time_hint_multi_gid_leaves_planner(self):
+        from backend import store
+        self.assertEqual(store._time_hint([GID, GID + 1]), "")
+
+    def test_single_gid_page_plan_is_index_seek(self):
+        from backend import store
+        sql = (f"SELECT id FROM messages{store._time_hint(GID)} WHERE gid=? "
+               "ORDER BY created_at DESC, id DESC LIMIT 80")
+        plan = " ".join(" ".join(str(x) for x in r) for r in
+                        wdb.get_conn().execute("EXPLAIN QUERY PLAN " + sql, (GID,)))
+        self.assertIn("idx_msg_gid_ctime", plan)
+        self.assertNotIn("SCAN messages", plan)
+
+    def test_page_still_orders_desc(self):
+        from backend import store
+        items = store.page(GID, None, None, 10)
+        self.assertEqual([m["mid"] for m in items], ["a1", "a2"])
+
+
 if __name__ == "__main__":
     unittest.main()

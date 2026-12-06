@@ -79,6 +79,11 @@ QUOTE_POS_TTL = 3600
 LINK_CACHE = CACHE_DIR / "links"
 PROFILE_CARD_CACHE = CACHE_DIR / "profile_cards"   # 微博主页卡片（uid → 基本资料，7 天）
 EMOTIONS_CACHE = CACHE_DIR / "emotions.json"
+# 官方 /webim/emotions.json 只收录一部分表情（2026-12 实测 339 条）：2023 年以后新增的
+# [吃馕]、[好运连连] 这类短语不在表里，官方网页版同样只渲染成 [文字]（图其实在 CDN 上）。
+# 本地补一份「短语 → CDN 路径」的补充表，只在官方表缺失时追加，官方条目永远优先。
+EMOJI_EXTRA_FILE = Path(__file__).with_name("emoji_extra.json")
+EMOJI_FACE_BASE = "https://face.t.sinajs.cn/t4/appstyle/expression/ext/normal"
 # 本地表情收藏：跟数据目录走（演示模式在 data/demo/favorites，正式模式在
 # data/favorites），不进 Git，也不与微博 APP 的收藏互通。
 FAVORITES_ROOT = DATA_BASE / "favorites"
@@ -2559,6 +2564,43 @@ async def api_rtvideo(request):
 
 _EMOTIONS_LOCK = threading.Lock()
 _EMOTIONS_REFRESHING = False
+_EMOJI_EXTRA: dict[str, str] | None = None
+
+
+def emoji_extra() -> dict[str, str]:
+    """补充表情表（短语 → 图片 URL），官方表缺失时用。文件缺失/损坏不影响主流程。"""
+    global _EMOJI_EXTRA
+    if _EMOJI_EXTRA is None:
+        out: dict[str, str] = {}
+        try:
+            raw = json.loads(EMOJI_EXTRA_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for phrase, path in raw.items():
+                    if not phrase or not path:
+                        continue
+                    u = str(path)
+                    out[phrase] = u if u.startswith("http") else EMOJI_FACE_BASE + u
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("emoji_extra: %s", e)
+        _EMOJI_EXTRA = out
+    return _EMOJI_EXTRA
+
+
+def with_emoji_extra(payload):
+    """官方表情表 + 本地补充表（官方优先，绝不覆盖官方 URL）。"""
+    extra = emoji_extra()
+    if not extra or not isinstance(payload, dict):
+        return payload
+    items = payload.get("items") or []
+    known = {it.get("p") for it in items if isinstance(it, dict)}
+    add = [{"p": p, "u": u} for p, u in extra.items() if p not in known]
+    if not add:
+        return payload
+    out = dict(payload)
+    out["items"] = list(items) + add
+    return out
 
 
 def _fetch_emotions() -> dict:
@@ -2641,17 +2683,17 @@ async def api_emotions(request):
     if cached and cached.get("items"):
         if not fresh:
             _refresh_emotions_async()
-        return JSONResponse(cached)
+        return JSONResponse(with_emoji_extra(cached))
     # 无可用缓存（首次运行/缓存损坏）：同步抓一次
     try:
         result = await run_in_threadpool(_fetch_emotions)
         EMOTIONS_CACHE.parent.mkdir(parents=True, exist_ok=True)
         EMOTIONS_CACHE.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        return JSONResponse(result)
+        return JSONResponse(with_emoji_extra(result))
     except Exception as e:
         log.warning("emotions fetch: %s", e)
         if cached:
-            return JSONResponse(cached)
+            return JSONResponse(with_emoji_extra(cached))
         return JSONResponse({"items": []})
 
 

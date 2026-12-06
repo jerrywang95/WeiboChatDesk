@@ -3635,6 +3635,10 @@
     let tries = 0;
     const tick = () => {
       if (gen !== viewGen) return;    // 已经切到别的群/视图，旧定时器作废
+      // 正在跳到某条消息（第一条未读 / 通知）：跳转有它自己的 1.4s 锚定循环，
+      // 这里的强制贴底会把视口每 160ms 拽回底部，和它来回拉扯（实测页面在
+      // “第一条未读”和“底部”之间反复跳 ~10000px）。跳转期间让位。
+      if (listEl.classList.contains("jump-stabilize")) return;
       if (!force && !bootPin && S.userAwayBottom) return;   // 用户已主动上滚，停止贴底
       const delta = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
       if (delta > 20 && (force || bootPin || delta < 1500) && tries < 12) {
@@ -5045,8 +5049,9 @@
         unreadMsg = d.items.find((m) => String(m.mid) === String(opts.revealMid)) || null;
       } else if (readTs) {
         unreadMsg = d.items.find((m) => Number(m.ts) > readTs) || null;
-        // 这一页全都比水位新 → 未读比一屏还多，就停在已加载的最旧一条，往上继续翻
-        if (!unreadMsg && d.items.length >= 80) unreadMsg = d.items[0];
+        // 不再用「这一页是满的」推断“未读比一屏还多”：全部已读的群只要消息数 ≥80，
+        // 首页同样是满页，会被误判成有未读 → 跳到这一页最旧一条（页首）→ 触发往上
+        // 自动翻页 + 与贴底循环互相拉扯。find 已经覆盖“整页都比水位新”（返回 items[0]）。
       }
       bootUnreadMid = unreadMsg ? String(unreadMsg.mid) : null;
       bootReveal();                                       // 贴底/定位后再显示，避免先画在中间再跳
