@@ -101,6 +101,7 @@ function makeCtx(opts) {
     sc: { scrollHeight: 1000, scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 600 }) },
     $: () => ({ textContent: "", classList: { toggle() {}, add() {}, remove() {} }, disabled: false }),
     preloadImageDims: async () => {},
+    Q_OBJ_BY_QID: new Map(),
     prependItems: (items) => base.prepended.push.apply(base.prepended, items),
     renderMergeCols: () => {},
     updateLoadTop: () => {},
@@ -330,24 +331,30 @@ test("本地收藏：用户取消删除确认时不发请求", async () => {
 });
 
 test("本地收藏：官方表情表迟到不抢走已切换的收藏页", async () => {
-  let done, builds = 0;
-  const panel = { classList: { contains: () => true, remove() {} } };
+  let done;
+  const panel = {
+    hidden: true,
+    classList: {
+      contains: (c) => c === "hidden" && panel.hidden,
+      remove: (c) => { if (c === "hidden") panel.hidden = false; },
+      add: (c) => { if (c === "hidden") panel.hidden = true; },
+    },
+  };
   const button = { classList: { add() {} }, setAttribute() {} };
   const ctx = vm.createContext({
-    CP: { favTab: "weibo" },
-    $: (id) => id === "cp-emoji-panel" ? panel : button,
-    cpEmojiTab: (name) => { ctx.CP.favTab = name; },
-    cpBuildEmoji: () => ++builds > 1,
+    CP: { emojiTab: "hot" },
+    S: { emojiItems: [] },
+    $: (id) => id === "cp-emoji-panel" ? panel : (id === "toast" ? null : button),
+    cpEmojiTab: (name) => { ctx.CP.emojiTab = name; },
     cpCloseTargetMenu: () => {},
     loadEmotions: () => new Promise((resolve) => { done = resolve; }),
   });
   vm.runInContext(extract("cpToggleEmoji"), ctx);
   ctx.cpToggleEmoji();
-  ctx.CP.favTab = "fav";
+  ctx.CP.emojiTab = "fav";        // 表情表还没到，用户先切到收藏页
   done();
   await Promise.resolve();
-  assert.strictEqual(builds, 2);
-  assert.strictEqual(ctx.CP.favTab, "fav");
+  assert.strictEqual(ctx.CP.emojiTab, "fav", "迟到的表情表不能把用户从收藏页拉走");
 });
 
 test("cpQueueFiles：入队固化目标群，首个附件挂起时切群也不改目标", async () => {
@@ -1472,6 +1479,137 @@ test("fileViewable：PDF/HTML 走新标签打开，zip/epub 直接下载", () =>
     .forEach((n) => assert.strictEqual(ctx.fileViewable(n), false, n + " 应直接下载"));
 });
 
+test("fileClickAction：本地文件点击打开，在线文件另存为，可内联类型走新标签", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("fileOpenUnsafe"), ctx);
+  vm.runInContext(extract("fileClickAction"), ctx);
+  assert.strictEqual(ctx.fileClickAction({ url: "/media/files/a.epub", local: true, name: "a.epub" }, false), "open");
+  assert.strictEqual(ctx.fileClickAction({ url: "/api/proxy?u=x", local: false, name: "b.zip" }, false), "save");
+  assert.strictEqual(ctx.fileClickAction({ url: "/media/files/a.pdf", local: true, name: "a.pdf" }, true), "tab");
+  assert.strictEqual(ctx.fileClickAction({ url: "", local: true, name: "a.epub" }, false), "");
+  assert.strictEqual(ctx.fileClickAction(null, false), "");
+  // 群聊里的可执行文件不直接运行，改为另存
+  assert.strictEqual(ctx.fileClickAction({ url: "/media/files/a.exe", local: true, name: "a.exe" }, false), "save");
+  assert.strictEqual(ctx.fileClickAction({ url: "/media/files/a.BAT", local: true, name: "a.BAT" }, false), "save");
+  // 未知文件名也不猜，按另存处理
+  assert.strictEqual(ctx.fileClickAction({ url: "/media/files/x", local: true, name: "未命名文件" }, false), "save");
+});
+
+test("fileClickHint：本地文件不再提示下载，在线文件提示另存为", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("fileOpenUnsafe"), ctx);
+  vm.runInContext(extract("fileClickAction"), ctx);
+  vm.runInContext(extract("fileClickHint"), ctx);
+  assert.strictEqual(ctx.fileClickHint({ url: "/media/files/a.epub", local: true, name: "a.epub" }, false, true),
+                     "本地文件 · 点击打开");
+  assert.strictEqual(ctx.fileClickHint({ url: "/api/proxy?u=x", local: false, name: "b.zip" }, false, true),
+                     "在线获取 · 点击另存为");
+  assert.strictEqual(ctx.fileClickHint({ url: "/api/proxy?u=x", local: false, name: "b.zip" }, false, false),
+                     "在线获取 · 点击下载");
+  assert.strictEqual(ctx.fileClickHint({ url: "/media/files/a.pdf", local: true, name: "a.pdf" }, true, true),
+                     "本地文件 · 点击在浏览器中打开");
+  assert.strictEqual(ctx.fileClickHint({ url: "", local: false }, false, true), "文件尚未保存到本地");
+  assert.strictEqual(ctx.fileClickHint({ url: "/media/files/a.exe", local: true, name: "a.exe" }, false, true),
+                     "本地文件 · 点击另存为");
+});
+
+test("saveFileAs：另存为成功流式写入，取消不下载，无选择器才退回默认下载", async () => {
+  const make = () => {
+    const calls = { fetched: [], piped: 0, fallback: 0, toasts: [] };
+    const ctx = vm.createContext({
+      window: {},
+      location: { href: "http://127.0.0.1:8766/" },
+      URL: URL,
+      el: () => ({ setAttribute() {}, click() { calls.fallback += 1; }, remove() {} }),
+      document: { body: { appendChild() {} } },
+      toast: (m) => calls.toasts.push(String(m)),
+      fetch: async (u) => {
+        calls.fetched.push(String(u));
+        return { ok: true, body: { pipeTo: async () => { calls.piped += 1; } } };
+      },
+      console: console,
+    });
+    vm.runInContext(extract("saveFileAs"), ctx);
+    return { ctx: ctx, calls: calls };
+  };
+
+  // 选好位置：fetch → pipeTo → 「已保存」
+  let c = make();
+  c.ctx.window.showSaveFilePicker = async () => ({ name: "书.epub", createWritable: async () => ({}) });
+  await vm.runInContext(`saveFileAs({ name: "书.epub", url: "/api/proxy?u=x" })`, c.ctx);
+  assert.strictEqual(c.calls.fetched.length, 1);
+  assert.ok(c.calls.fetched[0].startsWith("http://127.0.0.1:8766/api/proxy"));
+  assert.strictEqual(c.calls.piped, 1);
+  assert.strictEqual(c.calls.fallback, 0);
+  assert.ok(c.calls.toasts.some((t) => t.startsWith("已保存")));
+
+  // 用户取消：不下载、不写盘
+  c = make();
+  c.ctx.window.showSaveFilePicker = async () => {
+    const e = new Error("cancel");
+    e.name = "AbortError";
+    throw e;
+  };
+  await vm.runInContext(`saveFileAs({ name: "a.zip", url: "/media/files/a.zip" })`, c.ctx);
+  assert.strictEqual(c.calls.fetched.length, 0);
+  assert.strictEqual(c.calls.fallback, 0);
+
+  // 浏览器没有文件选择器：退回一次默认下载
+  c = make();
+  await vm.runInContext(`saveFileAs({ name: "b.zip", url: "/api/proxy?u=y" })`, c.ctx);
+  assert.strictEqual(c.calls.fallback, 1);
+  assert.ok(c.calls.toasts.some((t) => t.startsWith("开始下载")));
+});
+
+test("posLanding：三种切群落点（默认回上次位置）", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("posLanding"), ctx);
+  // last（默认）
+  assert.strictEqual(ctx.posLanding("last", false, true, true), "bottom");    // 离开时在底部 → 最新
+  assert.strictEqual(ctx.posLanding("last", true, false, true), "restore");   // 历史中段 → 原位置
+  assert.strictEqual(ctx.posLanding("last", true, false, false), "unread");   // 没有位置记录 → 第一条未读
+  assert.strictEqual(ctx.posLanding("last", false, false, false), "bottom");
+  // unread
+  assert.strictEqual(ctx.posLanding("unread", true, false, true), "unread");
+  assert.strictEqual(ctx.posLanding("unread", false, false, true), "restore");
+  assert.strictEqual(ctx.posLanding("unread", false, true, true), "bottom");
+  // latest
+  assert.strictEqual(ctx.posLanding("latest", true, false, true), "bottom");
+  assert.strictEqual(ctx.posLanding("latest", false, true, true), "bottom");
+});
+
+test("unreadSnapshot：按已读水位算未读，角标更大时以角标为准", () => {
+  const ctx = vm.createContext({
+    S: { current: 1, read: { 1: 100 } },
+    groupById: (gid) => ({ unread: gid === 1 ? 5 : 0 }),
+  });
+  vm.runInContext(extract("unreadSnapshot"), ctx);
+  const snap = ctx.unreadSnapshot([
+    { mid: "a", gid: 1, ts: 90 },
+    { mid: "b", gid: 1, ts: 110 },
+    { mid: "c", gid: 1, ts: 120 },
+  ], [1]);
+  assert.strictEqual(snap.items.length, 2);
+  assert.strictEqual(snap.first.mid, "b");
+  assert.strictEqual(snap.n, 5, "角标 5 > 窗口内 2，取大值");
+});
+
+test("readPosMode：默认 last，非法值回落 last", () => {
+  const store = {};
+  const ctx = vm.createContext({
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null),
+      setItem: (k, v) => { store[k] = String(v); },
+    },
+  });
+  vm.runInContext(extract("readPosMode"), ctx);
+  assert.strictEqual(ctx.readPosMode(), "last");
+  store["wcd.posmode"] = "latest";
+  assert.strictEqual(ctx.readPosMode(), "latest");
+  store["wcd.posmode"] = "bogus";
+  assert.strictEqual(ctx.readPosMode(), "last");
+});
+
 test("filePending：实时 APK 下载完成前先显示接收中，下载后不再算 pending", () => {
   const ctx = vm.createContext({});
   vm.runInContext(extract("filePending"), ctx);
@@ -2016,6 +2154,26 @@ test("@ 联想连续按键：Ctrl+Enter 换行后旧候选关闭，紧接着 Ent
   assert.deepStrictEqual(calls, ["mn-close"]);
   assert.strictEqual(ctx.cpKeyAction({ key: "Enter" },
     { open: MN.open, items: MN.items }), "send", "下一次 Enter 应走发送，而不是选旧候选");
+});
+
+test("表情分类：热门 / 其他 / 系列 / 收藏，且旧数据无 c 时归到其他", () => {
+  const c = makeCtx({ fns: ["cpEmojiGroups", "cpEmojiItems"] });
+  c.S.emojiItems = [
+    { p: "[热门1]", u: "u1", c: "", hot: true },
+    { p: "[旧数据]", u: "u2", c: "", hot: false },
+    { p: "[其他1]", u: "u3", c: "其他", hot: false },
+    { p: "[复仇1]", u: "u4", c: "复仇者联盟", hot: false },
+    { p: "[复仇2]", u: "u5", c: "复仇者联盟", hot: false },
+    { p: "[小黄人1]", u: "u6", c: "小黄人", hot: false },
+  ];
+  // vm 里生成的数组跨 realm，deepStrictEqual 会因原型不同失败；统一拼字符串比较。
+  const groups = Array.from(c.cpEmojiGroups(), (g) => g.key).join("|");
+  assert.strictEqual(groups, "hot|cat:复仇者联盟|cat:其他|cat:小黄人|fav");
+  assert.strictEqual(Array.from(c.cpEmojiItems("hot"), (x) => x.p).join("|"), "[热门1]");
+  assert.strictEqual(Array.from(c.cpEmojiItems("cat:其他"), (x) => x.p).join("|"), "[旧数据]|[其他1]");
+  assert.strictEqual(Array.from(c.cpEmojiItems("cat:复仇者联盟"), (x) => x.p).join("|"), "[复仇1]|[复仇2]");
+  assert.strictEqual(Array.from(c.cpEmojiItems("cat:小黄人"), (x) => x.p).join("|"), "[小黄人1]");
+  assert.strictEqual(c.cpEmojiItems("all").length, 6);
 });
 
 (async () => {

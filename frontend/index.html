@@ -36,6 +36,11 @@
     <div class="group-list" id="group-list"></div>
 
     <div class="side-foot">
+      <button id="btn-read-pos" class="side-settings" type="button"
+              title="阅读位置：切换群聊时停在哪里（回到上次位置 / 第一条未读 / 最新消息）">
+        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.6 1.4h8.8c.66 0 1.2.54 1.2 1.2v12l-5.6-3.2-5.6 3.2v-12c0-.66.54-1.2 1.2-1.2Zm1.2 1.6v8.7l4.4-2.5 4.4 2.5V3H4.8Z"/></svg>
+        <span>阅读位置</span>
+      </button>
       <button id="btn-group-settings" class="side-settings" type="button"
               title="监控群设置（选择要归档的群；保存后需要重启服务才生效）">
         <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M6.9 1.1h2.2l.3 1.7c.3.1.7.3 1 .5l1.5-.9 1.5 1.6-.9 1.4c.1.3.2.7.2 1.1l1.5.8-.8 2.1-1.7-.1c-.2.3-.5.6-.8.8l.1 1.7-2 .8-.9-1.4a5 5 0 0 1-1.1 0l-.9 1.4-2-.8.1-1.7c-.3-.2-.6-.5-.8-.8l-1.7.1-.8-2.1 1.5-.8c0-.4.1-.8.2-1.1l-.9-1.4L3 2.4l1.5.9c.3-.2.7-.4 1-.5l.3-1.7ZM8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z"/></svg>
@@ -226,7 +231,7 @@
         <!-- DOM 里页签放在面板前面（键盘/读屏顺序先到页签），视觉上由 CSS order 放到最下面 -->
         <div class="cp-emoji-foot">
           <div class="cp-emoji-tabs" role="tablist" aria-label="表情分类">
-            <button type="button" class="cp-emoji-tab active" data-emoji-tab="weibo" role="tab" aria-selected="true">微博表情</button>
+            <button type="button" class="cp-emoji-tab active" data-emoji-tab="hot" role="tab" aria-selected="true">热门</button>
             <button type="button" class="cp-emoji-tab" data-emoji-tab="fav" role="tab" aria-selected="false">我的收藏</button>
           </div>
           <span class="cp-emoji-note hidden"></span>
@@ -248,6 +253,7 @@
 
   <!-- 右栏：面板 -->
   <aside id="panel" class="hidden">
+    <div id="panel-resizer" title="拖动调整面板宽度（双击恢复默认）"></div>
     <div class="panel-head">
       <div id="panel-title">搜索</div>
       <button id="panel-close" title="关闭 (Esc)">✕</button>
@@ -257,22 +263,93 @@
       <div class="field">
         <input id="s-q" type="text" placeholder="输入关键词，回车搜索">
       </div>
+      <div class="s-hint-line">关键词可留空：成员 / 日期 / 类型可以任意组合</div>
+      <div class="s-cap">成员</div>
       <div class="field combo" id="sender-combo">
         <input id="s-sender-input" type="text" placeholder="全部成员（可输入名字或 UID）"
                autocomplete="off" spellcheck="false">
         <input type="hidden" id="s-sender" value="">
         <div id="s-sender-menu" class="combo-menu hidden"></div>
       </div>
+      <div class="s-cap">日期</div>
       <div class="field row">
         <label class="date-box"><input type="date" id="s-from" aria-label="起始日期"><span class="date-ph">年/月/日</span></label>
         <span class="muted">至</span>
         <label class="date-box"><input type="date" id="s-to" aria-label="结束日期"><span class="date-ph">年/月/日</span></label>
       </div>
-      <div class="field">
-        <select id="s-order" title="结果排序">
-          <option value="desc">排序：最新在前</option>
-          <option value="asc">排序：最早在前</option>
-        </select>
+      <div class="s-filters">
+        <div class="s-quick">
+          <span class="s-cap">时间</span>
+          <button type="button" class="s-mini" data-quick="today">今天</button>
+          <button type="button" class="s-mini" data-quick="7">近 7 天</button>
+          <button type="button" class="s-mini" data-quick="30">近 30 天</button>
+          <button type="button" class="s-mini" data-quick="year">今年</button>
+        </div>
+        <div class="s-sec">
+          <div class="s-cap">内容类型<span class="s-cap-hint">可多选</span></div>
+          <div class="s-chips" id="s-kinds">
+            <button type="button" class="s-chip" data-kind="text">文本</button>
+            <button type="button" class="s-chip" data-kind="image">图片</button>
+            <button type="button" class="s-chip" data-kind="video">视频</button>
+            <button type="button" class="s-chip" data-kind="voice">语音</button>
+            <button type="button" class="s-chip" data-kind="file">文件</button>
+            <button type="button" class="s-chip" data-kind="link">链接</button>
+            <button type="button" class="s-chip" data-kind="mini">动画表情</button>
+            <button type="button" class="s-chip" data-kind="emoji">表情包</button>
+            <button type="button" class="s-chip" data-kind="redpacket">🧧 红包</button>
+            <button type="button" class="s-chip" data-kind="weibo">微博分享</button>
+            <button type="button" class="s-chip" data-kind="recall">撤回</button>
+            <button type="button" class="s-chip" data-kind="system">系统</button>
+            <button type="button" class="s-chip" data-kind="assistant">助手</button>
+          </div>
+        </div>
+        <div class="s-more-head">
+          <button type="button" id="s-more-btn" class="s-more-btn">
+            更多筛选 <span id="s-more-badge" class="s-badge hidden">0</span><span class="s-caret">▾</span>
+          </button>
+          <button type="button" id="s-clear" class="s-clear">清空</button>
+        </div>
+        <div id="s-more" class="s-more hidden">
+          <div class="s-sec">
+            <div class="s-cap">组合条件</div>
+            <div class="s-chips" id="s-flags">
+              <button type="button" class="s-chip" data-flag="quote">含引用</button>
+              <button type="button" class="s-chip" data-flag="mention">含 @</button>
+              <button type="button" class="s-chip" data-flag="at_me" title="别人 @ 我的消息">与我相关</button>
+              <button type="button" class="s-chip" data-flag="link">含链接</button>
+              <button type="button" class="s-chip" data-flag="emoji">含表情</button>
+              <button type="button" class="s-chip" data-flag="media">有附件</button>
+              <button type="button" class="s-chip" data-flag="attitude" title="消息上的表态/点赞（官方 attitude）">有表态</button>
+              <button type="button" class="s-chip" data-flag="long">长文 100+</button>
+            </div>
+          </div>
+          <div class="s-sec">
+            <div class="s-cap">时段</div>
+            <div class="s-chips" id="s-hours">
+              <button type="button" class="s-chip" data-hour="night">凌晨 0-6</button>
+              <button type="button" class="s-chip" data-hour="morning">上午 6-12</button>
+              <button type="button" class="s-chip" data-hour="afternoon">下午 12-18</button>
+              <button type="button" class="s-chip" data-hour="evening">晚上 18-24</button>
+            </div>
+          </div>
+          <div class="field">
+            <input id="s-exclude" type="text" placeholder="排除词（空格分隔，如 抽奖 广告）">
+          </div>
+          <div class="s-selects">
+            <label class="s-select"><span>文件类型</span>
+              <select id="s-ext"><option value="">全部</option></select></label>
+            <label class="s-select"><span>链接平台</span>
+              <select id="s-platform"><option value="">全部</option></select></label>
+            <label class="s-select"><span>链接域名</span>
+              <select id="s-domain"><option value="">全部</option></select></label>
+          </div>
+          <div class="field">
+            <select id="s-order" title="结果排序">
+              <option value="desc">排序：最新在前</option>
+              <option value="asc">排序：最早在前</option>
+            </select>
+          </div>
+        </div>
       </div>
       <button id="s-run" class="primary-btn">搜索</button>
       <div class="search-meta" id="s-meta"></div>
@@ -500,6 +577,27 @@
   </div>
 </dialog>
 
+<!-- 阅读位置：切换群聊时停在哪里（只存本机，立即生效） -->
+<dialog id="read-pos-dialog" class="gs-dialog" aria-labelledby="rp-title" aria-describedby="rp-desc">
+  <div class="gs-box">
+    <div class="gs-head">
+      <div class="gs-head-text">
+        <div id="rp-title" class="gs-title">阅读位置</div>
+        <div id="rp-desc" class="gs-sub">切换群聊时停在哪里。只影响本机的阅读位置，选完立即生效。</div>
+      </div>
+      <button id="rp-close" type="button" class="gs-x" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+    <div class="gs-body">
+      <div id="rp-list" class="rp-list" role="radiogroup" aria-label="切换群聊时的阅读位置"></div>
+      <p class="gs-note">「回到上次离开的位置」会把位置记在本机，重启后仍然生效；位置很久远时会载入那附近，并自动补齐到最新（期间「N 条新消息」数字持续增加）。合并时间线使用同一套规则。</p>
+    </div>
+    <div class="gs-foot">
+      <span class="gs-selection"></span>
+      <button id="rp-ok" type="button" class="primary-btn">关闭</button>
+    </div>
+  </div>
+</dialog>
+
 <!-- 本群提醒：桌面通知的分群过滤规则（只存本机，立即生效） -->
 <dialog id="notif-dialog" class="gs-dialog nf-dialog" aria-labelledby="nf-title" aria-describedby="nf-desc">
   <div class="gs-box">
@@ -690,12 +788,12 @@
     </div>
     <div id="cpc-target" class="cpc-target"></div>
     <div id="cpc-list" class="cpc-list"></div>
-    <p class="cpc-note">粘贴的内容会发送到上面显示的目标群。想再核对，可以取消后改用文件按钮重新选择（从选择器选的文件不会再询问）。</p>
+    <p class="cpc-note">粘贴的内容会发送到上面显示的目标群。点图片可以切到 1:1 核对细节。想再核对，可以取消后改用文件按钮重新选择（从选择器选的文件不会再询问）。</p>
     <div class="cpc-foot">
       <span id="cpc-count" class="cpc-count"></span>
       <span class="cpc-spacer"></span>
       <button type="button" id="cpc-cancel" class="mini-btn" autofocus>取消</button>
-      <button type="button" id="cpc-ok" class="primary-btn">仍然发送</button>
+      <button type="button" id="cpc-ok" class="primary-btn">确认发送</button>
     </div>
   </div>
 </dialog>

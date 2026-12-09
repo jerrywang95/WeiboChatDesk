@@ -6,7 +6,10 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
-const SRC = fs.readFileSync(path.join(__dirname, "..", "frontend", "app.js"), "utf8");
+// 统一换行：源码在 Windows 工作区是 CRLF，提取器按 LF 行尾写的，不能因为
+// `;\r\n` / `  }\r\n` 就找不到常量或函数结尾。
+const SRC = fs.readFileSync(path.join(__dirname, "..", "frontend", "app.js"), "utf8")
+  .replace(/\r\n?/g, "\n");
 
 // app.js 的 IIFE 顶层函数统一缩进两格；按结束行抽取，避免 JS 正则和模板字符串干扰括号计数。
 function extract(name) {
@@ -18,7 +21,8 @@ function extract(name) {
   return SRC.slice(m.index, m.index + tail.index + tail[0].length);
 }
 function constSource(name) {
-  const re = new RegExp("const\\s+" + name + "\\s*=\\s*[\\s\\S]*?;\\n");
+  // 允许分号后跟行尾注释再换行：`const X = ...;     // 说明`
+  const re = new RegExp("const\\s+" + name + "\\s*=\\s*[\\s\\S]*?;\\s*(?://[^\\n]*)?\\n");
   const m = re.exec(SRC);
   assert(m, "app.js 里找不到常量 " + name);
   return m[0];
@@ -69,10 +73,13 @@ for (const s of [
 // 3. 正文链接：实际生成的 <a href> 是 HTTPS，显示文本仍是原文
 const richCtx = vm.createContext({ URL, console });
 vm.runInContext(constSource("SHARE_HTTPS_HOSTS"), richCtx);
-vm.runInContext(extract("shareHttpsUrl"), richCtx);
-vm.runInContext(extract("esc"), richCtx);
+for (const name of ["LINK_PLAT", "LINK_PLAT_MAX", "LINK_BADGE"]) {
+  vm.runInContext(constSource(name), richCtx);
+}
+for (const name of ["shareHttpsUrl", "esc", "linkKey", "linkBadgeOf", "richText"]) {
+  vm.runInContext(extract(name), richCtx);
+}
 vm.runInContext("var S = { emoji: {} };", richCtx);
-vm.runInContext(extract("richText"), richCtx);
 const rich = (s) => vm.runInContext("richText(" + JSON.stringify(s) + ")", richCtx);
 const html = rich("看 http://weibo.com/1/Abc?x=1#f 和 http://example.com/b 和 http://weibo.com.evil.example/c");
 ok(html.includes('<a href="https://weibo.com/1/Abc?x=1#f"'), "正文官方链接 href 未升级：" + html);
@@ -81,6 +88,15 @@ ok(html.includes('<a href="http://example.com/b"'), "第三方链接被改动：
 ok(html.includes('<a href="http://weibo.com.evil.example/c"'), "仿冒域被改动：" + html);
 const upper = rich("HTTP://WEIBO.COM/a?x=1&y=%2F#frag");
 ok(upper.includes('<a href="https://WEIBO.COM/a?x=1&amp;y=%2F#frag"'), "实际链接应保留 query/fragment");
+
+// 3b. 新增的品牌色链接标签：短链命中平台后渲染成「哔哩哔哩」色标
+vm.runInContext(
+  'LINK_PLAT.set(linkKey("http://t.cn/A6abc"), { p: "bilibili", l: "https://b23.tv/AbC" })',
+  richCtx);
+const chip = rich("看 http://t.cn/A6abc");
+ok(chip.includes('class="lnk-chip bili"'), "品牌色链接标签 class 未生成：" + chip);
+ok(chip.includes(">哔哩哔哩</a>"), "品牌色链接标签文字未生成：" + chip);
+ok(chip.includes('href="https://b23.tv/AbC"'), "品牌色链接应指向展开后的长链：" + chip);
 
 // 4. 视频分享的链接卡片 href
 const doc = { createElement: (tag) => ({ tagName: tag, className: "", href: "", target: "", rel: "", innerHTML: "" }) };

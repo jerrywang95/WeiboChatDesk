@@ -50,6 +50,7 @@
         }));
       }
       if (u.indexOf("/api/messages") === 0) return Promise.resolve(jsonResp({ items: FIX.items }));
+      if (u.indexOf("/api/around") === 0) return Promise.resolve(jsonResp({ items: FIX.around || [] }));
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
         return Promise.resolve(jsonResp({ items: [], dir: "", exists: false, configured: false }));
@@ -81,6 +82,11 @@
     localStorage.setItem("wcd.gid", "merge");
     localStorage.setItem("wcd.compact", "0");
     localStorage.setItem("wcd.follow", "0");
+    // 合并时间线「回到最新」回归：未读模式 + 固定两栏
+    if (SC === "ctxExitToLatest") {
+      localStorage.setItem("wcd.posmode", "unread");
+      localStorage.setItem("wcd.mergegids", "[111,222]");
+    }
   } catch (e) {}
 
   // ── 用例准备 ─────────────────────────────────────────────
@@ -184,6 +190,10 @@
       if (!best || r.top < best.r.top) best = { n: n, r: r };
     });
     return best;
+  }
+  function atBottom() {
+    var sc = scNode();
+    return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 3;
   }
 
   async function booted() {
@@ -618,6 +628,48 @@
     out.overlapSettled = overlaps();
     out.seqSettled = seqInfo();
     out.dom = domDump();
+    return out;
+  });
+
+  // 15. 合并时间线「回到最新」：上下文里点按钮必须贴底；普通进入仍停第一条未读
+  //     回归：阅读位置=第一条未读时，context-exit 走 selectMerge({force,toLatest})，
+  //     载入后仍按偏好设 bootUnreadMid，bootReveal 会跳回第一条未读。
+  def("ctxExitToLatest", async function () {
+    var body = "合并时间线未读回归 ";
+    for (var k = 0; k < 6; k++) body += body;
+    var items = [];
+    for (var i = 1; i <= 40; i++) items.push(msg(i % 2 ? G1 : G2, i, "第 " + i + " 条 " + body));
+    FIX.items = items;
+    FIX.around = items.slice(0, 8);            // 引用/搜索上下文：载入 1..8s
+    FIX.bootstrap.read = { 111: BASE + 10 * 1000, 222: BASE + 10 * 1000 };
+    await booted();
+    await wait(1400);                          // 等未读定位 + 首轮沉降
+    var firstUnread = items[10];               // 11s，G1
+    var out = {
+      posMode: st().posMode,
+      atBottomAfterBoot: atBottom(),
+      bootFirstMid: (firstVisible() && firstVisible().n.dataset.mid) || null,
+      firstUnreadMid: firstUnread.mid,
+    };
+    var n0 = byMid(firstUnread.mid);
+    out.firstUnreadTop = n0
+      ? Math.round((n0.getBoundingClientRect().top - scNode().getBoundingClientRect().top) * 10) / 10
+      : null;
+    await window.__wcd.ctx(G1, items[0].mid);
+    await wait(600);
+    out.ctxMode = st().mode;
+    out.ctxBannerHidden = document.getElementById("context-banner").classList.contains("hidden");
+    document.getElementById("context-exit").click();
+    await wait(1400);
+    out.exitMode = st().mode;
+    out.exitBannerHidden = document.getElementById("context-banner").classList.contains("hidden");
+    out.exitAtBottom = atBottom();
+    out.exitGap = Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight);
+    var last = byMid(items[items.length - 1].mid);
+    if (last) {
+      var lr = last.getBoundingClientRect(), sr = scNode().getBoundingClientRect();
+      out.exitLastVisible = lr.bottom <= sr.bottom + 2 && lr.bottom >= sr.top;
+    } else out.exitLastVisible = false;
     return out;
   });
 

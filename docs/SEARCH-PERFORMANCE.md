@@ -67,6 +67,25 @@ FTS5 默认分词把一整串汉字当一个 token，「量子纠缠」搜不到
 - **合并视图**（多个 gid）规划器用 `SEARCH ... USING COVERING INDEX idx_msg_search`
   + 临时排序，但只在索引里做，不再回主表。
 
+## 高级筛选（类型 / 文件 / 域名 / 时段）
+
+常用筛选条件与索引如下。
+
+| 条件 | SQL 口径 | 索引 |
+| --- | --- | --- |
+| 内容类型 | `media_type` / `msg_type` 组合；13 号媒体再看 raw 的 `is_redenvelope` 区分红包/视频 | `idx_msg_gid_mtype_ctime`、`idx_msg_gid_stype_ctime` |
+| 具体成员 | `sender_id=?` | `idx_msg_gid_sender_ctime` |
+| 链接域名 | `link_host=?`（入库时触发器算好，小写、去 www.） | 部分索引 `idx_msg_link_host` |
+| 文件扩展名 | `media_type=5 AND lower(text) LIKE '%.pdf'` | 类型索引 |
+| 时段 | 东八区 `((created_at/1000+28800)%86400)/3600 IN (...)` | 随其他条件 |
+| 更多条件 | 引用/表情/@/表态/length(text) 等 `LIKE`/`length` 条件 | 无（匹配密集时很快） |
+
+类型、扩展名或域名命中较少时，查询可使用候选更少的索引。索引缺失时 `_q()` 会去掉索引提示。
+
+平台和域名筛选先使用 `idx_msg_link_host` 取候选，再按行号读取红包判定需要的数据。遇到红包时沿 `(created_at, id)` 继续补取，直到凑够一页或候选耗尽。域名与平台的下拉计数也会排除红包。
+
+`assistant` 与 `system` 分别按发送者和消息类型筛选。定向筛选可以使用相应索引。
+
 ## 复现方法
 
 ```bat

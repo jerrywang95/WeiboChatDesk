@@ -181,6 +181,8 @@ class ApplyAttitudeTest(unittest.TestCase):
         old = [{"name": "历史原文", "count": 1}]
         seed(p, att_raw={"attitude_info": {"attitudes": old}})
         conn = wdb.get_conn()
+        # 模拟真·旧库：旧库没有 idx_msg_attitude（索引依赖 attitude_data 列）
+        conn.execute("DROP INDEX IF EXISTS idx_msg_attitude")
         conn.execute("ALTER TABLE messages DROP COLUMN attitude_data")
         conn.commit()
         self.assertEqual(store.fetch_by_mids(GID, [MID])[0]["attitudes"], old)

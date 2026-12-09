@@ -83,6 +83,7 @@ EMOTIONS_CACHE = CACHE_DIR / "emotions.json"
 # [吃馕]、[好运连连] 这类短语不在表里，官方网页版同样只渲染成 [文字]（图其实在 CDN 上）。
 # 本地补一份「短语 → CDN 路径」的补充表，只在官方表缺失时追加，官方条目永远优先。
 EMOJI_EXTRA_FILE = Path(__file__).with_name("emoji_extra.json")
+EMOJI_CATEGORY_FILE = Path(__file__).with_name("emoji_categories.json")
 EMOJI_FACE_BASE = "https://face.t.sinajs.cn/t4/appstyle/expression/ext/normal"
 # 本地表情收藏：跟数据目录走（演示模式在 data/demo/favorites，正式模式在
 # data/favorites），不进 Git，也不与微博 APP 的收藏互通。
@@ -946,17 +947,61 @@ async def api_search(request):
     sender_id = _int(p, "sender_id")
     ts_from = _int(p, "from")
     ts_to = _int(p, "to")
-    if not q.strip() and not sender_id and not ts_from and not ts_to:
-        return JSONResponse({"items": []})
+    filters = _search_filters(p)
+    if "at_me" in (filters.get("flags") or []):
+        st = LIVE.snapshot() if LIVE else {}
+        own_name = (st.get("own_name") or "").strip()
+        own_uid = int(st.get("own_uid") or 0)
+        if not own_name and PIPELINE is not None:
+            try:
+                own_name = (PIPELINE.wdb.get_config("own_name", "") or "").strip()
+                own_uid = own_uid or int(PIPELINE.wdb.get_config("own_uid", "0") or 0)
+            except Exception:
+                pass
+        if not own_name:
+            return JSONResponse({"error": "还不知道你的昵称：实时连接建立后再试，或在设置里先发一条消息"},
+                                status_code=400)
+        filters["at_name"] = own_name
+        filters["own_uid"] = own_uid
+    if not q.strip() and not sender_id and not ts_from and not ts_to \
+            and not any(filters.values()):
+        return JSONResponse({"items": [], "took_ms": 0})
     limit = min(_int(p, "limit", 50) or 50, 200)
     order = (p.get("order") or "desc").lower()
     if order not in ("asc", "desc"):
         order = "desc"
     cursor_ts = _int(p, "cursor_ts")       # 继续翻页的游标（配合 cursor_id 处理同毫秒）
     cursor_id = _int(p, "cursor_id")
+    t0 = time.perf_counter()
     items = await run_in_threadpool(store.search, gid, q, sender_id, ts_from, ts_to,
-                                    limit, order, cursor_ts, cursor_id)
-    return JSONResponse({"items": items})
+                                    limit, order, cursor_ts, cursor_id,
+                                    filters=filters)
+    took_ms = int((time.perf_counter() - t0) * 1000)
+    return JSONResponse({"items": items, "took_ms": took_ms})
+
+
+def _search_filters(p) -> dict:
+    """解析搜索面板的高级筛选参数（未知值由 store 侧白名单丢弃）。"""
+    def csv(key):
+        return [x.strip() for x in (p.get(key) or "").split(",") if x.strip()]
+    return {
+        "kinds": csv("kinds"),
+        "flags": csv("flags"),
+        "ext": (p.get("ext") or "").strip(),
+        "domain": (p.get("domain") or "").strip(),
+        "platform": (p.get("platform") or "").strip(),
+        "hours": csv("hours"),
+        "exclude": (p.get("exclude") or "").split()[:5],
+    }
+
+
+async def api_search_facets(request):
+    """搜索面板下拉候选：文件扩展名 / 链接域名（带次数，30 分钟缓存）。"""
+    gids = _gids_param(request.query_params)
+    if not gids:
+        return JSONResponse({"error": "gid required"}, status_code=400)
+    data = await run_in_threadpool(store.search_facets, gids)
+    return JSONResponse(data)
 
 
 async def api_members(request):
@@ -1948,6 +1993,64 @@ async def api_fileinfo(request):
     return JSONResponse(info)
 
 
+# 群聊文件不可信：这些类型「打开」就等于执行/安装，必须另存后由用户自己处理。
+_BLOCKED_OPEN_EXTS = {
+    ".exe", ".bat", ".cmd", ".com", ".scr", ".pif", ".msi", ".msp",
+    ".ps1", ".psm1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh",
+    ".hta", ".lnk", ".reg", ".cpl", ".jar", ".inf", ".scf", ".url",
+}
+
+
+def _open_with_default_app(path: str) -> None:
+    """用系统默认程序打开本机文件（工具本身就是本机应用，服务与浏览器同机）。"""
+    if sys.platform.startswith("win"):
+        os.startfile(path)  # type: ignore[attr-defined]
+        return
+    if sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+        return
+    subprocess.Popen(["xdg-open", path])
+
+
+async def api_files_open(request):
+    """POST /api/files/open {url:"/media/<rel>?name=..."}
+
+    打开 media_root 下的本地文件，而不是让浏览器再下载一份副本（文件已经在
+    media 目录里，下载只会多复制一份到默认下载目录）。只接受本机同源请求，
+    且只允许 media_root 下的文件。
+    """
+    if not _gs_request_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    raw = str((body if isinstance(body, dict) else {}).get("url") or "").strip()
+    if not raw:
+        return JSONResponse({"error": "缺少文件地址"}, status_code=400)
+    rel = unquote(urlparse(raw).path or "")
+    if not rel.startswith("/media/"):
+        return JSONResponse({"error": "只能打开本地媒体文件"}, status_code=400)
+    root = Path(CFG["media_root"]).resolve()
+    try:
+        target = (root / rel[len("/media/"):]).resolve()
+        target.relative_to(root)
+    except Exception:
+        return JSONResponse({"error": "文件不在媒体目录中"}, status_code=404)
+    if not target.is_file():
+        return JSONResponse({"error": "文件不存在"}, status_code=404)
+    if target.suffix.lower() in _BLOCKED_OPEN_EXTS:
+        return JSONResponse(
+            {"error": "出于安全考虑，该类型文件不直接打开；请另存后自行处理"},
+            status_code=403)
+    try:
+        _open_with_default_app(str(target))
+    except Exception as e:
+        log.warning("open media file failed: %s", e)
+        return JSONResponse({"error": f"打开失败：{e}"}, status_code=500)
+    return JSONResponse({"ok": True})
+
+
 async def media_file(request):
     rel = request.path_params.get("path") or ""
     root = Path(CFG["media_root"]).resolve()
@@ -2565,6 +2668,7 @@ async def api_rtvideo(request):
 _EMOTIONS_LOCK = threading.Lock()
 _EMOTIONS_REFRESHING = False
 _EMOJI_EXTRA: dict[str, str] | None = None
+_EMOJI_CATEGORY: dict[str, tuple[str, bool]] | None = None
 
 
 def emoji_extra() -> dict[str, str]:
@@ -2588,18 +2692,56 @@ def emoji_extra() -> dict[str, str]:
     return _EMOJI_EXTRA
 
 
+def emoji_categories() -> dict[str, tuple[str, bool]]:
+    """本地兜底分类：短语 → (官方分类, 是否热门)。
+
+    旧版缓存只存了 p/u，升级后第一次请求仍能按这张表显示系列页签；
+    官方接口新鲜返回时直接带 c/hot，不依赖本文件。文件缺失时全部归到「其他」。
+    """
+    global _EMOJI_CATEGORY
+    if _EMOJI_CATEGORY is None:
+        out: dict[str, tuple[str, bool]] = {}
+        try:
+            raw = json.loads(EMOJI_CATEGORY_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for phrase, meta in raw.items():
+                    if isinstance(meta, list) and len(meta) >= 2:
+                        out[str(phrase)] = (str(meta[0] or ""), bool(meta[1]))
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log.warning("emoji_categories: %s", e)
+        _EMOJI_CATEGORY = out
+    return _EMOJI_CATEGORY
+
+
+def _normalize_emoji_item(it) -> dict | None:
+    """补齐 c（分类）/hot（热门）。不修改缓存里的原对象。"""
+    if not isinstance(it, dict):
+        return None
+    out = dict(it)
+    if "c" not in out:
+        cat, hot = emoji_categories().get(out.get("p"), ("", False))
+        out["c"] = cat
+        out["hot"] = bool(out.get("hot") or hot)
+    else:
+        out["c"] = str(out.get("c") or "")
+        out["hot"] = bool(out.get("hot"))
+    return out
+
+
 def with_emoji_extra(payload):
     """官方表情表 + 本地补充表（官方优先，绝不覆盖官方 URL）。"""
+    if not isinstance(payload, dict):
+        return payload
+    items = [_normalize_emoji_item(it) for it in (payload.get("items") or [])]
+    items = [it for it in items if it]
     extra = emoji_extra()
-    if not extra or not isinstance(payload, dict):
-        return payload
-    items = payload.get("items") or []
-    known = {it.get("p") for it in items if isinstance(it, dict)}
-    add = [{"p": p, "u": u} for p, u in extra.items() if p not in known]
-    if not add:
-        return payload
+    known = {it.get("p") for it in items}
+    add = [{"p": p, "u": u, "c": "其他", "hot": False}
+           for p, u in extra.items() if p not in known]
     out = dict(payload)
-    out["items"] = list(items) + add
+    out["items"] = items + add
     return out
 
 
@@ -2630,7 +2772,12 @@ def _fetch_emotions() -> dict:
             continue
         phrase, url = item.get("phrase"), item.get("url")
         if phrase and url:
-            out.append({"p": phrase, "u": url})
+            out.append({
+                "p": phrase,
+                "u": url,
+                "c": str(item.get("category") or ""),
+                "hot": bool(item.get("hot", item.get("is_hot"))),
+            })
     return {"items": out}
 
 
@@ -3009,6 +3156,7 @@ routes = [
     Route("/api/around", api_around),
     Route("/api/day", api_day),
     Route("/api/search", api_search),
+    Route("/api/search/facets", api_search_facets),
     Route("/api/members", api_members),
     Route("/api/group_members", api_group_members),
     Route("/api/stats", api_stats),
@@ -3046,6 +3194,7 @@ routes = [
     Route("/api/favorites/{fid}", api_favorites_delete, methods=["DELETE"]),
     Route("/api/explain", api_explain, methods=["POST"]),
     Route("/api/media", api_media_by_fid),
+    Route("/api/files/open", api_files_open, methods=["POST"]),
     Route("/media/{path:path}", media_file),
     WebSocketRoute("/ws", ws_endpoint),
     Mount("/assets", app=StaticFiles(directory=str(FRONTEND_DIR))),

@@ -151,10 +151,20 @@ class BackendJsonTest(unittest.TestCase):
         self.assertTrue(v["video"]["play"].startswith("/api/video?oid="))
         self.assertEqual(v["text"], "http://t.cn/A6vid")   # 原文不动
 
+        # media_type=13 是混合类型：没有 video 对象的（公众号文章等网页卡片）应归为 card
         link = self.enrich(media_type=13, text="分享",
                            url_objects=uo({"url_ori": "http://t.cn/A6x",
                                            "info": {"url_long": "http://weibo.cn/a?x=1#f"}}))
-        self.assertEqual(link["video"]["href"], "https://weibo.cn/a?x=1#f")
+        self.assertEqual(link["kind"], "card")
+        self.assertEqual(link["cards"][0]["url"], "https://weibo.cn/a?x=1#f")
+        article = self.enrich(media_type=13, text="http://t.cn/A6wx",
+                              url_objects=uo({"url_ori": "https://mp.weixin.qq.com/s/abc",
+                                              "object": {"object_type": "webpage",
+                                                         "object": {"object_type": "webpage",
+                                                                    "target_url": "https://mp.weixin.qq.com/s/abc",
+                                                                    "display_name": "一篇公众号文章"}}}))
+        self.assertEqual(article["kind"], "card")
+        self.assertEqual(article["cards"][0]["url"], "https://mp.weixin.qq.com/s/abc")
 
         txt = self.enrich(media_type=13, text="http://t.cn/A6txt?x=1#f")
         self.assertEqual(txt["video"]["href"], "https://t.cn/A6txt?x=1#f")

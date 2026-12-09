@@ -382,6 +382,13 @@ class LiveClient(threading.Thread):
                              "clientId": client_id, "subscription": f"/im/{own_uid}"}]))
 
         self._set(emit=False, own_uid=own_uid, own_name=own_name, client_id=client_id)
+        # 记到配置里：搜索面板的「与我相关 / @我」需要知道自己的昵称，
+        # 实时连接断开时也能用（否则只能等下次连上）。
+        try:
+            self.pipeline.wdb.set_config("own_uid", str(own_uid))
+            self.pipeline.wdb.set_config("own_name", str(own_name))
+        except Exception:
+            pass
 
         # 建立 connect 长连接
         ws.send(json.dumps([{"id": self._next_id(), "channel": "/meta/connect",

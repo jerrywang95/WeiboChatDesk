@@ -130,7 +130,7 @@ function yAsc(label, ms, mids) {
   const names = ["emptyColNew", "emptyColLate", "emptyAll", "asyncHeightTail",
                  "settleBound", "settleScrolling", "anchor", "systemAnchor", "foldAffectsOld",
                  "foldLateSummary", "summarySameTs", "tailAppendPerf", "emptySwitch",
-                 "lateBareGreet"];
+                 "lateBareGreet", "ctxExitToLatest"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -334,6 +334,25 @@ function yAsc(label, ms, mids) {
       }
       noOverlap("裸节点续条立即", d.overlapNow);
       noOverlap("裸节点续条沉降后", d.overlapSettled);
+    });
+
+    // ── 断言：合并上下文「回到最新」 ──────────────────────
+    check("ctxExitToLatest: 普通进入合并视图仍停在第一条未读", () => {
+      const d = R.ctxExitToLatest; assert(d, "用例未跑");
+      assert.strictEqual(d.posMode, "unread", `阅读位置不是第一条未读（${d.posMode}）`);
+      assert.strictEqual(d.atBottomAfterBoot, false, `普通进入合并视图贴底了（first=${d.bootFirstMid}）`);
+      assert(d.firstUnreadTop != null, "第一条未读不在 DOM 里");
+      assert(d.firstUnreadTop >= -24 && d.firstUnreadTop <= 120,
+        `第一条未读没有停在视口顶部（top=${d.firstUnreadTop}，首条=${d.bootFirstMid}）`);
+    });
+    check("ctxExitToLatest: 上下文「回到最新」必须贴底、不能跳回第一条未读", () => {
+      const d = R.ctxExitToLatest; assert(d, "用例未跑");
+      assert.strictEqual(d.ctxMode, "context", "没有进入上下文视图");
+      assert.strictEqual(d.ctxBannerHidden, false, "上下文提示条没出现");
+      assert.strictEqual(d.exitMode, "live", `退出上下文后 mode=${d.exitMode}`);
+      assert.strictEqual(d.exitAtBottom, true, `回到最新没贴底（gap=${d.exitGap}）`);
+      assert.strictEqual(d.exitLastVisible, true, "最后一条消息不在视口内");
+      assert.strictEqual(d.exitBannerHidden, true, "退出上下文后提示条还在");
     });
 
   } finally {

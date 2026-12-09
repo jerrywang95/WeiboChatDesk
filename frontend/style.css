@@ -217,6 +217,19 @@ button { font-family: inherit; }
   content: ""; width: 6px; height: 6px; border-radius: 50%;
   background: var(--accent); margin-left: auto;
 }
+/* 阅读位置（切群落点）选项 */
+.rp-list { display: flex; flex-direction: column; gap: 8px; }
+.rp-row {
+  display: flex; gap: 10px; align-items: flex-start;
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--bg-elev); cursor: pointer;
+}
+.rp-row:hover { border-color: var(--border-strong); }
+.rp-row.sel { border-color: var(--accent); background: var(--accent-soft); }
+.rp-row input { margin: 3px 0 0; accent-color: var(--accent); flex: 0 0 auto; }
+.rp-main { min-width: 0; }
+.rp-title { display: block; font-size: 13.5px; font-weight: 600; color: var(--text); }
+.rp-desc { display: block; margin-top: 2px; font-size: 12px; line-height: 1.55; color: var(--text-3); }
 .live-badge {
   display: flex; align-items: center; gap: 8px;
   font-size: 12.3px; color: var(--text-2); cursor: pointer;
@@ -441,6 +454,26 @@ button { font-family: inherit; }
 .m-text a { color: #1e7fd6; text-decoration: none; }
 [data-theme="dark"] .m-text a { color: #6cb2ff; }
 .m-text a:hover { text-decoration: underline; }
+/* 正文里的品牌链接标签：把裸 t.cn 短链换成「哔哩哔哩 / 小红书」色标
+   （观感对齐卡片徽标 .c-badge：浅色底 + 品牌色文字） */
+.lnk-chip {
+  display: inline-block; vertical-align: 1px;
+  font-size: 11.5px; line-height: 1.7; padding: 0 7px; border-radius: 6px;
+  text-decoration: none; white-space: nowrap;
+}
+.m-text .lnk-chip, .m-text a.lnk-chip { text-decoration: none; }
+.m-text a.lnk-chip:hover { text-decoration: none; filter: brightness(.95); }
+.lnk-chip.bili { background: rgba(251, 114, 153, .16); color: #d0447a; }
+[data-theme="dark"] .lnk-chip.bili { background: rgba(251, 114, 153, .22); color: #ff8fb2; }
+.lnk-chip.xhs { background: rgba(255, 36, 66, .11); color: #d92a40; }
+[data-theme="dark"] .lnk-chip.xhs { background: rgba(255, 36, 66, .20); color: #ff7285; }
+.lnk-chip.zhihu { background: rgba(0, 132, 255, .10); color: #0b6fd0; }
+[data-theme="dark"] .lnk-chip.zhihu { background: rgba(0, 132, 255, .20); color: #6cb6ff; }
+.lnk-chip.twt { background: rgba(15, 20, 25, .07); color: #24292f; }
+[data-theme="dark"] .lnk-chip.twt { background: rgba(255, 255, 255, .16); color: #e7e9ea; }
+.lnk-chip.yt { background: rgba(255, 0, 0, .09); color: #c00; }
+[data-theme="dark"] .lnk-chip.yt { background: rgba(255, 0, 0, .20); color: #ff6b6b; }
+.msg.owner .m-text a.lnk-chip { background: rgba(255, 255, 255, .24); color: #fff; }
 .m-text .mention { color: var(--accent); font-weight: 500; cursor: pointer; }
 .m-text .emoji { height: 21px; width: 21px; vertical-align: -5px; margin: 0 1px; }
 .m-text .emoji-lg { height: 42px; width: 42px; vertical-align: -8px; }
@@ -599,6 +632,17 @@ button { font-family: inherit; }
 [data-theme="dark"] .m-card .c-badge.wb { background: rgba(255, 105, 97, .15); color: #ff7a70; }
 .m-card .c-badge.wx { background: rgba(7, 193, 96, .12); color: #0a9e55; }
 [data-theme="dark"] .m-card .c-badge.wx { background: rgba(7, 193, 96, .18); color: #4fd18b; }
+/* 品牌平台徽标：B 站粉 / 小红书红（标签文字用品牌色，底色同色系浅色调） */
+.m-card .c-badge.bili { background: rgba(251, 114, 153, .16); color: #d0447a; }
+[data-theme="dark"] .m-card .c-badge.bili { background: rgba(251, 114, 153, .22); color: #ff8fb2; }
+.m-card .c-badge.xhs { background: rgba(255, 36, 66, .11); color: #d92a40; }
+[data-theme="dark"] .m-card .c-badge.xhs { background: rgba(255, 36, 66, .20); color: #ff7285; }
+.m-card .c-badge.zhihu { background: rgba(0, 132, 255, .10); color: #0b6fd0; }
+[data-theme="dark"] .m-card .c-badge.zhihu { background: rgba(0, 132, 255, .20); color: #6cb6ff; }
+.m-card .c-badge.twt { background: rgba(15, 20, 25, .07); color: #24292f; }
+[data-theme="dark"] .m-card .c-badge.twt { background: rgba(255, 255, 255, .16); color: #e7e9ea; }
+.m-card .c-badge.yt { background: rgba(255, 0, 0, .09); color: #c00; }
+[data-theme="dark"] .m-card .c-badge.yt { background: rgba(255, 0, 0, .20); color: #ff6b6b; }
 .m-card .c-byline { font-size: 12.5px; font-weight: 600; color: var(--text-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 博文发布时间：钉在顶行右侧，浅灰小字，不参与作者名的省略 */
@@ -613,6 +657,12 @@ button { font-family: inherit; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 带配图的卡片放宽宽度，让缩略图在宽屏上尽量排满一行（9/12 图单行） */
 .m-card.has-pics { max-width: min(100%, 840px); }
+/* 搜索结果里的链接卡片：沿用聊天卡片的 .m-card 样式，按结果栏宽度收窄 */
+.result-item .m-card { max-width: 100%; margin-top: 7px; padding: 8px 10px; gap: 10px; }
+.result-item .m-card .c-title { font-size: 13px; -webkit-line-clamp: 2; }
+.result-item .m-card .c-desc { font-size: 12px; -webkit-line-clamp: 2; }
+.result-item .m-card .c-pic { width: 56px; height: 56px; flex: 0 0 56px; }
+
 /* 消息表态 chips（开关 #btn-attitude） */
 .m-atts { display: none; flex-wrap: wrap; gap: 5px; margin-top: 5px; align-items: center; }
 #msg-list.show-attitude .m-atts { display: flex; }
@@ -1022,7 +1072,7 @@ button { font-family: inherit; }
   user-select: none;
 }
 .m-quote-btn .mq-ico, .m-recall-btn .mq-ico { font-size: 12px; line-height: 1; }
-.m-quote-btn:hover { color: var(--accent); border-color: var(--accent); }
+.m-quote-btn:hover, .m-att-btn:hover { color: var(--accent); border-color: var(--accent); }
 .m-recall-btn:hover { color: #c0504d; border-color: #c0504d; }
 .m-recall-btn:disabled { opacity: .55; cursor: default; }
 /* 分享挑选模式下点消息是「勾选」，发送不可用时也没有操作入口 */
@@ -1155,11 +1205,21 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 /* ============ 右栏面板 ============ */
 
 #panel {
-  width: 340px; flex: 0 0 340px;
+  width: var(--panel-w, 340px); flex: 0 0 var(--panel-w, 340px);
   background: var(--bg-elev);
   border-left: 1px solid var(--border);
   display: flex; flex-direction: column; min-width: 0;
+  position: relative;
 }
+#panel-resizer {
+  position: absolute; left: -3px; top: 0; bottom: 0; width: 7px;
+  cursor: col-resize; z-index: 30; touch-action: none;
+}
+#panel-resizer::after {
+  content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 1px;
+  background: transparent; transition: background .12s;
+}
+#panel-resizer:hover::after, #panel-resizer.dragging::after { background: var(--accent); }
 .panel-head {
   display: flex; align-items: center; justify-content: space-between;
   padding: 16px 16px 10px; font-weight: 650; font-size: 14px;
@@ -1227,6 +1287,73 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 }
 .primary-btn:hover { filter: brightness(1.05); }
 .primary-btn:disabled { opacity: .6; cursor: default; }
+
+/* ── 搜索高级筛选 ─────────────────────────────────────── */
+.s-filters { margin: 2px 0 10px; }
+.s-cap {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11px; color: var(--text-3); margin: 0 0 5px;
+}
+.s-cap-hint { color: var(--text-3); opacity: .7; font-size: 10.5px; }
+.s-hint-line { font-size: 10.5px; color: var(--text-3); margin: -4px 2px 8px; }
+.s-quick { display: flex; align-items: center; gap: 5px; margin-bottom: 8px; flex-wrap: wrap; }
+.s-quick .s-cap { margin: 0 2px 0 0; }
+.s-mini {
+  border: 1px solid var(--border); background: var(--bg); color: var(--text-2);
+  border-radius: 999px; padding: 2px 8px; font-size: 11.5px; cursor: pointer;
+  font-family: inherit;
+}
+.s-mini:hover { background: var(--hover); }
+.s-mini.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.s-sec { margin-bottom: 8px; }
+.s-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.s-chip {
+  border: 1px solid var(--border); background: var(--bg); color: var(--text-2);
+  border-radius: 999px; padding: 3px 9px; font-size: 12px; line-height: 1.35;
+  cursor: pointer; font-family: inherit; transition: background .1s, border-color .1s;
+}
+.s-chip:hover { background: var(--hover); }
+.s-chip.on {
+  border-color: var(--accent); color: var(--accent);
+  background: var(--accent-soft); font-weight: 600;
+}
+.s-more-head { display: flex; align-items: center; gap: 8px; margin: 6px 0 0; }
+.s-more-btn {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 5px;
+  height: 28px; border: 1px dashed var(--border); border-radius: 8px;
+  background: transparent; color: var(--text-2); font-size: 12px;
+  cursor: pointer; font-family: inherit;
+}
+.s-more-btn:hover { background: var(--hover); }
+.s-caret { font-size: 10px; color: var(--text-3); transition: transform .15s; }
+.s-more-btn.open .s-caret { transform: rotate(180deg); }
+.s-badge {
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+  background: var(--accent); color: #fff; font-size: 10px; line-height: 16px;
+  text-align: center; font-weight: 600;
+}
+.s-badge.hidden { display: none; }
+.s-clear {
+  border: 0; background: transparent; color: var(--text-3);
+  font-size: 11.5px; cursor: pointer; font-family: inherit; padding: 2px 4px;
+}
+.s-clear:hover { color: var(--accent); }
+.s-more { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.s-selects { display: flex; gap: 6px; }
+.s-select { flex: 1; min-width: 0; font-size: 11px; color: var(--text-3); }
+.s-select span { display: block; margin-bottom: 3px; }
+.s-select select {
+  width: 100%; height: 30px; padding: 0 6px; font-size: 12px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg); color: var(--text); font-family: inherit; outline: none;
+}
+.s-select select:focus { border-color: var(--accent); }
+.r-kind {
+  display: inline-block; margin-right: 5px; padding: 0 5px; border-radius: 4px;
+  background: var(--hover-strong); color: var(--text-2); font-size: 10.5px;
+  line-height: 15px; vertical-align: 1px;
+}
+
 
 .search-meta { font-size: 12px; color: var(--text-3); margin: 10px 2px 6px; }
 .results { display: flex; flex-direction: column; gap: 2px; }
@@ -1311,10 +1438,13 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 /* 灯箱缩放：transform 由 JS 驱动（见 lbz*），只在按钮/双击时加过渡 */
 #lightbox-img {
   transform-origin: center center;
-  will-change: transform;
   user-select: none; -webkit-user-drag: none;
   touch-action: none;
 }
+/* will-change 不能常驻：挂上它 Chromium 会把位图按“适应窗口”时的尺寸栅格化，之后放大
+   只是把那张小位图拉伸 —— 一张 2000×4720 的长图在 159px 的布局盒上放大 12.6 倍，
+   100% 也是糊的。只在动画/手势期间挂（lb-wc），停下就摘掉，浏览器会按当前缩放重新栅格化。 */
+#lightbox-img.lb-wc { will-change: transform; }
 #lightbox-img.lb-anim { transition: transform .18s cubic-bezier(.2, .7, .3, 1); }
 /* 抓取光标为什么自绘：`grab/grabbing` 在 Windows 光标方案里没有对应形状，Chromium 用的是内置
    黑色手型位图（白描边），放在深色灯箱上又黑又突兀，和系统里那只白色 `pointer`（链接手）也对不上。
@@ -1920,15 +2050,25 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 }
 .cp-emoji-panel.hidden { display: none; }
 .cp-emoji-foot {
-  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  flex: 0 0 auto; display: flex; align-items: flex-start; gap: 8px;
+  flex-wrap: wrap;
   padding: 6px 8px 7px; border-top: 1px solid var(--border);
   order: 2;                    /* DOM 在面板前，视觉放最下面 */
 }
 .cp-emoji-grid, .cp-fav-pane { order: 1; }
-.cp-emoji-tabs { display: flex; gap: 2px; flex: 1 1 auto; }
+.cp-emoji-tabs {
+  display: flex; gap: 2px; flex: 1 1 100%; min-width: 0;
+  flex-wrap: wrap; align-content: flex-start;
+  max-height: 58px; overflow-y: auto;   /* 系列多时两行，超出的滚动 */
+}
 .cp-emoji-tab {
-  padding: 4px 10px; border: 0; border-radius: 7px; background: transparent;
-  color: var(--text-3); font: inherit; font-size: 12.5px; cursor: pointer;
+  padding: 3px 8px; border: 0; border-radius: 7px; background: transparent;
+  color: var(--text-3); font: inherit; font-size: 12px; cursor: pointer;
+  white-space: nowrap;
+}
+.cp-emoji-empty {
+  grid-column: 1 / -1; padding: 10px 8px; text-align: center;
+  color: var(--text-3); font-size: 12px;
 }
 .cp-emoji-tab:hover { background: var(--hover); color: var(--text); }
 .cp-emoji-tab.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
@@ -1988,13 +2128,15 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 
 /* 从剪贴板粘贴的确认对话框（只有 Ctrl+V 才弹；文件选择器/拖拽直接发） */
 .cp-confirm-dialog {
-  width: min(430px, calc(100vw - 32px));
+  width: min(760px, calc(100vw - 40px));
+  max-width: none;
+  max-height: 90vh;
   padding: 0; border: 1px solid var(--border); border-radius: 12px;
   background: var(--bg-elev); color: var(--text);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
 }
 .cp-confirm-dialog::backdrop { background: rgba(0, 0, 0, 0.38); }
-.cpc-box { display: flex; flex-direction: column; }
+.cpc-box { display: flex; flex-direction: column; max-height: 90vh; min-height: 0; }
 .cpc-head {
   display: flex; align-items: center; gap: 8px;
   padding: 12px 14px; border-bottom: 1px solid var(--border);
@@ -2011,17 +2153,30 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 }
 .cpc-x:hover { background: var(--hover); color: var(--text); }
 .cpc-list {
-  max-height: 240px; overflow: auto; padding: 8px 12px;
-  display: flex; flex-direction: column; gap: 6px;
+  flex: 1 1 auto; min-height: 0;
+  max-height: 62vh; overflow: auto; padding: 10px 12px;
+  display: flex; flex-direction: column; gap: 8px;
 }
 .cpc-item {
-  display: flex; align-items: center; gap: 9px;
+  display: flex; align-items: center; gap: 9px; min-width: 0;
   padding: 6px 8px; border-radius: 8px; background: var(--quote-bg);
 }
-.cpc-item img {
-  width: 38px; height: 38px; flex: none; object-fit: cover;
-  border-radius: 6px; background: var(--bg);
+/* 图片项：一行变成“大图 + 文件名/大小”，粘贴截图后能直接看清内容 */
+.cpc-item.is-img { flex-direction: column; align-items: stretch; gap: 7px; padding: 8px; }
+.cpc-item.is-img img {
+  display: block; width: auto; height: auto; max-width: 100%; max-height: 58vh;
+  margin: 0 auto; border-radius: 8px; background: var(--bg);
+  object-fit: contain; cursor: zoom-in;
+  -webkit-user-drag: none; user-select: none;
 }
+/* 点一下切 1:1（原图像素），列表滚动查看细节；再点回适应宽度 */
+.cpc-item.is-img img.nat { max-width: none; max-height: none; cursor: zoom-out; }
+.cpc-meta { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1 1 auto; }
+/* 多张图：两列网格，每张固定高度，省得竖着翻很久 */
+.cpc-list.multi { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+.cpc-list.multi .cpc-item.is-img img { width: 100%; height: 24vh; margin: 0; object-fit: contain; }
+.cpc-list.multi .cpc-item.is-img img.nat { width: auto; height: auto; }
+.cpc-list.multi .cpc-item:not(.is-img) { grid-column: 1 / -1; }
 .cpc-ico {
   width: 38px; height: 38px; flex: none; display: flex; align-items: center;
   justify-content: center; font-size: 18px; border-radius: 6px; background: var(--bg);

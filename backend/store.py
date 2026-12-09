@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote as _urlquote
+from urllib.parse import quote as _urlquote, urlparse
 
 from . import settings
 from .quoting import parse_message_text
@@ -36,11 +36,20 @@ _B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 # ── 连接 ─────────────────────────────────────────────────────
 
 
+def _regexp(pattern: str, value) -> int:
+    """SQLite REGEXP 实现（仅用于「与我相关」的完整 @昵称边界）。"""
+    try:
+        return 1 if re.search(pattern, value or "") else 0
+    except re.error:
+        return 0
+
+
 def connect_ro() -> sqlite3.Connection:
     cfg = settings.get()
     path = Path(cfg["db_path"]).as_posix()
     conn = sqlite3.connect(f"file:{_urlquote(path)}?mode=ro", uri=True, timeout=20)
     conn.row_factory = sqlite3.Row
+    conn.create_function("regexp", 2, _regexp, deterministic=True)
     return conn
 
 
@@ -140,6 +149,30 @@ def _avatar_from_raw(raw_json: str) -> str:
         elif isinstance(cur, list):
             stack.extend(x for x in cur if isinstance(x, (dict, list)))
     return ""
+
+
+def _object_types(url_objects: str) -> set:
+    """收集 url_objects 里出现过的 object_type（video/webpage/…）。
+
+    media_type=13 是混合类型：视频和网页卡片共用，只能看对象类型区分。
+    """
+    types = set()
+
+    def walk(x, depth=0):
+        if depth > 8:
+            return
+        if isinstance(x, dict):
+            v = x.get("object_type")
+            if isinstance(v, str):
+                types.add(v)
+            for vv in x.values():
+                walk(vv, depth + 1)
+        elif isinstance(x, list):
+            for vv in x:
+                walk(vv, depth + 1)
+
+    walk(_jload(url_objects, []) or [])
+    return types
 
 
 def _clean_avatar_url(u: str) -> str:
@@ -676,18 +709,40 @@ def _clean_post_text(s) -> str:
     return "\n".join(line.strip() for line in t.splitlines()).strip()
 
 
+def _flag_one(value) -> bool:
+    """红包标记归一化：兼容数字 1、字符串 "1"/"true"、布尔 true。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return int(value) == 1
+    return str(value or "").strip().lower() in ("1", "true", "yes")
+
+
 def _is_redenvelope(raw_json) -> bool:
-    """media_type=13 的消息可能是红包（raw 带 is_redenvelope=1，兼容两种 raw 格式）。"""
+    """media_type=13 的消息可能是红包（raw 带 is_redenvelope=1，兼容两种 raw 格式）。
+
+    这是聊天渲染的权威判定：紧凑 JSON、info/data 嵌套、字符串和布尔值都算。
+    SQL 搜索/下拉计数不能再只匹配固定格式的 `"is_redenvelope": 1`。
+    """
     try:
         r = _jload(raw_json or "", {})
         if not isinstance(r, dict):
             return False
         for holder in (r, r.get("info"), r.get("data")):
-            if isinstance(holder, dict) and int(holder.get("is_redenvelope") or 0) == 1:
+            if isinstance(holder, dict) and _flag_one(holder.get("is_redenvelope")):
                 return True
     except Exception:
         pass
     return False
+
+
+def _is_redpacket(media_type, raw_json) -> bool:
+    """与 enrich_row 一致：媒体类型 16 一律是红包；13 型再看 raw 标记。"""
+    try:
+        mt = int(media_type or 0)
+    except (TypeError, ValueError):
+        mt = 0
+    return mt == 16 or (mt == 13 and _is_redenvelope(raw_json))
 
 
 def _raw_find(obj, key, depth=0):
@@ -1008,7 +1063,32 @@ def _cards_from_url_objects(uo_json: str) -> list[dict]:
         title = title or desc or ""
         cards.append({"url": url, "title": title[:200], "desc": desc[:300], "pic": pic,
                       "kind": "web"})
+    for c in cards:
+        # 平台 key（bilibili/xiaohongshu/…）：前端据此把「哔哩哔哩」「小红书」这类
+        # 换成品牌色徽标，而不是显示裸域名。空串表示普通外链。
+        c["platform"] = platform_key(_host_of(c.get("url") or ""))
     return [c for c in cards if c["url"] or c["title"]]
+
+
+def _links_from_url_objects(uo_json: str) -> list[dict]:
+    """url_objects → 正文里的链接清单 [{u: 原文链接, l: 展开长链, p: 平台 key}]。
+
+    消息正文里是 `http://t.cn/xxx` 短链，看不出是哪个平台；展开后的域名才是
+    b23.tv / xhslink.com 这类可判断的 host。只收能认出平台的，前端据此把裸链接
+    换成品牌色标签（B 站 / 小红书）。
+    """
+    out = []
+    for obj in _jload(uo_json, []) or []:
+        if not isinstance(obj, dict):
+            continue
+        info = obj.get("info") if isinstance(obj.get("info"), dict) else {}
+        u = str(obj.get("url_ori") or info.get("url_short") or "").strip()
+        l = str(info.get("url_long") or "").strip()
+        plat = platform_key(_host_of(l)) or platform_key(_host_of(u))
+        if not plat or not (u or l):
+            continue
+        out.append({"u": u, "l": l, "p": plat})
+    return out
 
 
 def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
@@ -1042,11 +1122,18 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
         "images": [],
         "file": None,
         "cards": [],
+        "links": [],
         "video": None,
         "recall_mids": [],
         "recall_by": d.get("recall_by") or "",
         "system_text": "",
     }
+
+    # 正文里的链接 → 平台（B 站 / 小红书等）：前端把裸 t.cn 短链换成品牌色标签
+    try:
+        out["links"] = _links_from_url_objects(d.get("url_objects") or "")
+    except Exception:
+        out["links"] = []
 
     try:
         avatar = _clean_avatar_url(_avatar_from_raw(d.get("raw_json") or ""))
@@ -1181,6 +1268,14 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
         elif mtype in (10, 13):
             if mtype == 13 and _is_redenvelope(d.get("raw_json")):
                 out["kind"] = "redpacket"  # media_type=13 也可能是红包（is_redenvelope=1）
+            elif mtype == 13 and "video" not in _object_types(d.get("url_objects") or "[]") \
+                    and (d.get("url_objects") or "").strip() not in ("", "[]", "{}"):
+                # media_type=13 是「分享卡片」混合类型：公众号文章等网页卡片也走这里。
+                # 一律当视频的话，公众号文章会混进「视频」筛选（用户报过）。
+                out["kind"] = "card"
+                out["cards"] = _cards_from_url_objects(d.get("url_objects") or "[]")
+                if not out["cards"] and pic_urls:
+                    out["images"] = pic_urls[:1]
             else:
                 out["kind"] = "video"
                 out["video"] = _video_payload(d)
@@ -1487,22 +1582,141 @@ def by_mids(mids: list) -> list[dict]:
     return out
 
 
+# ── 高级筛选口径 ────────────────────────────────────────────
+# 必须与 enrich_row 的 kind 判定一致，否则「筛图片」会出现视频、筛红包混进视频。
+# 红包的两种存法：media_type=16 直接是红包；media_type=13 要再看 raw 的
+# is_redenvelope。平台/域名分页和 facets 的权威判定是 Python `_is_redpacket`
+# （兼容紧凑 JSON、info/data 嵌套、字符串和布尔值）；下面这个 LIKE 只留给类型
+# 筛选做 SQL 快速预筛，不能用来判断平台/域名候选。
+_RP_RAW = '%"is_redenvelope": 1%'
+_RP_SQL = f"(media_type IN (13,16) AND (media_type=16 OR raw_json LIKE '{_RP_RAW}'))"
+KIND_SQL = {
+    "text":      f"(media_type=0 AND msg_type=321 AND sender_id NOT IN ({_SYS_SENDER_SQL}))",
+    "image":     "(media_type=1)",
+    "video":     f"(media_type IN (10,13) AND (media_type=10 OR url_objects LIKE '%\"object_type\": \"video\"%' OR TRIM(url_objects) IN ('','[]','{{}}')) AND raw_json NOT LIKE '{_RP_RAW}')",
+    "voice":     "(media_type=4)",
+    "file":      "(media_type=5)",
+    "link":      f"(media_type IN (11,13,14) AND (media_type IN (11,14) OR (url_objects NOT LIKE '%\"object_type\": \"video\"%' AND TRIM(url_objects) NOT IN ('','[]','{{}}') AND raw_json NOT LIKE '{_RP_RAW}')) AND msg_type=321)",
+    "mini":      "(media_type=15)",
+    "emoji":     "(media_type=9)",
+    "redpacket": f"(media_type IN (13,16) AND (media_type=16 OR raw_json LIKE '{_RP_RAW}'))",
+    "weibo":     "(msg_type=100)",
+    "recall":    "(msg_type IN (331,344))",
+    "system":    "(msg_type IN (320,322,323,324,325,327,333,335,337,421,429,499))",
+    "assistant": f"(sender_id IN ({_SYS_SENDER_SQL}))",
+}
+
+# 「更多条件」：可叠加（AND）。引用的存储格式是「被引用」+ 一行 - - - 分隔；
+# 表情 token 形如 [/ee8c92.png]；表态是官方点赞/态度数据。
+FLAG_SQL = {
+    "quote":    "(text LIKE '%「%' AND (text LIKE '%- - -%' OR text LIKE '%---%'))",
+    "mention":  "(text LIKE '%@%')",
+    "link":     "(url_objects NOT IN ('','[]','{}') OR text LIKE '%http%')",
+    "emoji":    "(text LIKE '%[/ee%')",
+    "attitude": ("((attitude_data LIKE '%_wcd_live_attitude%'"
+                 " AND attitude_data NOT LIKE '%\"attitudes\": []%')"
+                 " OR (attitude_data NOT LIKE '%_wcd_live_attitude%'"
+                 " AND (attitude_data NOT IN ('','{}')"
+                 " OR raw_json LIKE '%\"attitudes\": [{%')))"),
+    "long":     "(length(text) >= 100)",
+    "media":    "(fid != '')",
+}
+
+# 时段筛选（东八区本地小时）
+HOUR_TOKENS = {
+    "night": tuple(range(0, 6)),       # 凌晨 00-06
+    "morning": tuple(range(6, 12)),    # 上午 06-12
+    "afternoon": tuple(range(12, 18)),  # 下午 12-18
+    "evening": tuple(range(18, 24)),   # 晚上 18-24
+}
+
+
+_MEDIA_KINDS = {"image", "video", "voice", "file", "link", "mini", "emoji", "redpacket"}
+_STYPE_KINDS = {"weibo", "recall", "system", "assistant"}
+
+
+def _search_hint(q: str, filters: dict | None, sender_id: int | None = None) -> str:
+    """选索引提示：让每个组合都走「候选最少」的那个索引。
+
+    历史上这里只看 q：有关键词就钉搜索覆盖索引。但 q + 稀有类型（视频/文件）会让
+    搜索索引可能要扫描大量行才能凑齐一页。这里按候选规模估算：
+    平台 / 类型 / 扩展名 / 表态各自有更小的索引时，先走小索引再逐行比 q
+    没有较小的候选集时使用搜索覆盖索引。
+    """
+    f = filters or {}
+    kinds = set(f.get("kinds") or [])
+    flags = set(f.get("flags") or [])
+    platform = (f.get("platform") or "").strip().lower()
+    domain = (f.get("domain") or "").strip().lower()
+    ext = (f.get("ext") or "").strip().lower().lstrip(".")
+    cands: list[tuple[int, str]] = []
+
+    def add_kind_hint(k: str):
+        if k in _KIND_COVER:
+            cands.append((KIND_EST.get(k, 50000), _KIND_COVER[k]))
+        elif k in ("image", "video", "voice", "file", "link", "mini", "emoji", "redpacket"):
+            cands.append((KIND_EST.get(k, 50000), "idx_msg_gid_mtype_ctime"))
+        elif k in ("weibo", "recall", "system"):
+            cands.append((KIND_EST.get(k, 5000), "idx_msg_gid_stype_ctime"))
+        elif k == "assistant":
+            cands.append((KIND_EST[k], "idx_msg_gid_sender_ctime"))
+
+    if q:
+        if platform in PLATFORMS:
+            cands.append((PLATFORM_EST.get(platform, 5000), "idx_msg_link_host"))
+        if domain:
+            cands.append((3000, "idx_msg_link_host"))
+        if len(kinds) == 1:
+            add_kind_hint(next(iter(kinds)))
+        if ext:
+            cands.append((KIND_EST["file"], "idx_msg_gid_mtype_ctime"))
+        if "attitude" in flags:
+            cands.append((6606, "idx_msg_attitude"))
+        if cands:
+            cands.sort()
+            return " INDEXED BY " + cands[0][1]
+        return f" INDEXED BY {SEARCH_INDEX}"
+
+    # 无关键词：优先让低命中条件走类型/平台索引；高频条件仍用时间索引（扫几十行就够）
+    if platform in PLATFORMS or domain:
+        return " INDEXED BY idx_msg_link_host"
+    if len(kinds) == 1:
+        k = next(iter(kinds))
+        # 单类型 + 另一个低命中条件（例如 图片+含引用）：类型索引先把候选压到几万行
+        if flags and k in _KIND_COVER:
+            return " INDEXED BY " + _KIND_COVER[k]
+        if flags and k in ("image", "video", "voice", "file", "link", "mini", "emoji", "redpacket"):
+            return " INDEXED BY idx_msg_gid_mtype_ctime"
+        if flags and k in ("weibo", "recall", "system"):
+            return " INDEXED BY idx_msg_gid_stype_ctime"
+    if "attitude" in flags and not kinds:
+        return " INDEXED BY idx_msg_attitude"
+    if kinds == {"assistant"} or (sender_id and not kinds):
+        return " INDEXED BY idx_msg_gid_sender_ctime"
+    if kinds and kinds <= {"system", "recall"}:
+        return " INDEXED BY idx_msg_gid_stype_ctime"
+    # 视频/红包的判定含 raw_json LIKE，时间索引无法提前停
+    if len(kinds) == 1 and kinds <= {"video", "redpacket"}:
+        return " INDEXED BY idx_msg_gid_mtype_ctime"
+    return ""
+
+
 def _search_sql(gid: int | None, q: str, sender_id: int | None = None,
                 ts_from: int | None = None, ts_to: int | None = None,
                 limit: int = 50, order: str = "desc",
-                cursor_ts: int | None = None, cursor_id: int | None = None):
+                cursor_ts: int | None = None, cursor_id: int | None = None,
+                filters: dict | None = None):
     """构造搜索 SQL（独立出来便于用 EXPLAIN QUERY PLAN 测量真实查询）。"""
     q = (q or "").strip()
     asc = str(order or "desc").lower() == "asc"
     # 有关键词时钉住覆盖索引：LIKE 仍要逐行比，但只在 (gid, created_at, id, text)
     # 索引里比，不读主表；排序也顺着索引走（索引不存在时 _q 会自动去掉提示）。
-    hint = f" INDEXED BY {SEARCH_INDEX}" if q else ""
+    hint = _search_hint(q, filters, sender_id)
     sql = f"SELECT id FROM messages{hint} WHERE 1=1"
     params: list = []
     if q:
-        esc = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         sql += " AND text LIKE ? ESCAPE '\\'"
-        params.append(f"%{esc}%")
+        params.append(f"%{_like_esc(q)}%")
     if gid:
         gsql, gparam = _gids_clause(gid)
         sql += f" AND {gsql}"
@@ -1516,11 +1730,60 @@ def _search_sql(gid: int | None, q: str, sender_id: int | None = None,
     if ts_to:
         sql += " AND created_at<?"
         params.append(int(ts_to))
+    f = filters or {}
+    kinds = [k for k in (f.get("kinds") or []) if k in KIND_SQL]
+    if kinds:
+        sql += " AND (" + " OR ".join(KIND_SQL[k] for k in kinds) + ")"
+    for fl in (f.get("flags") or []):
+        if fl == "at_me":
+            nm = (f.get("at_name") or "").strip()
+            if nm:
+                # 完整提及：@测试员 不能命中 @测试员二号；句末、空格、标点都算边界。
+                # 中文昵称里的 \w 在 Python re 里包含汉字，正好用来挡“二号”这种后缀。
+                pat = (r"(?<![0-9A-Za-z_])" + re.escape("@" + nm) + r"(?!\w)")
+                sql += " AND text REGEXP ?"
+                params.append(pat)
+                own = int(f.get("own_uid") or 0)
+                if own:                      # 「@我」不含自己发的消息
+                    sql += " AND sender_id != ?"
+                    params.append(own)
+            continue
+        cond = FLAG_SQL.get(fl)
+        if cond:
+            sql += " AND " + cond
+    ext = (f.get("ext") or "").strip().lower().lstrip(".")
+    if ext:
+        sql += " AND media_type=5 AND lower(text) LIKE ? ESCAPE '\\'"
+        params.append("%." + _like_esc(ext))
+    domain = (f.get("domain") or "").strip().lower()
+    platform = (f.get("platform") or "").strip().lower()
+    if platform in PLATFORMS:
+        pcond, pparams = _platform_clause(platform)
+        sql += " AND " + pcond
+        params.extend(pparams)
+    if domain:
+        if domain.startswith("www."):
+            domain = domain[4:]
+        sql += " AND link_host != '' AND link_host=?"
+        params.append(domain)
+    hours = sorted({h for tok in (f.get("hours") or [])
+                    for h in HOUR_TOKENS.get(tok, ())})
+    if hours:
+        marks = ",".join("?" * len(hours))
+        sql += (" AND CAST(((created_at/1000 + 28800) % 86400) / 3600 AS INTEGER)"
+                f" IN ({marks})")
+        params.extend(hours)
+    for word in (f.get("exclude") or [])[:5]:
+        sql += " AND text NOT LIKE ? ESCAPE '\\'"
+        params.append("%" + _like_esc(word) + "%")
     if cursor_ts:
         if cursor_id:
             op = ">" if asc else "<"
-            sql += f" AND (created_at {op} ? OR (created_at = ? AND id {op} ?))"
-            params.extend([int(cursor_ts), int(cursor_ts), int(cursor_id)])
+            # 行值比较：让 SQLite 直接把游标变成索引范围（gid=? AND created_at<?），
+            # 而不是「OR 条件 + 从头扫」。有关键词时这是第二页以后快慢的关键：
+            # 避免深页继续扫描已经翻过的范围。
+            sql += f" AND (created_at, id) {op} (?, ?)"
+            params.extend([int(cursor_ts), int(cursor_id)])
         else:
             sql += " AND created_at " + (">" if asc else "<") + " ?"
             params.append(int(cursor_ts))
@@ -1529,15 +1792,29 @@ def _search_sql(gid: int | None, q: str, sender_id: int | None = None,
     return sql, params, asc
 
 
+def _like_esc(s: str) -> str:
+    """LIKE 参数转义（配合 ESCAPE '\\\\'）。"""
+    return str(s).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def search(gid: int | None, q: str, sender_id: int | None = None,
            ts_from: int | None = None, ts_to: int | None = None,
            limit: int = 50, order: str = "desc",
-           cursor_ts: int | None = None, cursor_id: int | None = None) -> list[dict]:
-    """子串（LIKE '%关键词%'）检索。q 为空时可按成员/时间范围筛选。
+           cursor_ts: int | None = None, cursor_id: int | None = None,
+           filters: dict | None = None) -> list[dict]:
+    """子串（LIKE '%关键词%'）检索 + 高级筛选。q 为空也能只按筛选条件浏览。
 
     order：desc=最新在前（默认），asc=最早在前。
     cursor_ts/cursor_id 是「继续往下翻」的游标，用 (created_at, id) 复合比较，
     同一毫秒里有多条也不会重复或漏掉；比较方向随 order 翻转。
+
+    filters 支持：
+      kinds   内容类型（text/image/video/voice/file/link/mini/emoji/redpacket/weibo/recall/system）
+      flags   更多条件（quote/mention/link/emoji/attitude/long/media）
+      ext     文件扩展名（pdf/epub/zip…）
+      domain  链接域名（bilibili.com…）
+      hours   时段（night/morning/afternoon/evening）
+      exclude 排除词列表（任一命中即排除）
 
     为什么不用 FTS5：FTS 是分词匹配，"关键词" 搜不到 "关键词们"、也搜不到
     处于词中间的片段；本工具的搜索语义是**子串包含**（用户习惯搜片段）。
@@ -1546,31 +1823,226 @@ def search(gid: int | None, q: str, sender_id: int | None = None,
     详见 docs/SEARCH-PERFORMANCE.md。
     """
     q = (q or "").strip()
-    if not q and not sender_id and not ts_from and not ts_to:
+    f = filters or {}
+    active = any(f.get(k) for k in
+                 ("kinds", "flags", "ext", "domain", "platform", "hours", "exclude"))
+    if not q and not sender_id and not ts_from and not ts_to and not active:
         return []
-    sql, params, asc = _search_sql(gid, q, sender_id, ts_from, ts_to,
-                                   limit, order, cursor_ts, cursor_id)
-    conn = connect_ro()
-    try:
-        rows = _q(conn, sql, params).fetchall()
-        ids = [r["id"] for r in rows]
-        gids = {}
-        if ids:
-            marks = ",".join("?" * len(ids))
-            for r in conn.execute(
-                    f"SELECT id, gid FROM messages WHERE id IN ({marks})", ids):
-                gids[r["id"]] = r["gid"]
-    finally:
-        conn.close()
+    # 「平台 / 域名」筛选先用 link_host 索引取候选。红包
+    # （mt=13/16 + raw_json.is_redenvelope=1）也带微博域名链接，SQL 里排除它得逐行读
+    # raw_json，需要对候选回表读取。先按 rowid 取出当前一批
+    # 再判定是否为红包，剔除后补齐到 limit，最后统一富化。
+    drop_rp = bool(f.get("platform") or f.get("domain"))
+    want = max(1, int(limit))
+    # 平台/域名要先在 SQL 里走 link_host 索引取出候选，再按 rowid 剔红包。
+    # 如果最新一批全是红包，必须继续沿 (created_at,id) 往前补，直到凑够一页或
+    # 候选真正耗尽；固定补 6 批会在「300 条红包 + 3 条普通链接」时直接返回空。
+    batch = max(want, 200) if drop_rp else want
+    picked: list[int] = []
+    seen: set[int] = set()
+    gids, ts_of = {}, {}          # 可能跨轮补取，映射要累积
+    cur_ts, cur_id = cursor_ts, cursor_id
+    while True:
+        sql, params, asc = _search_sql(gid, q, sender_id, ts_from, ts_to,
+                                       batch, order, cur_ts, cur_id, filters)
+        conn = connect_ro()
+        try:
+            rows = _q(conn, sql, params).fetchall()
+            ids = [r["id"] for r in rows]
+            rp = set()
+            if ids:
+                marks = ",".join("?" * len(ids))
+                # 普通搜索不必读 raw_json；只有平台/域名需要按红包判定补页。
+                cols = "id,gid,created_at,media_type,raw_json" if drop_rp else "id,gid,created_at"
+                for r in conn.execute(
+                        f"SELECT {cols} FROM messages WHERE id IN ({marks})", ids):
+                    gids[r["id"]] = r["gid"]
+                    ts_of[r["id"]] = r["created_at"]
+                    # 与聊天渲染同一个判定；在截取 want 条之前剔除，不能先截页再补判。
+                    if drop_rp and _is_redpacket(r["media_type"], r["raw_json"]):
+                        rp.add(r["id"])
+        finally:
+            conn.close()
+        # 游标理论上不会重复；保险起见仍按 id 去重，并据此判断本轮是否还有进展。
+        fresh = [i for i in ids if i not in seen]
+        seen.update(fresh)
+        picked.extend(i for i in fresh if not (drop_rp and i in rp))
+        if len(picked) >= want or len(rows) < batch:
+            break
+        if not fresh:
+            break
+        last = rows[-1]["id"]
+        next_ts = ts_of.get(last)
+        if next_ts is None:
+            break
+        if cur_ts == next_ts and cur_id == last:
+            break
+        cur_ts, cur_id = next_ts, last
+    picked = picked[:want]
     # 按分组取行
-    out = []
+    out: list[dict] = []
     by_gid: dict[int, list[int]] = {}
-    for i in ids:
+    for i in picked:
         by_gid.setdefault(gids.get(i, gid or 0), []).append(i)
     for g, idlist in by_gid.items():
         out.extend(_fetch_rows(g, idlist))
+    if drop_rp:      # 兜底：判定口径以 enrich_row 的 kind 为准
+        out = [m for m in out if m.get("kind") != "redpacket"]
     out.sort(key=lambda m: (m["ts"], m["id"] or 0), reverse=not asc)
-    return out[:limit]
+    return out[:want]
+
+
+def _file_ext(name: str) -> str:
+    """从附件文件名取扩展名（小写、1~8 位字母数字）；取不到返回空串。"""
+    s = (name or "").strip()
+    if "." not in s:
+        return ""
+    ext = s.rsplit(".", 1)[-1].strip().lower()
+    if 1 <= len(ext) <= 8 and ext.isalnum():
+        return ext
+    return ""
+
+
+def _host_of(url) -> str:
+    """URL → 域名（小写、去掉 www.）。仅供测试/调试，正式口径在 weibo_im.db 的触发器。"""
+    if not isinstance(url, str) or not url.startswith("http"):
+        return ""
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+_facet_cache: dict = {}
+_FACET_TTL = 1800.0
+
+
+# 链接平台：把常见站点归成一层「平台」筛选（域名下拉仍保留，用于更细的长尾）。
+# 这里列的是常见站点域名和子域，平台筛选用 `link_host IN (...)` 精确匹配，
+# 才能使用 (gid, link_host, created_at) 索引。
+PLATFORMS = {
+    "weibo": ("微博", ("weibo.com", "weibo.cn", "m.weibo.cn", "photo.weibo.com",
+                      "s.weibo.com", "video.weibo.com", "service.account.weibo.com",
+                      "vipclub.weibo.com", "new.vip.weibo.cn", "mapp.api.weibo.cn",
+                      "stock.weibo.cn", "huodong.weibo.cn")),
+    "wechat": ("微信公众号", ("mp.weixin.qq.com",)),
+    "bilibili": ("哔哩哔哩", ("bilibili.com", "m.bilibili.com", "space.bilibili.com",
+                            "live.bilibili.com", "b23.tv", "bilibili.tv")),
+    "zhihu": ("知乎", ("zhihu.com", "zhuanlan.zhihu.com", "s.zhihu.com", "link.zhihu.com")),
+    "xiaohongshu": ("小红书", ("xiaohongshu.com", "www.xiaohongshu.com", "xhslink.com")),
+    "douyin": ("抖音", ("douyin.com", "v.douyin.com", "www.douyin.com", "live.douyin.com")),
+    "github": ("GitHub", ("github.com", "gist.github.com", "raw.githubusercontent.com")),
+    "youtube": ("YouTube", ("youtube.com", "m.youtube.com", "www.youtube.com", "youtu.be")),
+    "twitter": ("X / Twitter", ("x.com", "twitter.com", "help.x.com")),
+}
+
+# 估算候选规模，用于在多个筛选条件里选择索引。
+KIND_EST = {
+    "image": 70000, "video": 4100, "voice": 200, "file": 1100, "link": 45000,
+    "mini": 11500, "emoji": 800, "redpacket": 2800, "weibo": 100, "recall": 16500,
+    "system": 2000, "assistant": 31000, "text": 920000,
+}
+PLATFORM_EST = {
+    "weibo": 45000, "wechat": 1400, "bilibili": 1400, "zhihu": 200, "xiaohongshu": 110,
+    "douyin": 60, "github": 130, "youtube": 60, "twitter": 20,
+}
+
+# 带 text 的类型覆盖索引：q + 类型时只扫这个类型（几万行）并在索引里做 LIKE，
+# 不必逐行回主表取 text（图片/链接原先 200+ ms）。
+_KIND_COVER = {
+    "image": "idx_msg_kind_image_text",
+    "link": "idx_msg_kind_link_text",
+    "file": "idx_msg_kind_file_text",
+}
+
+
+def platform_key(host: str) -> str:
+    """域名 → 平台 key；不在白名单里返回空串（与筛选口径一致）。"""
+    h = (host or "").strip().lower()
+    for key, (_label, hosts) in PLATFORMS.items():
+        if h in hosts:
+            return key
+    return ""
+
+
+def _platform_clause(key: str) -> tuple[str, list]:
+    hosts = PLATFORMS[key][1]
+    marks = ",".join("?" * len(hosts))
+    # link_host != '' 是部分索引 idx_msg_link_host 的谓词；显式写上规划器才会用该索引
+    # 注意：这里刻意不排除红包——判定红包要逐行读 raw_json，会让覆盖索引扫描退化成
+    # 回表读。红包在 search() 取出候选后剔除。
+    return f"link_host != '' AND link_host IN ({marks})", list(hosts)
+
+
+def search_facets(gids) -> dict:
+    """搜索面板的下拉候选：文件扩展名 + 链接域名（带出现次数）。
+
+    - 扩展名来自 media_type=5 的 text（附件原名）；域名来自链接类消息的
+      url_objects（只取第一条可解析 URL）。两者都按群范围统计。
+    - 域名要逐行读 link_host/raw_json，并用 `_is_redpacket` 剔除红包（与聊天
+      渲染同口径）；结果进程内缓存 30 分钟，前端打开面板时异步拉取，不阻塞搜索。
+    """
+    key = (tuple(sorted(int(g) for g in gids)),) if isinstance(gids, (list, tuple, set)) \
+        else ((int(gids),) if gids else ())
+    now = time.time()
+    with _cache_lock:
+        hit = _facet_cache.get(key)
+        if hit and now - hit[0] < _FACET_TTL:
+            return hit[1]
+    exts: dict[str, int] = {}
+    domains: dict[str, int] = {}
+    conn = connect_ro()
+    try:
+        gsql, gparam = _gids_clause(gids) if gids else ("1=1", [])
+        for r in conn.execute(
+                f"SELECT text FROM messages WHERE {gsql} AND media_type=5", gparam):
+            ext = _file_ext(r["text"])
+            if ext:
+                exts[ext] = exts.get(ext, 0) + 1
+        # 和搜索结果/聊天渲染同口径：红包（mt=13/16 带 is_redenvelope）不算链接。
+        # 不能再用固定格式的 SQL LIKE 聚合计数——紧凑 JSON、info/data 嵌套、
+        # 字符串和布尔的 is_redenvelope 都要由 Python 的 _is_redpacket 统一判断。
+        try:
+            # 非 13/16 型不可能是红包，直接 SQL 聚合；只有 13/16 需要读 raw_json
+            # 交给 Python 判定，避免把几万条链接的 raw 全读出来。
+            for r in conn.execute(
+                    f"""SELECT link_host, COUNT(*) n FROM messages
+                        WHERE {gsql} AND link_host != '' AND media_type NOT IN (13,16)
+                        GROUP BY link_host""", gparam):
+                host = (r["link_host"] or "").strip().lower()
+                if host:
+                    domains[host] = domains.get(host, 0) + r["n"]
+            for r in conn.execute(
+                    f"""SELECT link_host, media_type, raw_json FROM messages
+                        WHERE {gsql} AND link_host != '' AND media_type IN (13,16)""", gparam):
+                if _is_redpacket(r["media_type"], r["raw_json"]):
+                    continue
+                host = (r["link_host"] or "").strip().lower()
+                if host:
+                    domains[host] = domains.get(host, 0) + 1
+        except sqlite3.OperationalError:
+            pass
+    finally:
+        conn.close()
+    plat_count: dict[str, int] = {}
+    for host, n in domains.items():
+        k = platform_key(host)
+        if k:
+            plat_count[k] = plat_count.get(k, 0) + n
+    out = {
+        "exts": [{"ext": k, "count": v}
+                 for k, v in sorted(exts.items(), key=lambda x: -x[1])[:40]],
+        "domains": [{"host": k, "count": v}
+                    for k, v in sorted(domains.items(), key=lambda x: -x[1])[:40]],
+        "platforms": [{"key": k, "label": PLATFORMS[k][0], "count": v}
+                      for k, v in sorted(plat_count.items(), key=lambda x: -x[1])],
+    }
+    with _cache_lock:
+        _facet_cache[key] = (now, out)
+        if len(_facet_cache) > 32:
+            _facet_cache.clear()
+    return out
 
 
 def fetch_by_mids(gid: int, mids: list[str]) -> list[dict]:
@@ -1700,6 +2172,12 @@ def _preview_of(m: dict) -> str:
 
 
 def members(gid: int, limit: int = 400) -> list[dict]:
+    """发言成员（按条数倒序）：来自 group_senders 汇总表，毫秒级。
+
+    原来对 messages 全表 GROUP BY sender_id，百万行的群冷启动要 5~13 秒。
+    汇总表由 weibo_im/db.py 的插入触发器维护，口径与旧聚合一致
+    （cnt / last_ts / 最新名字），老库首次启动会自动回填。
+    """
     key = (gid, limit)
     now = time.time()
     with _cache_lock:
@@ -1708,15 +2186,28 @@ def members(gid: int, limit: int = 400) -> list[dict]:
             return hit[1]
     conn = connect_ro()
     try:
-        rows = conn.execute(
-            f"""SELECT sender_id, MAX(sender_name) name, COUNT(*) cnt, MAX(created_at) last_ts
-               FROM messages WHERE gid=? AND sender_id != 0
-               AND sender_id NOT IN ({_SYS_SENDER_SQL})
-               GROUP BY sender_id
-               ORDER BY cnt DESC LIMIT ?""",
-            (gid, limit)).fetchall()
-        out = [{"sender_id": r["sender_id"], "sender_name": r["name"],
-                "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
+        try:
+            rows = conn.execute(
+                f"""SELECT sender_id, name, cnt, last_ts FROM group_senders
+                   WHERE gid=? AND sender_id != 0
+                   AND sender_id NOT IN ({_SYS_SENDER_SQL})
+                   ORDER BY cnt DESC, last_ts DESC LIMIT ?""",
+                (gid, limit)).fetchall()
+            out = [{"sender_id": r["sender_id"], "sender_name": r["name"] or "",
+                    "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
+            if not out:
+                raise sqlite3.OperationalError("group_senders empty")
+        except sqlite3.OperationalError:
+            # 汇总表还没建/还没回填（老库、全新库）→ 临时退回旧写法
+            rows = conn.execute(
+                f"""SELECT sender_id, MAX(sender_name) name, COUNT(*) cnt, MAX(created_at) last_ts
+                   FROM messages WHERE gid=? AND sender_id != 0
+                   AND sender_id NOT IN ({_SYS_SENDER_SQL})
+                   GROUP BY sender_id
+                   ORDER BY cnt DESC LIMIT ?""",
+                (gid, limit)).fetchall()
+            out = [{"sender_id": r["sender_id"], "sender_name": r["name"],
+                    "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
     finally:
         conn.close()
     with _cache_lock:
@@ -1862,6 +2353,12 @@ def avatars_for(uids, window_days: int = 240) -> dict:
 
 
 def stats(gid: int) -> dict:
+    """统计面板：总量 / 24 小时分布 / 近 30 天 / Top 发言者。
+
+    全部来自两张汇总表（group_activity、group_senders，由插入触发器维护）：
+    百万行的群冷启动原来是 5.5 秒（三处全表聚合），现在几毫秒。
+    老库还没回填时退回旧的全表聚合，保证数字不缺失。
+    """
     now = time.time()
     with _cache_lock:
         hit = _stats_cache.get(gid)
@@ -1869,31 +2366,69 @@ def stats(gid: int) -> dict:
             return hit[1]
     conn = connect_ro()
     try:
-        total = conn.execute("SELECT COUNT(*) FROM messages WHERE gid=?", (gid,)).fetchone()[0]
-        hours = [0] * 24
-        for r in conn.execute(
-                """SELECT CAST(((created_at/1000 + 28800) % 86400) / 3600 AS INTEGER) h, COUNT(*) c
-                   FROM messages WHERE gid=? GROUP BY h""", (gid,)):
-            if 0 <= r["h"] < 24:
-                hours[r["h"]] = r["c"]
-        days = []
-        for r in conn.execute(
-                """SELECT CAST((created_at/1000 + 28800) / 86400 AS INTEGER) d, COUNT(*) c
-                   FROM messages WHERE gid=? GROUP BY d ORDER BY d DESC LIMIT 30""", (gid,)):
-            days.append({
-                "date": datetime.fromtimestamp(r["d"] * 86400, TZ).strftime("%m-%d"),
-                "count": r["c"]})
-        days.reverse()
-        top = [{"name": r["name"], "count": r["c"]} for r in conn.execute(
-            f"""SELECT MAX(sender_name) name, COUNT(*) c FROM messages
-               WHERE gid=? AND sender_id NOT IN (0, {_SYS_SENDER_SQL}) GROUP BY sender_id
-               ORDER BY c DESC LIMIT 12""", (gid,))]
+        out = _stats_from_activity(conn, gid)
+        if out is None:
+            out = _stats_from_messages(conn, gid)
     finally:
         conn.close()
-    out = {"total": total, "hours": hours, "days": days, "top": top}
     with _cache_lock:
         _stats_cache[gid] = (now, out)
     return out
+
+
+def _stats_from_activity(conn, gid: int) -> dict | None:
+    """走汇总表；group_activity 还没回填/还没建表时返回 None。"""
+    try:
+        total = conn.execute(
+            "SELECT COALESCE(SUM(cnt), 0) FROM group_activity WHERE gid=?",
+            (gid,)).fetchone()[0]
+        if not total:
+            return None
+        hours = [0] * 24
+        for r in conn.execute(
+                "SELECT hour, SUM(cnt) c FROM group_activity WHERE gid=? GROUP BY hour",
+                (gid,)):
+            if 0 <= r["hour"] < 24:
+                hours[r["hour"]] = r["c"]
+        days = []
+        for r in conn.execute(
+                "SELECT day, SUM(cnt) c FROM group_activity WHERE gid=?"
+                " GROUP BY day ORDER BY day DESC LIMIT 30", (gid,)):
+            days.append({
+                "date": datetime.fromtimestamp(r["day"] * 86400, TZ).strftime("%m-%d"),
+                "count": r["c"]})
+        days.reverse()
+        top = [{"name": r["name"], "count": r["cnt"]} for r in conn.execute(
+            f"""SELECT name, cnt FROM group_senders
+               WHERE gid=? AND sender_id NOT IN (0, {_SYS_SENDER_SQL})
+               ORDER BY cnt DESC, sender_id LIMIT 12""", (gid,))]
+    except sqlite3.OperationalError:
+        return None
+    return {"total": total, "hours": hours, "days": days, "top": top}
+
+
+def _stats_from_messages(conn, gid: int) -> dict:
+    """旧口径的全表聚合（兜底）：汇总表不可用时的正确性基线。"""
+    total = conn.execute("SELECT COUNT(*) FROM messages WHERE gid=?", (gid,)).fetchone()[0]
+    hours = [0] * 24
+    for r in conn.execute(
+            """SELECT CAST(((created_at/1000 + 28800) % 86400) / 3600 AS INTEGER) h, COUNT(*) c
+               FROM messages WHERE gid=? GROUP BY h""", (gid,)):
+        if 0 <= r["h"] < 24:
+            hours[r["h"]] = r["c"]
+    days = []
+    for r in conn.execute(
+            """SELECT CAST((created_at/1000 + 28800) / 86400 AS INTEGER) d, COUNT(*) c
+               FROM messages WHERE gid=? GROUP BY d ORDER BY d DESC LIMIT 30""", (gid,)):
+        days.append({
+            "date": datetime.fromtimestamp(r["d"] * 86400, TZ).strftime("%m-%d"),
+            "count": r["c"]})
+    days.reverse()
+    top = [{"name": r["name"], "count": r["c"]} for r in conn.execute(
+        f"""SELECT MAX(sender_name) name, COUNT(*) c FROM messages
+           WHERE gid=? AND sender_id NOT IN (0, {_SYS_SENDER_SQL}) GROUP BY sender_id
+           ORDER BY c DESC, sender_id LIMIT 12""", (gid,))]
+    return {"total": total, "hours": hours, "days": days, "top": top}
 
 
 def media_abs_path(fid: str) -> str | None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -359,6 +360,78 @@ class FileInfoTest(unittest.TestCase):
     def test_disallowed_url_rejected(self):
         resp = asyncio.run(m.api_fileinfo(_Req({"u": "http://example.com/a.pdf"})))
         self.assertEqual(resp.status_code, 400)
+
+
+class _PostReq(_Req):
+    def __init__(self, body, params=None):
+        super().__init__(params or {})
+        self._body = body
+
+    async def json(self):
+        if isinstance(self._body, Exception):
+            raise self._body
+        return self._body
+
+
+class OpenLocalFileTest(unittest.TestCase):
+    """卡片点击语义：本地文件打开本机文件，不再复制一份到默认下载目录。"""
+
+    def setUp(self):
+        self.root = Path(m.CFG["media_root"])
+        (self.root / "files").mkdir(parents=True, exist_ok=True)
+        self.target = self.root / "files" / "示例书.epub"
+        self.target.write_bytes(b"epub")
+        self.outside = self.root.parent / "outside.epub"
+        self.outside.write_bytes(b"x")
+
+    def _call(self, body, ok=True):
+        req = _PostReq(body)
+        with mock.patch.object(m, "_gs_request_ok", return_value=ok), \
+             mock.patch.object(m, "_open_with_default_app") as opener:
+            resp = asyncio.run(m.api_files_open(req))
+        return resp, opener
+
+    def test_opens_media_file_with_default_app(self):
+        resp, opener = self._call({"url": "/media/files/示例书.epub?name=示例书.epub"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(opener.call_count, 1)
+        self.assertEqual(opener.call_args[0][0], str(self.target))
+        self.assertEqual(json.loads(bytes(resp.body).decode("utf-8")), {"ok": True})
+
+    def test_only_local_same_origin_requests_allowed(self):
+        resp, opener = self._call({"url": "/media/files/示例书.epub"}, ok=False)
+        self.assertEqual(resp.status_code, 403)
+        opener.assert_not_called()
+
+    def test_rejects_non_media_url(self):
+        resp, opener = self._call({"url": "/api/proxy?u=https://example.com/a.epub"})
+        self.assertEqual(resp.status_code, 400)
+        opener.assert_not_called()
+
+    def test_rejects_traversal(self):
+        for url in ("/media/../outside.epub", "/media/%2e%2e/outside.epub",
+                    "/media/files/%2e%2e/%2e%2e/outside.epub"):
+            resp, opener = self._call({"url": url})
+            self.assertEqual(resp.status_code, 404, url)
+            opener.assert_not_called()
+
+    def test_missing_file_reports_404(self):
+        resp, opener = self._call({"url": "/media/files/不存在.epub"})
+        self.assertEqual(resp.status_code, 404)
+        opener.assert_not_called()
+
+    def test_executable_types_are_not_launched(self):
+        exe = self.root / "files" / "群文件.exe"
+        exe.write_bytes(b"MZ")
+        resp, opener = self._call({"url": "/media/files/群文件.exe"})
+        self.assertEqual(resp.status_code, 403)
+        opener.assert_not_called()
+        self.assertIn("不直接打开", json.loads(bytes(resp.body).decode("utf-8"))["error"])
+
+    def test_missing_body_is_400(self):
+        resp, opener = self._call({})
+        self.assertEqual(resp.status_code, 400)
+        opener.assert_not_called()
 
 
 if __name__ == "__main__":

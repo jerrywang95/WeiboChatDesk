@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import logging
 import sqlite3
 import threading
+from pathlib import Path
 from typing import Any
 
 from .types import (
@@ -63,8 +65,142 @@ def _ensure_media_columns(conn):
         conn.commit()
 
 
+# 链接类消息的首个可解析 URL：优先长链，其次卡片内 url/target_url，最后短链。
+# 搜索按域名筛/下拉候选直接查 link_host 列，避免每次去扫几十 KB 的 url_objects。
+_LINK_URL = """coalesce(
+    json_extract({t}.url_objects,'$[0].info.url_long'),
+    json_extract({t}.url_objects,'$[0].object.object.url'),
+    json_extract({t}.url_objects,'$[0].object.object.target_url'),
+    json_extract({t}.url_objects,'$[0].url_ori'))"""
+
+
+def _host_expr(table: str = "messages") -> str:
+    """SQL：从 {table}.url_objects 取域名（小写、去 www.）。"""
+    u = _LINK_URL.format(t=table)
+    raw = f"""CASE WHEN {u} LIKE 'http%' AND instr({u},'://')>0 THEN
+        CASE WHEN instr(substr({u},instr({u},'://')+3),'/')>0
+             THEN substr(substr({u},instr({u},'://')+3),1,
+                         instr(substr({u},instr({u},'://')+3),'/')-1)
+             ELSE substr({u},instr({u},'://')+3) END
+        ELSE '' END"""
+    # 先算一次 h，再统一小写/去 www.（避免把整段 json_extract 重复四遍）
+    return ("""SELECT CASE WHEN lower(h) LIKE 'www.%' THEN substr(lower(h),5)
+                           ELSE lower(h) END
+               FROM (SELECT """ + raw + " AS h)")
+
+
+def _ensure_link_host(conn):
+    """补 link_host 列 + 插入触发器 + 域名索引；老库历史数据后台回填。
+
+    列只增不改；触发器在每次写入链接类消息时算一次域名（一天几百条，成本可忽略）。
+    部分索引只包含有域名的行，用于加快按域名筛选。
+    """
+    cols = set(r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall())
+    added = "link_host" not in cols
+    if added:
+        conn.execute("ALTER TABLE messages ADD COLUMN link_host TEXT DEFAULT ''")
+        conn.commit()
+    conn.executescript(f"""
+        CREATE TRIGGER IF NOT EXISTS msg_ai_linkhost AFTER INSERT ON messages
+        WHEN new.url_objects NOT IN ('','[]','{{}}') AND json_valid(new.url_objects) BEGIN
+            UPDATE messages SET link_host = ({_host_expr('new')}) WHERE id = new.id;
+        END;
+        CREATE INDEX IF NOT EXISTS idx_msg_link_host ON messages(gid, link_host, created_at)
+            WHERE link_host != '';
+    """)
+    conn.commit()
+    if added or get_config("link_host_backfilled", "") != "1":
+        threading.Thread(target=_backfill_link_hosts, name="link-host",
+                         daemon=True).start()
+
+
+def _ensure_search_indexes(conn):
+    """补建低命中筛选用的部分/覆盖索引（旧库首次启动各几秒，建好即毫秒级）。
+
+    * idx_msg_attitude：用部分索引筛出有表态的行，减少 raw_json 全表扫描；
+    * idx_msg_kind_*_text：图片/文件/链接 + 关键词时在索引里直接做 LIKE；
+    老库缺 attitude_data 列时跳过该索引（搜索会退化为全表扫描，不影响功能）。
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+    stmts = []
+    if "attitude_data" in cols:
+        stmts.append(("idx_msg_attitude",
+                      """CREATE INDEX idx_msg_attitude ON messages(gid, created_at)
+                         WHERE ((attitude_data LIKE '%_wcd_live_attitude%'
+                                 AND attitude_data NOT LIKE '%"attitudes": []%')
+                             OR (attitude_data NOT LIKE '%_wcd_live_attitude%'
+                                 AND (attitude_data NOT IN ('','{}')
+                                      OR raw_json LIKE '%"attitudes": [{%')))"""))
+    stmts += [
+        ("idx_msg_kind_image_text",
+         "CREATE INDEX idx_msg_kind_image_text ON messages(gid, created_at, text) "
+         "WHERE media_type=1"),
+        ("idx_msg_kind_file_text",
+         "CREATE INDEX idx_msg_kind_file_text ON messages(gid, created_at, text) "
+         "WHERE media_type=5"),
+        ("idx_msg_kind_link_text",
+         """CREATE INDEX idx_msg_kind_link_text ON messages(gid, created_at, text)
+            WHERE (media_type IN (11,13,14)
+                   AND (media_type IN (11,14)
+                        OR (url_objects NOT LIKE '%"object_type": "video"%'
+                            AND TRIM(url_objects) NOT IN ('','[]','{}')
+                            AND raw_json NOT LIKE '%"is_redenvelope": 1%'))
+                   AND msg_type=321)"""),
+    ]
+    for name, sql in stmts:
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                            (name,)).fetchone():
+                continue
+            t = time.time()
+            conn.execute(sql)
+            conn.commit()
+            log.info("搜索索引 %s 已建立（%.1fs）", name, time.time() - t)
+        except sqlite3.OperationalError as e:
+            log.warning("搜索索引 %s 建立失败（搜索会自动退化为无提示，功能不受影响）: %s",
+                        name, e)
+
+
+def _backfill_link_hosts():
+    """把历史链接消息的域名补进 link_host（分批提交，避免长时间占写锁）。"""
+    try:
+        conn = get_conn()
+        conn.execute("PRAGMA busy_timeout=30000")
+        ids = [r[0] for r in conn.execute(
+            "SELECT id FROM messages WHERE link_host='' "
+            "AND url_objects NOT IN ('','[]','{}') AND json_valid(url_objects)")]
+        if not ids:
+            set_config("link_host_backfilled", "1")
+            return
+        expr = _host_expr("messages")
+        done = 0
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            marks = ",".join("?" * len(chunk))
+            conn.execute(f"UPDATE messages SET link_host = ({expr}) "
+                         f"WHERE id IN ({marks})", chunk)
+            conn.commit()
+            done += len(chunk)
+        set_config("link_host_backfilled", "1")
+        log.info("link_host 回填完成：%d 条", done)
+    except Exception as e:
+        log.warning("link_host 回填失败（搜索的域名筛选暂不完整）: %s", e)
+
+
 def init_db():
     conn = get_conn()
+
+    # 旧库升级：link_host 索引原来只有 (gid, link_host)，补上 created_at 才能
+    # 让平台/域名筛选按时间顺序直接取（不然要整段排序或退化成全表 LIKE）。
+    try:
+        row = conn.execute("SELECT sql FROM sqlite_master WHERE type='index' "
+                           "AND name='idx_msg_link_host'").fetchone()
+        if row and "created_at" not in (row[0] or ""):
+            conn.execute("DROP INDEX idx_msg_link_host")
+            conn.commit()
+            log.info("升级 idx_msg_link_host：补 created_at 列")
+    except sqlite3.OperationalError:
+        pass
 
     conn.executescript(f"""
         -- ── 配置表（key-value 存储，如 cookie）─────────────
@@ -118,6 +254,7 @@ def init_db():
             fid              TEXT DEFAULT '',      -- fids[0] 文件 ID
             media_orig_url   TEXT DEFAULT '',      -- 文件原始 URL
             media_local_path TEXT DEFAULT '',      -- 下载后的本地路径
+            link_host        TEXT DEFAULT '',      -- 链接类消息的首个 URL 域名（搜索按域名筛）
 
             -- 结构化数据
             url_objects      TEXT DEFAULT '',      -- JSON: 卡片分享链接
@@ -172,6 +309,13 @@ def init_db():
         -- 有命中的查询提前停；极低命中需要扫完索引（耗时随数据量近似线性增长）。
         -- sender_id 放在末尾：按成员筛选时也不必回主表。
         CREATE INDEX IF NOT EXISTS idx_msg_search ON messages(gid, created_at, id, text, sender_id);
+        -- 类型筛选（图片/视频/文件/红包…）走 (gid, media_type, created_at)：
+        -- 没有它时按类型筛要先扫全群再丢行，百万行的群要几百毫秒。
+        CREATE INDEX IF NOT EXISTS idx_msg_gid_mtype_ctime ON messages(gid, media_type, created_at);
+        -- 按消息类型筛（微博分享/撤回/系统通知）走 (gid, msg_type, created_at)
+        CREATE INDEX IF NOT EXISTS idx_msg_gid_stype_ctime ON messages(gid, msg_type, created_at);
+        -- 按发送者筛（成员/系统助手）：没有它时要从最新顺扫整个群直到凑够 50 条
+        CREATE INDEX IF NOT EXISTS idx_msg_gid_sender_ctime ON messages(gid, sender_id, created_at);
         CREATE INDEX IF NOT EXISTS idx_mf_fid    ON media_files(fid);
         CREATE INDEX IF NOT EXISTS idx_mf_status ON media_files(status);
 
@@ -192,7 +336,12 @@ def init_db():
             VALUES ('delete', old.id, old.text, old.sender_name, old.group_name);
         END;
 
-        CREATE TRIGGER IF NOT EXISTS msg_au AFTER UPDATE ON messages BEGIN
+        -- 只同步真正影响全文的列。msg_ai_linkhost 补 link_host 时也会触发 UPDATE，
+        -- 如果这里写成通用 AFTER UPDATE，会在 msg_ai 的 FTS 插入还没完成时先 delete/insert，
+        -- 触发 "database disk image is malformed" 并回滚整条消息。
+        -- 旧库已经存在同名通用触发器：必须先 DROP，CREATE IF NOT EXISTS 不会替换旧定义。
+        DROP TRIGGER IF EXISTS msg_au;
+        CREATE TRIGGER msg_au AFTER UPDATE OF text, sender_name, group_name ON messages BEGIN
             INSERT INTO messages_fts(messages_fts, rowid, text, sender_name, group_name)
             VALUES ('delete', old.id, old.text, old.sender_name, old.group_name);
             INSERT INTO messages_fts(rowid, text, sender_name, group_name)
@@ -222,6 +371,28 @@ def init_db():
                             THEN excluded.name ELSE group_senders.name END,
                 last_ts = MAX(group_senders.last_ts, excluded.last_ts);
         END;
+
+        -- 活跃度汇总（群 × 本地日 × 小时）：统计面板的「24 小时分布 / 近 30 天」
+        -- 原来要对百万行 messages 扫两遍（5 秒级），查这张表是毫秒级。
+        -- day 用东八区本地日序号（unix 秒 / 86400），与 store.stats 的历史口径一致。
+        CREATE TABLE IF NOT EXISTS group_activity (
+            gid   INTEGER NOT NULL,
+            day   INTEGER NOT NULL,
+            hour  INTEGER NOT NULL,
+            cnt   INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (gid, day, hour)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ga_gid_day ON group_activity(gid, day);
+
+        -- 新消息入库时自动累加（同样靠 INSERT OR IGNORE 去重避免重复计数）
+        CREATE TRIGGER IF NOT EXISTS msg_ai_activity AFTER INSERT ON messages BEGIN
+            INSERT INTO group_activity(gid, day, hour, cnt)
+            VALUES (new.gid,
+                    CAST((new.created_at / 1000 + 28800) / 86400 AS INTEGER),
+                    CAST(((new.created_at / 1000 + 28800) % 86400) / 3600 AS INTEGER),
+                    1)
+            ON CONFLICT(gid, day, hour) DO UPDATE SET cnt = group_activity.cnt + 1;
+        END;
     """)
     conn.commit()
 
@@ -229,8 +400,16 @@ def init_db():
     _ensure_group_mid_columns(conn)
     # 媒体下载重试计数（旧库缺列时补上，纯增量、不破坏既有数据）
     _ensure_media_columns(conn)
+    # 文件消息的占位文本 → 真实文件名（按文件名搜索要用）
+    _backfill_file_names(conn)
+    # 链接域名列（旧库补列 + 触发器/索引；历史数据后台回填）
+    _ensure_link_host(conn)
+    # 低命中筛选的部分/覆盖索引（表态、图片/文件/链接 + 关键词）
+    _ensure_search_indexes(conn)
     # 汇总表首次建立后回填历史（按群判断，只补还没数据的群）
     _backfill_group_senders(conn)
+    # 活跃度汇总同样只补「还没有任何记录」的群（一次性，正常启动 0 开销）
+    _backfill_group_activity(conn)
     # 旧库/导入库可能没有 FTS 索引（触发器只对之后插入的行生效）→ 后台重建
     _ensure_fts_index()
 
@@ -298,6 +477,38 @@ def _backfill_group_senders(conn):
         log.info("group_senders 回填完成：%d 个群", len(gids))
     except Exception as e:
         log.warning("group_senders 回填失败: %s", e)
+
+
+def _backfill_group_activity(conn):
+    """为「活跃度汇总表里还没有任何记录的群」从 messages 汇总一次。
+
+    与 group_senders 回填同一套幂等口径：已有记录的群直接跳过。
+    触发器只对之后插入的行生效，老库不显式回填的话统计面板会拿到空数据
+    （且分组查询不会报错，属于静默失败）。
+    """
+    try:
+        pending = conn.execute(
+            "SELECT DISTINCT gid FROM messages "
+            "WHERE gid NOT IN (SELECT DISTINCT gid FROM group_activity)"
+        ).fetchall()
+        if not pending:
+            return
+        gids = [r[0] for r in pending]
+        for gid in gids:
+            conn.execute("""
+                INSERT INTO group_activity(gid, day, hour, cnt)
+                SELECT gid,
+                       CAST((created_at / 1000 + 28800) / 86400 AS INTEGER) day,
+                       CAST(((created_at / 1000 + 28800) % 86400) / 3600 AS INTEGER) hour,
+                       COUNT(*)
+                FROM messages WHERE gid=?
+                GROUP BY day, hour
+                ON CONFLICT(gid, day, hour) DO NOTHING
+            """, (gid,))
+        conn.commit()
+        log.info("group_activity 回填完成：%d 个群", len(gids))
+    except Exception as e:
+        log.warning("group_activity 回填失败: %s", e)
 
 
 # ── 配置读写 ──────────────────────────────────────────────
@@ -567,9 +778,61 @@ def update_media_status(fid: str, status: str, local_path: str = "",
 
 
 def update_message_media_local_path(mid: str, local_path: str):
+    """下载完成后回填本地路径；文件名占位的消息顺手把文本改成真实文件名。
+
+    文件消息的 text 有时是「文件消息 / 分享文件」这种占位符，真实文件名只在
+    落盘路径里（原名 + `.<fid>` 后缀）。不改文本的话，按文件名搜索会搜不到。
+    """
     conn = get_conn()
-    conn.execute("UPDATE messages SET media_local_path=? WHERE mid=?", (local_path, mid))
+    name = _file_name_from_path(local_path)
+    row = conn.execute("SELECT text, media_type FROM messages WHERE mid=?",
+                       (mid,)).fetchone()
+    if row and int(row[1] or 0) == 5 and name and _is_generic_file_text(row[0]):
+        conn.execute("UPDATE messages SET media_local_path=?, text=? WHERE mid=?",
+                     (local_path, name, mid))
+    else:
+        conn.execute("UPDATE messages SET media_local_path=? WHERE mid=?", (local_path, mid))
     conn.commit()
+
+
+_GENERIC_FILE_TEXT = {"", "文件消息", "分享文件", "文件", "群文件", "下载文件", "未命名文件", "[文件]"}
+_FID_TAIL_RE = re.compile(r"\.\d{10,}(?=\.[^.]+$)")
+
+
+def _is_generic_file_text(text: str) -> bool:
+    return (text or "").strip() in _GENERIC_FILE_TEXT
+
+
+def _file_name_from_path(path: str) -> str:
+    """落盘名 → 可展示/可搜索的文件名（去掉目录、`+` 和 `.<fid>` 尾巴）。"""
+    name = Path(str(path or "").replace("\\", "/")).name.replace("+", " ")
+    name = re.sub(r"\s+", " ", name).strip()
+    name = _FID_TAIL_RE.sub("", name)
+    return name if re.search(r"\.[A-Za-z0-9]{1,8}$", name) else ""
+
+
+def _backfill_file_names(conn):
+    """老库里「占位文本 + 已下载」的文件消息，用落盘名补成真实文件名。
+
+    幂等、只扫 media_type=5 的几百行；补完后这些文件才能按文件名被搜索到。
+    """
+    try:
+        rows = conn.execute(
+            """SELECT id, text, media_local_path FROM messages
+               WHERE media_type=5 AND media_local_path!=''
+                 AND (text='' OR text IN ('文件消息','分享文件','文件','群文件','下载文件','未命名文件','[文件]'))"""
+        ).fetchall()
+        n = 0
+        for r in rows:
+            name = _file_name_from_path(r[2])
+            if name:
+                conn.execute("UPDATE messages SET text=? WHERE id=?", (name, r[0]))
+                n += 1
+        if n:
+            conn.commit()
+            log.info("文件消息文本回填文件名：%d 条", n)
+    except Exception as e:
+        log.warning("文件名回填失败: %s", e)
 
 
 def set_group_last_fetch(gid: int):
