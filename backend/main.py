@@ -2580,7 +2580,13 @@ async def api_linkpreview(request):
     if f.is_file():
         try:
             if time.time() - f.stat().st_mtime < 30 * 86400:
-                return JSONResponse(json.loads(f.read_text(encoding="utf-8")))
+                cached = json.loads(f.read_text(encoding="utf-8"))
+                # 旧版 YouTube 预览只抓到标题 + 页脚（kind=web）：按新解析器重抓一次
+                stale_yt = (cached.get("kind") != "youtube"
+                            and (linkpreview.is_youtube_url(u)
+                                 or linkpreview.is_youtube_url(str(cached.get("url") or ""))))
+                if not stale_yt:
+                    return JSONResponse(cached)
         except Exception:
             pass
     try:

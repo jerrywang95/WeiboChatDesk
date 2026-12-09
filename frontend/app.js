@@ -140,6 +140,8 @@
   const $ = (id) => document.getElementById(id);
   const sc = $("msg-scroll");
   const listEl = $("msg-list");
+  const dateFloatEl = $("date-float");
+  const dateFloatPill = dateFloatEl ? dateFloatEl.querySelector(".df-pill") : null;
   const groupListEl = $("group-list");
   let viewGen = 0;   // 视图代次：切群/进出上下文时递增，作废旧视图遗留的贴底/恢复滚动定时器
   // 阅读导航代次：就地引用跳转、切换发送目标等「用户还在读/还在操作」的意图。
@@ -1700,11 +1702,12 @@
   function cardBadge(c, host) {
     const isWb = c.kind === "weibo" || /weibo\.(com|cn)$/i.test(host || "");
     const isWx = c.kind === "wechat" || /(^|\.)mp\.weixin\.qq\.com$/i.test(host || "");
+    const isYt = !isWb && !isWx && (c.kind === "youtube" || /(^|\.)(youtube\.com|youtu\.be)$/i.test(host || ""));
     const pb = (isWb || isWx) ? null : LINK_BADGE[c.platform || ""];
     return {
       isWb, isWx,
-      text: isWb ? "微博" : (isWx ? "微信公众号" : (pb ? pb[0] : (host || "链接"))),
-      cls: isWb ? "wb" : (isWx ? "wx" : (pb ? pb[1] : "")),
+      text: isWb ? "微博" : (isWx ? "微信公众号" : (pb ? pb[0] : (isYt ? "YouTube" : (host || "链接")))),
+      cls: isWb ? "wb" : (isWx ? "wx" : (pb ? pb[1] : (isYt ? "yt" : ""))),
     };
   }
 
@@ -1758,6 +1761,22 @@
           by.textContent = data.account;
         }
         cardEl.classList.add("wxcard");
+      }
+      // YouTube：频道名放署名行；有简介时把播放量/时长/日期挪到底部来源行
+      if (data.kind === "youtube") {
+        if (data.author) {
+          let by = main.querySelector(".c-byline");
+          if (!by) {
+            by = el("span", "c-byline");
+            const top = main.querySelector(".c-top");
+            (top || main).appendChild(by);
+          }
+          if (!by.textContent.trim()) by.textContent = data.author;
+        }
+        if (data.desc && data.meta) {
+          const urlEl = main.querySelector(".c-url");
+          if (urlEl) urlEl.textContent = data.meta;
+        }
       }
       // 微博卡片：博主名。t.cn 分享的 url_objects 里常常没有作者（info.title/description 都为空，
       // 也没有 status 子对象），只能靠联网预览补；不补的话卡片上就只剩正文和域名。
@@ -1977,6 +1996,35 @@
     return el("div", "day-sep", `<span>${esc(fmtDay(ts))}</span>`);
   }
 
+  // 单群顶部日期浮条：显示「视口顶部当前所属日期」。
+  // 取视口顶上方最近的一条日期分隔；分隔条本身还露在视口顶端时先不显示，
+  // 避免浮条和真实分隔条叠在一起。双栏（merge）不用这套。
+  let dateFloatRaf = 0;
+  function updateDateFloat() {
+    if (!dateFloatEl || !dateFloatPill) return;
+    if (S.merge || !S.items.length) { dateFloatEl.classList.add("hidden"); return; }
+    const seps = listEl.querySelectorAll(".day-sep");
+    if (!seps.length) { dateFloatEl.classList.add("hidden"); return; }
+    const top = sc.getBoundingClientRect().top;
+    let cur = null;
+    // 从最后一个日期条往前找：贴底时通常第一条就命中，避免每次滚动都量完所有日期条
+    for (let i = seps.length - 1; i >= 0; i--) {
+      const r = seps[i].getBoundingClientRect();
+      if (r.top - top <= 0.5) { cur = seps[i]; break; }
+    }
+    if (!cur) { dateFloatEl.classList.add("hidden"); return; }
+    const r = cur.getBoundingClientRect();
+    if (r.bottom - top > 0) { dateFloatEl.classList.add("hidden"); return; }  // 分隔条还在视口里
+    const txt = (cur.querySelector("span") || cur).textContent.trim();
+    if (!txt) { dateFloatEl.classList.add("hidden"); return; }
+    if (dateFloatPill.textContent !== txt) dateFloatPill.textContent = txt;
+    dateFloatEl.classList.remove("hidden");
+  }
+  function scheduleDateFloat() {
+    if (dateFloatRaf) return;
+    dateFloatRaf = requestAnimationFrame(() => { dateFloatRaf = 0; updateDateFloat(); });
+  }
+
   function sameGroup(a, b) {
     return a && b
       && a.gid === b.gid
@@ -2143,6 +2191,7 @@
 
   function renderAll(items) {
     if (SHARE.on) exitSharePick();     // 整表重建（切群/跳日期/进上下文）：勾选状态作废
+    scheduleDateFloat();               // 重建后日期浮条按新内容重算（双栏会自行隐藏）
     if (S.merge) return renderMergeCols(items);   // 合并视图：左右双栏
     listEl.classList.remove("merged-cols");
     S.mgSeq = null;
@@ -2209,6 +2258,7 @@
     S.lastReal = lastReal; S.sysSince = sysSince;
     S.renderedLast = items.length ? items[items.length - 1] : S.renderedLast;
     applyCompaction();
+    scheduleDateFloat();
   }
 
   // 实时追加消息的统一入口：不跟读时把滚动位置钉回原处。
@@ -2285,6 +2335,7 @@
       listEl.insertBefore(frag, listEl.firstChild);
     }
     applyCompaction();
+    scheduleDateFloat();
     scheduleSticky(0);     // 补历史后组高变了：沿用现有的防抖调度重算吸顶头像
   }
 
@@ -3717,6 +3768,7 @@
     });
     // 清理：本轮没有任何段再需要它的汇总条（折叠段消失/合并到别的 key）
     pool.forEach((list) => list.forEach((n) => { if (!used.has(n)) n.remove(); }));
+    scheduleDateFloat();
   }
 
   function applyRpCompact(node, enabled) {
@@ -4139,6 +4191,7 @@
       }
     }
     pillSegmentsSoon();      // ↓ 段随“是否在底部”显隐（落点偏好=最新时尤其需要）
+    scheduleDateFloat();     // 顶部日期浮条跟随视口
   });
   // 底部吸附：用户主动上滚/按键才脱离（内容变高不误判）
   sc.addEventListener("wheel", (e) => {

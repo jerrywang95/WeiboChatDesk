@@ -345,6 +345,23 @@ button { font-family: inherit; }
 }
 .day-sep span { padding: 2px 4px; }
 
+/* 单群滚动时的日期浮条：当前视口顶部所属日期（日期分隔条滚出后出现） */
+#date-float {
+  position: sticky; top: 0; z-index: 7;
+  height: 0; display: flex; justify-content: center; align-items: flex-start;
+  pointer-events: none;
+}
+#date-float.hidden { display: none; }
+#date-float .df-pill {
+  transform: translateY(7px);
+  max-width: min(78%, 520px); overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; padding: 3px 11px; border-radius: 999px;
+  background: var(--bg-elev); border: 1px solid var(--divider);
+  color: var(--text-2); font-size: 12px; line-height: 1.55;
+  box-shadow: 0 1px 5px rgba(0, 0, 0, .06);
+  backdrop-filter: blur(6px);
+}
+
 /* 消息行 */
 .msg {
   display: flex; gap: 10px; padding: 3px 8px 3px 6px;

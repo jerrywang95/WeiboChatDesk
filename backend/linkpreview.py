@@ -10,7 +10,7 @@ import html as html_mod
 import json
 import re
 import time
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import requests
 
@@ -263,6 +263,185 @@ def _wechat(h: str, url: str) -> dict:
     }
 
 
+# ── YouTube：播放器数据（标题/频道/播放量/时长/简介/封面） ──────────
+# 普通的 og:description 对没写简介的视频是 YouTube 的通用文案，正文抓 <p> 只会
+# 抓到页脚（About/Press/...）。watch 页里的 ytInitialPlayerResponse 才有真数据。
+_YT_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+             "youtube-nocookie.com", "www.youtube-nocookie.com")
+
+
+def _yt_id(url: str) -> str:
+    """YouTube 链接 → 视频 id；不是单个视频（频道/播放列表）返回空串。"""
+    try:
+        p = urlparse(str(url or "").strip())
+    except Exception:
+        return ""
+    host = (p.hostname or "").lower()
+    vid = ""
+    if host == "youtu.be":
+        vid = p.path.strip("/").split("/")[0]
+    elif host in _YT_HOSTS:
+        if p.path == "/watch":
+            vid = (parse_qs(p.query).get("v") or [""])[0]
+        else:
+            m = re.match(r"^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{6,})", p.path)
+            vid = m.group(1) if m else ""
+    return vid if re.fullmatch(r"[A-Za-z0-9_-]{6,}", vid or "") else ""
+
+
+def is_youtube_url(url: str) -> bool:
+    return bool(_yt_id(url))
+
+
+def _json_end(s: str, start: int) -> int:
+    """从 { 开始按 JSON 字符串/转义规则找配对的 }；找不到返回 -1。"""
+    depth = 0
+    instr = esc = False
+    for i in range(start, len(s)):
+        c = s[i]
+        if instr:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                instr = False
+            continue
+        if c == '"':
+            instr = True
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def _yt_player(h: str) -> dict:
+    """watch 页 HTML → ytInitialPlayerResponse（取第一个带 videoDetails 的）。"""
+    for m in re.finditer(r"ytInitialPlayerResponse\s*=\s*", h):
+        i = h.find("{", m.end())
+        if i < 0:
+            continue
+        j = _json_end(h, i)
+        if j < 0:
+            continue
+        try:
+            p = json.loads(h[i:j + 1])
+        except Exception:
+            continue
+        if isinstance(p, dict) and isinstance(p.get("videoDetails"), dict):
+            return p
+    return {}
+
+
+def _fmt_count(n) -> str:
+    """播放量：2482162 → '248.2万'（中文习惯，万/亿）。"""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return ""
+    if n >= 100_000_000:
+        s = "%.1f亿" % (n / 100_000_000.0)
+    elif n >= 10_000:
+        s = "%.1f万" % (n / 10_000.0)
+    else:
+        return "{:,}".format(n)
+    return s.replace(".0万", "万").replace(".0亿", "亿")
+
+
+def _fmt_duration(sec) -> str:
+    try:
+        sec = int(float(sec))
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return ("%d:%02d:%02d" % (h, m, s)) if h else ("%d:%02d" % (m, s))
+
+
+def _youtube_meta(h: str) -> dict:
+    """watch 页 HTML → 视频元数据（不联网，方便单测）。"""
+    p = _yt_player(h)
+    vd = p.get("videoDetails") if isinstance(p.get("videoDetails"), dict) else {}
+    mf = p.get("microformat") if isinstance(p.get("microformat"), dict) else {}
+    pm = mf.get("playerMicroformatRenderer") if isinstance(mf.get("playerMicroformatRenderer"), dict) else {}
+    title = re.sub(r"\s*-\s*YouTube\s*$", "", str(vd.get("title") or "")).strip()
+    author = str(vd.get("author") or "").strip()
+    try:
+        views = int(vd.get("viewCount") or 0)
+    except (TypeError, ValueError):
+        views = 0
+    try:
+        dur = int(vd.get("lengthSeconds") or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    desc = str(vd.get("shortDescription") or "").strip()
+    # 没写简介时 YouTube 会塞一段全站通用文案，不能当视频简介
+    if desc.startswith("Enjoy the videos and music you love"):
+        desc = ""
+    # 简介里的原始链接会挤占卡片前几行，先摘掉（频道/商品链接对预览没帮助）
+    desc = re.sub(r"https?://\S+", "", desc)
+    # 很多 UP 主用「------」分隔简介和推广/链接区：只保留分隔线前的正文
+    desc = re.split(r"\s*[-—–_=]{6,}\s*", desc, maxsplit=1)[0]
+    desc = re.sub(r"\s+", " ", desc).strip()[:400]
+    pub = str(pm.get("publishDate") or pm.get("uploadDate") or "").strip()[:10]
+    th = (vd.get("thumbnail") or {}).get("thumbnails") if isinstance(vd.get("thumbnail"), dict) else []
+    image = ""
+    if isinstance(th, list) and th and isinstance(th[-1], dict):
+        image = str(th[-1].get("url") or "")
+    meta = " · ".join(x for x in (
+        (("%s次观看" % _fmt_count(views)) if views else ""),
+        _fmt_duration(dur),
+        pub,
+    ) if x)
+    return {"title": title[:200], "author": author[:80], "views": views,
+            "duration": dur, "desc": desc, "published": pub, "image": image, "meta": meta}
+
+
+def _youtube(url: str) -> dict:
+    """YouTube 单视频 → 卡片数据；页面失败时用官方 oEmbed 至少补标题/频道。"""
+    vid = _yt_id(url)
+    if not vid:
+        return {"ok": False, "error": "bad youtube url"}
+    page_url = "https://www.youtube.com/watch?v=" + vid
+    h = ""
+    try:
+        r = requests.get(page_url, headers={"User-Agent": UA,
+                                            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+                         timeout=15, verify=settings.tls_verify())
+        if r.status_code == 200:
+            h = r.text or ""
+    except Exception:
+        pass
+    m = _youtube_meta(h)
+    if not m.get("title") or not m.get("author"):
+        try:
+            r2 = requests.get("https://www.youtube.com/oembed",
+                              params={"url": page_url, "format": "json"},
+                              headers={"User-Agent": UA}, timeout=12,
+                              verify=settings.tls_verify())
+            d2 = r2.json() if r2.status_code == 200 else {}
+            if isinstance(d2, dict):
+                if not m.get("title"):
+                    m["title"] = re.sub(r"\s*-\s*YouTube\s*$", "", str(d2.get("title") or ""))[:200]
+                if not m.get("author"):
+                    m["author"] = str(d2.get("author_name") or "")[:80]
+                if not m.get("image"):
+                    m["image"] = str(d2.get("thumbnail_url") or "")
+        except Exception:
+            pass
+    if not m.get("title"):
+        return {"ok": False, "error": "youtube fetch failed"}
+    m.update({"ok": True, "kind": "youtube", "platform": "youtube",
+              "text": (m.get("desc") or m.get("meta") or "")[:600],
+              "site": "YouTube", "url": page_url, "vid": vid})
+    return m
+
+
 def _generic(url: str) -> dict:
     """普通网页：og/meta 标题描述 + <p> 正文聚合；微信公众号走专用解析。"""
     host = (urlparse(url).hostname or "").lower()
@@ -483,6 +662,10 @@ def fetch_preview(url: str) -> dict:
         bid = _weibo_bid(final)
         if bid:
             return _weibo_preview(bid, headers, final)
+        if _yt_id(final):
+            yt = _youtube(final)
+            if yt.get("ok"):
+                return yt
         return _generic(final)
     except Exception as e:
         return {"ok": False, "error": str(e)[:150]}
