@@ -6,6 +6,14 @@ const path = require("path");
 const vm = require("vm");
 const assert = require("assert");
 
+// These display fixtures use local time and include fixed dates in 2026.
+process.env.TZ = "Asia/Shanghai";
+const FIXTURE_NOW = Date.parse("2026-12-01T12:00:00+08:00");
+class FixtureDate extends Date {
+  constructor(...args) { super(...(args.length ? args : [FIXTURE_NOW])); }
+  static now() { return FIXTURE_NOW; }
+}
+
 const SRC = fs.readFileSync(path.join(__dirname, "..", "frontend", "app.js"), "utf8");
 
 // —— 与 frontend_scope.test.js 相同的抽函数工具（只取形如 function name(...) {...} 的顶层函数）
@@ -56,7 +64,7 @@ function extract(name) {
 }
 
 function makeCtx() {
-  const base = { pad: (n) => (n < 10 ? "0" + n : "" + n), console: console };
+  const base = { pad: (n) => (n < 10 ? "0" + n : "" + n), console: console, Date: FixtureDate };
   const ctx = vm.createContext(base);
   vm.runInContext(extract("pubTimeText"), ctx);
   return (s) => vm.runInContext("pubTimeText(" + JSON.stringify(s) + ")", ctx);
@@ -80,7 +88,7 @@ t("2026-11-30T14:26:00", "11月30日 14:26", "ISO 格式");
 // 公众号文章：秒级时间戳
 t("1790669923", "9月29日 16:18", "秒级时间戳");
 // 同一年不显示年份；跨年补年份（按“今年”动态断言，测试不会过一年就红）
-const thisYear = new Date().getFullYear();
+const thisYear = new FixtureDate().getFullYear();
 assert.strictEqual(pub(`${thisYear}-03-05 08:09:00`), "3月5日 08:09", "当年博文省略年份");
 n++;
 assert.strictEqual(pub(`2019-03-05 08:09:00`), "2019年3月5日 08:09", "往年博文带年份");
