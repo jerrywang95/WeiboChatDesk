@@ -98,7 +98,8 @@ function makeCtx(opts) {
     jumpEpoch: 0,
     pillPending: new Set(),           // 待看新消息（readPositionsByGid 要跳过它们）
     listEl: { querySelector: () => null, querySelectorAll: () => [] },
-    sc: { scrollHeight: 1000, scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 600 }) },
+    sc: { scrollHeight: 1000, clientHeight: 600, scrollTop: 0,
+          getBoundingClientRect: () => ({ top: 0, bottom: 600 }) },
     $: () => ({ textContent: "", classList: { toggle() {}, add() {}, remove() {} }, disabled: false }),
     preloadImageDims: async () => {},
     Q_OBJ_BY_QID: new Map(),
@@ -900,8 +901,14 @@ test("loadNewer：上下文模式带 after_id 续载", async () => {
 });
 
 
+// resyncWindow 现在复用「按锚点重建」的 helper（captureViewAnchor / restoreViewAnchor /
+// renderKeepPosition），vm 里必须一起抽出来：漏了不会报错，ReferenceError 会被它自己的
+// try/catch 吞掉，表现成「一条都没补进来」。
+const RESYNC_FNS = ["scopeQS", "cmpTsId", "captureViewAnchor", "restoreViewAnchor",
+                    "renderKeepPosition", "resyncWindow"];
+
 test("resyncWindow：补进窗口内部的消息（第 1、3 条之间补第 2 条）", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: RESYNC_FNS });
   const m1 = item(111, 100), m3 = item(111, 300), m2 = item(111, 200);
   c.S.items = [m1, m3];
   c.S.mids = new Set([String(m1.mid), String(m3.mid)]);
@@ -914,7 +921,7 @@ test("resyncWindow：补进窗口内部的消息（第 1、3 条之间补第 2 �
 });
 
 test("resyncWindow：期间切群则整批丢弃", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: RESYNC_FNS });
   const m1 = item(111, 100), m3 = item(111, 300);
   c.S.items = [m1];
   c.S.mids = new Set([String(m1.mid)]);
@@ -939,7 +946,7 @@ test("syncToastText：partial 不能显示成「已补齐」", async () => {
 
 
 test("resyncWindow：窗口 400 条时也能补到 300 条之外的空洞", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: RESYNC_FNS });
   const all = [];
   for (let ts = 1001; ts <= 1400; ts++) all.push(item(111, ts));
   const hole = all.find((m) => m.ts === 1100);
@@ -958,7 +965,7 @@ test("resyncWindow：窗口 400 条时也能补到 300 条之外的空洞", asyn
 
 
 test("resyncWindow：窗口开头补入 2 条（与最早一条同毫秒）也要补齐", async () => {
-  const c = makeCtx({ fns: ["scopeQS", "resyncWindow"] });
+  const c = makeCtx({ fns: RESYNC_FNS });
   const all = [];
   for (let ts = 1001; ts <= 1400; ts++) all.push(item(111, ts));
   c.S.items = all.slice();

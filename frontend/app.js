@@ -2189,6 +2189,55 @@
     });
   }
 
+  // ── 消息全序 / 去重 / 空状态 ─────────────────────────────
+  // (ts, id) 升序：与后端分页游标、resyncWindow 的归并口径一致。
+  // 只比 ts 时同一毫秒的多条消息顺序不稳定，首次回填里很常见。
+  function cmpTsId(a, b) {
+    return ((Number(a && a.ts) || 0) - (Number(b && b.ts) || 0))
+        || ((Number(a && a.id) || 0) - (Number(b && b.id) || 0));
+  }
+  // 按 mid 去重（保留第一次出现的那条）。同一批里也可能重复：补抓和实时推送会撞车。
+  function dedupeByMid(items) {
+    const seen = new Set();
+    const out = [];
+    (items || []).forEach((m) => {
+      if (!m || m.mid == null) return;
+      const k = String(m.mid);
+      if (seen.has(k)) return;
+      seen.add(k);
+      out.push(m);
+    });
+    return out;
+  }
+  // 单群空状态文案：区分「真的没有消息」和「有消息但全被黑名单完全不显示」
+  function emptyChatHTML(rawCount) {
+    const kind = rawCount ? "blk" : "none";
+    return rawCount
+      ? `<div class="empty-state chat-empty" data-empty="${kind}">这个群的消息都被黑名单隐藏了` +
+        `<span>在群名右侧「黑名单」里可以调整名单或显示方式。</span></div>`
+      : `<div class="empty-state chat-empty" data-empty="${kind}">这个群还没有本地消息` +
+        `<span>首次启动会自动回补最近约 1000 条；也可以点右上角 ⟳ 立即同步。` +
+        `更早的历史运行 backfill.py --hours N（见 README）。</span></div>`;
+  }
+  // 空状态只在「列表里一条可见消息都没有」时出现。有消息就清掉：
+  // 首次回填的推送不经过整表渲染，空状态会一直挂在那里（用户报的「消息来了提示还在」）。
+  function refreshEmptyState() {
+    if (!listEl || S.merge) return;      // 双栏有自己的 .mg-empty / 整表空状态
+    if (listEl.querySelector(".msg, .msg-system")) {
+      const es = listEl.querySelector(".empty-state.chat-empty");
+      if (es) es.remove();
+      return;
+    }
+    if (listEl.querySelector(".empty-state:not(.chat-empty)")) return;   // 「加载失败」等提示不覆盖
+    const want = (S.items || []).length ? "blk" : "none";
+    const es = listEl.querySelector(".empty-state.chat-empty");
+    if (es) {
+      if (es.dataset.empty !== want) es.outerHTML = emptyChatHTML(want === "blk");
+      return;
+    }
+    listEl.insertAdjacentHTML("beforeend", emptyChatHTML(want === "blk"));
+  }
+
   function renderAll(items) {
     if (SHARE.on) exitSharePick();     // 整表重建（切群/跳日期/进上下文）：勾选状态作废
     scheduleDateFloat();               // 重建后日期浮条按新内容重算（双栏会自行隐藏）
@@ -2201,12 +2250,7 @@
     listEl.innerHTML = "";
     if (!items.length) {
       // 空库/新群：不能只留一片空白（首次启动补抓要几秒，用户会以为工具没数据）
-      listEl.innerHTML = all.length
-        ? `<div class="empty-state chat-empty">这个群的消息都被黑名单隐藏了` +
-          `<span>在群名右侧「黑名单」里可以调整名单或显示方式。</span></div>`
-        : `<div class="empty-state chat-empty">这个群还没有本地消息` +
-          `<span>首次启动会自动回补最近约 1000 条；也可以点右上角 ⟳ 立即同步。` +
-          `更早的历史运行 backfill.py --hours N（见 README）。</span></div>`;
+      listEl.innerHTML = emptyChatHTML(all.length);
       S.renderedLast = null; S.renderedFirstEl = null;
       S.lastReal = null; S.sysSince = false;
       return;
@@ -2237,7 +2281,8 @@
   function appendItems(items) {
     if (S.merge) return appendMergeCols(items);   // 合并视图：按栏追加
     items = (items || []).filter((m) => !blkDropped(m));
-    if (!items.length) return;
+    // 全被黑名单「完全不显示」：不渲染消息，但提示要跟着原因走（换掉「还没有本地消息」）
+    if (!items.length) { refreshEmptyState(); return; }
     let prev = S.renderedLast, curRun = lastRunEl(listEl);
     let lastReal = S.lastReal || null, sysSince = !!S.sysSince;
     items.forEach((m) => {
@@ -2259,6 +2304,8 @@
     S.renderedLast = items.length ? items[items.length - 1] : S.renderedLast;
     applyCompaction();
     scheduleDateFloat();
+    // 第一条可见消息已经上屏：清掉残留的空状态（首次回填不经过 renderAll）
+    refreshEmptyState();
   }
 
   // 实时追加消息的统一入口：不跟读时把滚动位置钉回原处。
@@ -2271,6 +2318,83 @@
     // 这时不能再回填 st0，否则刚补好的位置会被这一行原样撤销（实测历史视图里回退 151px）。
     const selfScrolled = appendItems(items);
     if (!selfScrolled && !stick && Math.abs(sc.scrollTop - st0) > 0.5) sc.scrollTop = st0;
+  }
+
+  // 视口锚点：要么「在底部」，要么钉住「视口顶部第一条可见消息 + 它的屏幕坐标」。
+  // 折叠/防诈隐藏的节点 rect 全 0，不参与锚点。
+  function captureViewAnchor() {
+    const atBottom = nearBottom();
+    let anchor = null;
+    if (!atBottom) {
+      const box = sc.getBoundingClientRect();
+      for (const n of listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]")) {
+        if (!n.getClientRects().length) continue;             // 折叠/防诈隐藏的不参与锚点
+        const r = n.getBoundingClientRect();
+        if (r.bottom > box.top + 1) { anchor = { mid: n.dataset.mid, top: r.top }; break; }
+      }
+    }
+    return { atBottom, anchor, prevTop: sc.scrollTop };
+  }
+  function restoreViewAnchor(a) {
+    if (!a) return;
+    if (a.atBottom) { scrollToBottom(false, true); return; }
+    const node = a.anchor ? listEl.querySelector(
+      `.msg[data-mid="${CSS.escape(a.anchor.mid)}"], ` +
+      `.msg-system[data-mid="${CSS.escape(a.anchor.mid)}"]`) : null;
+    if (node && node.getClientRects().length) {
+      sc.scrollTop += node.getBoundingClientRect().top - a.anchor.top;
+      return;
+    }
+    // 锚点被移走/藏起来（不能用它的假 rect 算偏移）：退回重建前的 scrollTop
+    sc.scrollTop = Math.min(a.prevTop, Math.max(0, sc.scrollHeight - sc.clientHeight));
+  }
+
+  // 整表重建但保住用户正在看的位置（补抓/历史插入走这里；同任务里改 scrollTop 才不会先画错一帧）。
+  function renderKeepPosition() {
+    const a = captureViewAnchor();
+    if (S.merge) renderMergeCols(S.items); else renderAll(S.items);
+    restoreViewAnchor(a);
+  }
+
+  // 实时批次并入当前视图（handleEvent 的唯一入口），只负责「插到哪里」：
+  // 默认每一批都是「比当前最新还新」——只有这种批次走尾部追加（不重排、不动滚动）；
+  // 含更早消息的批次必须先按 (ts,id) 归并再上屏，否则老消息会排到最新消息后面
+  // （用户报的「较旧的 50 条排在较新的 50 条后面」）。
+  // 注意：这里**不返回**「是不是历史批次」——插入位置不能当作来源/提醒依据。
+  // messages 事件目前不区分实时与补抓（补抓也走同一事件，live 恒为 true），
+  // 合并视图里 A 群的新消息也会落在 B 群最新消息之前；提醒一律沿用原来的未读/跟读/通知规则。
+  function mergeLiveItems(items, stick) {
+    const tail = S.items[S.items.length - 1] || null;
+    const late = !!tail && items.some((m) => cmpTsId(m, tail) < 0);
+    if (!late) {
+      S.items.push(...items);
+      appendLive(items, stick);
+      return;
+    }
+    // 双栏：appendMergeCols 自己会按 mgCmp 把迟到消息插到正确位置并补滚动位置
+    if (S.merge) {
+      S.items = dedupeByMid(S.items.concat(items)).sort(cmpTsId);
+      appendLive(items, stick);
+      return;
+    }
+    const first = S.items[0] || null;
+    const prefix = !!first && items.every((m) => cmpTsId(m, first) < 0);
+    const firstNode = first
+      ? listEl.querySelector(`.msg[data-mid="${CSS.escape(String(first.mid))}"]`) : null;
+    const a = captureViewAnchor();
+    S.items = dedupeByMid(S.items.concat(items)).sort(cmpTsId);
+    if (prefix && firstNode) {
+      // 整批都早于当前第一条（首次回填的典型顺序）：顶部插入，不重建 DOM
+      // （图片/卡片不用重载，用户正在看的内容不动）。
+      prependItems(items, first, firstNode);
+      restoreViewAnchor(a);
+    } else {
+      // 批里有落在列表中间的（补抓补洞、合并视图之外的迟到消息）：整表重建 + 锚点
+      // （双栏在上面已经交给 appendMergeCols，走到这里一定是单群）
+      renderAll(S.items);
+      restoreViewAnchor(a);
+    }
+    scheduleSticky(0);
   }
 
   function prependItems(items, oldFirstMsg, oldFirstNode) {
@@ -5904,25 +6028,9 @@
         seenFresh.add(k); return true;
       });
       if (!fresh.length) return 0;
-      const atBottom = nearBottom();
-      const box = sc.getBoundingClientRect();
-      let anchor = null;
-      for (const n of listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]")) {
-        const r = n.getBoundingClientRect();
-        if (r.bottom > box.top + 1) { anchor = { mid: n.dataset.mid, top: r.top }; break; }
-      }
       fresh.forEach((m) => S.mids.add(String(m.mid)));
-      S.items = S.items.concat(fresh)
-        .sort((a, b) => ((a.ts || 0) - (b.ts || 0)) || ((a.id || 0) - (b.id || 0)));
-      if (S.merge) renderMergeCols(S.items); else renderAll(S.items);
-      if (atBottom) {
-        scrollToBottom(false, true);
-      } else if (anchor) {
-        const sel = `.msg[data-mid="${CSS.escape(anchor.mid)}"], ` +
-                    `.msg-system[data-mid="${CSS.escape(anchor.mid)}"]`;
-        const node = listEl.querySelector(sel);
-        if (node) sc.scrollTop += node.getBoundingClientRect().top - anchor.top;
-      }
+      S.items = S.items.concat(fresh).sort(cmpTsId);
+      renderKeepPosition();
       return fresh.length;
     } catch (e) { return 0; }
     finally { windowResyncing = false; }
@@ -5931,6 +6039,19 @@
   // 补抓（启动/重连/手动同步）只写库，不经过实时推送 → 主动把当前视图补上。
   // 空列表时整页重载（首次安装的典型场景）；已有列表只追加更新的消息，不动滚动位置。
   let syncReloadTimer = null;
+  // 顺序校正：历史批次若走过尾部追加（旧版本/其它入口），补抓事件到达时按 (ts,id) 重排一次。
+  // 顺序本来就对时不动 DOM。
+  function normalizeLiveOrder() {
+    const items = S.items || [];
+    for (let i = 1; i < items.length; i++) {
+      if (cmpTsId(items[i - 1], items[i]) > 0) {
+        S.items = dedupeByMid(items).sort(cmpTsId);
+        renderKeepPosition();
+        return true;
+      }
+    }
+    return false;
+  }
   function refreshAfterSync(gid, n) {
     if (S.mode !== "live" || !n) return;
     const inView = S.merge ? S.mergeGids.includes(Number(gid))
@@ -5944,13 +6065,22 @@
         syncReloadTimer = setTimeout(() => run(tries + 1), 300);
         return;
       }
-      if (!S.items.length) {
+      // 判据看「屏幕上有没有消息」，不看 S.items.length：首次回填的推送可能一条都没到
+      // （页面在补抓完成后才连上），也可能消息都在 S.items 里、列表却还停在空状态上。
+      const rendered = S.merge
+        ? !!listEl.querySelector(".mg-col .msg, .mg-col .msg-system")
+        : !!listEl.querySelector(".msg, .msg-system");
+      const hasVisible = S.items.some((m) => !blkDropped(m));
+      if (!S.items.length || (!rendered && hasVisible)) {
         if (S.merge) selectMerge({ force: true, reason: "auto" });
         else selectGroup(S.current, { force: true, reason: "auto" });
       } else {
         // gapSync 只追加「末尾之后」的消息；补抓也可能把消息插进窗口内部，
         // 所以再对一次当前窗口（见 resyncWindow）
-        gapSync({ silent: true }).then(() => resyncWindow());
+        gapSync({ silent: true }).then(() => resyncWindow()).then(() => {
+          normalizeLiveOrder();   // 历史上被尾部追加错的老消息：补抓完成后重排一次
+          refreshEmptyState();    // 列表与空状态对齐（全被黑名单隐藏时保留对应提示）
+        });
       }
     };
     syncReloadTimer = setTimeout(() => run(0), 120);
@@ -5973,6 +6103,8 @@
       : `已自动补齐 ${ev.new} 条消息`;
   }
   // 把新消息并进某个缓存（按 mid 去重）。单群/合并视图共用，避免“切过去少消息”。
+  // 含更早历史的批次要按 (ts,id) 插到正确位置：缓存是「切回去直接渲染」的数据源，
+  // 在缓存里排错顺序，切回群就会看到老消息排在新消息后面。
   function cacheAppend(key, items) {
     const c = S.groupCache[key];
     if (!c || !items || !items.length) return 0;
@@ -5980,7 +6112,10 @@
     const fresh = items.filter((m) => m && m.mid != null && !c.mids.has(String(m.mid)));
     if (!fresh.length) return 0;
     fresh.forEach((m) => c.mids.add(String(m.mid)));
-    c.items.push(...fresh);
+    const tail = c.items.length ? c.items[c.items.length - 1] : null;
+    const late = !!tail && fresh.some((m) => cmpTsId(m, tail) < 0);
+    if (late) c.items = dedupeByMid(c.items.concat(fresh)).sort(cmpTsId);
+    else c.items.push(...fresh);
     c.pending = (c.pending || 0) + fresh.length;
     return fresh.length;
   }
@@ -6022,12 +6157,22 @@
           });
         }
       });
-      const items = (ev.items || []).filter((m) => !S.mids.has(String(m.mid)));
+      // 按 mid 去重：S.mids 是已上屏集合，同一批里也可能出现重复（补抓与实时推送撞车）
+      const seen = new Set();
+      const items = (ev.items || []).filter((m) => {
+        if (!m || m.mid == null) return false;
+        const k = String(m.mid);
+        if (S.mids.has(k) || seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
       if (!items.length) return;
       // 实时文件消息先入库后下载：先占位「文件接收中…」，下载完成自动补真实文件名
       items.forEach((m) => {
         if (m.kind === "file" && m.file) { m._live = true; watchFileMessage(m); }
       });
+      // 批内也按 (ts,id) 升序：首次回填每批是从旧到新，但不依赖上游顺序
+      items.sort(cmpTsId);
       const g = groupById(gid);
       if (g && items.length) {
         g.preview = previewText(items[items.length - 1]);
@@ -6036,10 +6181,10 @@
       const inView = S.merge ? S.mergeGids.includes(gid) : (gid === Number(S.current));
       if (inView && S.mode === "live") {
         items.forEach((m) => S.mids.add(String(m.mid)));
-        S.items.push(...items);
         pinUntil = 0;   // 新消息一到就结束“初始贴底窗口”：此后视图只跟随用户，不自动上顶
         const stick = autoFollowOn() && (bootPin || (!S.userAwayBottom && nearBottom()));   // 不在底部就不滚动，避免正在阅读时被拉走
-        appendLive(items, stick);
+        // 只决定「插到哪里」；浮标/通知仍按原来的未读、跟读、通知规则走
+        mergeLiveItems(items, stick);
         if (stick) { scrollToBottom(!bootPin); scheduleMarkRead(); }
         else pillAdd(items);
         if (document.hidden && S.notif) notifyNew(items, gid);

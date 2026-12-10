@@ -361,6 +361,9 @@ node tests\view_settings.browser.test.js
 
 :: 实况照片：真实 headless Chromium 像素回归（含 play() 拒绝、切群移除、迟到拒绝）
 node tests\live_photo.browser.test.js
+
+:: 首次回填：先新后旧两批历史并入后按 (ts,id) 排序、第一条消息上屏即去掉空状态（真实 DOM）
+node tests\history_merge.browser.test.js
 ```
 
 全部使用临时目录 + 临时 SQLite（`tests/_env.py`）和假后端，不会读真实配置、聊天库、
