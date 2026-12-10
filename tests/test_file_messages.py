@@ -395,7 +395,8 @@ class OpenLocalFileTest(unittest.TestCase):
         resp, opener = self._call({"url": "/media/files/示例书.epub?name=示例书.epub"})
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(opener.call_count, 1)
-        self.assertEqual(opener.call_args[0][0], str(self.target))
+        # The handler resolves the path; macOS may map /var to /private/var.
+        self.assertEqual(opener.call_args[0][0], str(self.target.resolve()))
         self.assertEqual(json.loads(bytes(resp.body).decode("utf-8")), {"ok": True})
 
     def test_only_local_same_origin_requests_allowed(self):
