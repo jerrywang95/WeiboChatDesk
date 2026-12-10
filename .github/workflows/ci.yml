@@ -21,7 +21,6 @@ jobs:
         os: [windows-latest, macos-latest]
     env:
       PYTHONUTF8: "1"
-      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/wcd-browsers
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -37,7 +36,11 @@ jobs:
       - name: Run Python regression tests
         run: python -m unittest discover -s tests -t . -v
       - name: Install headless Chromium
-        run: npx --yes playwright@1.58.2 install --only-shell chromium
+        shell: pwsh
+        run: |
+          $env:PLAYWRIGHT_BROWSERS_PATH = Join-Path $env:RUNNER_TEMP 'wcd-browsers'
+          "PLAYWRIGHT_BROWSERS_PATH=$env:PLAYWRIGHT_BROWSERS_PATH" >> $env:GITHUB_ENV
+          npx --yes playwright@1.58.2 install --only-shell chromium
       - name: Run JavaScript and browser regression tests
         shell: pwsh
         run: |
