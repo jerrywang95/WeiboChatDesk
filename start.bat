@@ -56,22 +56,34 @@ if not exist "config.json" (
 if errorlevel 1 (
   echo.
   echo [错误] 配置不完整（缺少 Cookie 或监控群），服务没有启动。
-  echo         请双击 setup.bat 完成或修复配置后重试；只想先看界面可双击 demo.bat。
+  echo         Run setup.bat to fix the config, or demo.bat for a UI-only demo.
   pause
   exit /b 1
 )
 
 echo.
+echo [start] Run mode:
+echo        1. Foreground window (default) - keep it open; closing it stops the service.
+echo        2. Background, no window - stop with stop.bat.
+choice /c 12 /n /t 10 /d 1 /m "Select 1 or 2: "
+if errorlevel 2 goto background
 echo [启动] 正在启动 WeiboChatDesk（端口来自 config.json，实际地址见下方提示）。
-echo        保持此窗口开着；按 Ctrl+C 停止服务，关闭窗口也会停止。
+echo        Keep this window open/minimized; closing it stops the service.
 echo.
 ".venv\Scripts\python.exe" -u -m backend.main
 set RC=%ERRORLEVEL%
 echo.
 echo [退出] 服务进程已结束，实际退出码：%RC%。
-if not "%RC%"=="0" echo [错误] 启动或运行失败，请结合上方错误信息排查。
+if not "%RC%"=="0" echo [error] Start/run failed; see the log above.
 pause
 exit /b %RC%
+
+:background
+echo.
+echo [start] Started in background. Double-click stop.bat to stop.
+start "" wscript.exe "%~dp0start-background.vbs"
+timeout /t 2 >nul
+exit /b 0
 
 :no_python
 echo [错误] 没有找到 Python。

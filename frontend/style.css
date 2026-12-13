@@ -256,7 +256,7 @@ button { font-family: inherit; }
   border-bottom: 1px solid var(--border);
   z-index: 5;
 }
-.chat-title { display: flex; align-items: center; gap: 11px; min-width: 0; flex: 0 1 auto; overflow: hidden; max-width: 62%; }
+.chat-title { display: flex; align-items: center; gap: 11px; min-width: 110px; flex: 0 1 auto; overflow: hidden; max-width: 62%; }
 .chat-avatar { width: 38px; height: 38px; border-radius: 50%; object-fit: cover; flex: 0 0 38px; }
 .chat-avatar.init {
   display: flex; align-items: center; justify-content: center;
@@ -326,8 +326,40 @@ button { font-family: inherit; }
 /* 视频进出全屏期间关掉原生锚定：video 尺寸骤变时浏览器会自动调 scrollTop，
    与双栏重排叠加就会先画出一帧错位再拉回来（看起来像"消息往上蹦一下"） */
 #msg-scroll.fs-switching { overflow-anchor: none; }
-#msg-list { max-width: 920px; margin: 0 auto; padding: 0 22px; }
+#msg-list { max-width: 920px; margin: 0 auto; padding: 0 22px; position: relative; }
 #msg-list.boot-hide { visibility: hidden; }   /* 初始贴底完成前不画，避免先出现在估算位置再跳 */
+
+/* 「上次看到这里」临时分割线：绝对定位，不占消息流高度；进入视图时按已读水位计算，
+   下次进入重新计算（旧线不会留下）。单群横向贯穿；合并双栏每个群各一条、只画在
+   自己那一栏，因为两栏纵向顺序不同，全宽线会穿过另一栏的气泡。 */
+.seen-mark {
+  position: absolute; left: 22px; right: 22px; height: 0;
+  border-top: 2px solid rgba(250, 125, 0, .52);
+  border-top-color: color-mix(in srgb, var(--accent) 52%, transparent);
+  box-shadow: 0 0 0 1px var(--accent-soft), 0 0 10px var(--accent-soft);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 14%, transparent),
+              0 0 10px color-mix(in srgb, var(--accent) 22%, transparent);
+  z-index: 3; pointer-events: none;
+}
+.seen-mark span {
+  position: absolute; left: 50%; top: 0; transform: translate(-50%, -50%);
+  display: flex; align-items: center; justify-content: center;
+  height: 22px; box-sizing: border-box; padding: 0 12px;
+  background: rgba(250, 125, 0, .55);
+  background: color-mix(in srgb, var(--accent) 66%, #fff);
+  color: #fff;
+  font-size: 12.5px; font-weight: 400; line-height: 1; white-space: nowrap;
+  border-radius: 11px; box-shadow: 0 1px 4px rgba(0, 0, 0, .14);
+  text-shadow: 0 1px 1px rgba(0, 0, 0, .20);
+}
+/* 分割线上下的呼吸感：给边界消息补一段上边距，线只占视觉层、不改变消息顺序 */
+#msg-list .msg.seen-boundary,
+#msg-list .msg.seen-boundary-cont,
+#msg-list .msg-system.seen-boundary,
+#msg-list .msg-run.seen-boundary { margin-top: 34px; }
+/* 合并双栏里消息的 margin-top 由 mgPlaceGlobal 内联写入，续条拿不到上面的 34px；
+   在边界节点前插一个真实空隙（见 updateSeenMark）。 */
+#msg-list .seen-gap { height: 34px; pointer-events: none; }
 
 .load-top { text-align: center; padding: 14px 0 6px; }
 #load-top-done { padding: 8px 0 2px; }
@@ -338,7 +370,8 @@ button { font-family: inherit; }
 .day-sep {
   display: flex; align-items: center; gap: 12px;
   margin: 18px 6px 8px; color: var(--text-3); font-size: 12px;
-  position: relative; z-index: 2;   /* 在悬浮头像之上：日期条划过时盖住克隆，不穿帮 */
+  position: relative; z-index: 4;   /* 在悬浮头像（z1）和「上次看到这里」线（z3）之上：线划过时被日期条挡住 */
+  background: var(--bg);            /* 不透明底：否则橙线会从日期条的缝隙里透出来 */
 }
 .day-sep::before, .day-sep::after {
   content: ""; flex: 1; height: 1px; background: var(--divider);
@@ -622,14 +655,75 @@ button { font-family: inherit; }
 .m-file.pending { cursor: default; }
 .m-file.pending .f-icon { opacity: .65; }
 .m-file.pending .f-hint { color: var(--text-3); }
+/* 扩展名角标：34px 见方的圆角块，宽度随文字自适应（EPUB / DOCX 这类 4 个字符
+   在固定 34px 里怎么降字号都会顶出去，只能让块子自己变宽一点） */
 .m-file .f-icon {
-  width: 34px; height: 34px; border-radius: 8px; flex: 0 0 34px;
+  min-width: 34px; height: 34px; flex: none;
+  border-radius: 8px; box-sizing: border-box; padding: 0 6px;
   background: var(--accent-soft); color: var(--accent);
-  display: flex; align-items: center; justify-content: center;
-  font-size: 15px; font-weight: 700;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 12.5px; font-weight: 700; line-height: 1;
+  letter-spacing: .2px; white-space: nowrap;
 }
+/* 4 个字符再收一档字距，别把块子撑得太宽 */
+.m-file .f-icon.x4 { font-size: 11.5px; letter-spacing: 0; }
 .m-file .f-name { font-size: 13.5px; font-weight: 500; word-break: break-all; }
 .m-file .f-hint { font-size: 11.5px; color: var(--text-3); margin-top: 1px; }
+
+/* PDF 预览弹窗（应用内，blob 地址；不产生导航，下载软件接管不到） */
+#pdfview {
+  position: fixed; inset: 0; z-index: 110;
+  display: flex; flex-direction: column;
+  background: #0e1014; color: #e8eaed;
+  animation: pvIn .12s ease-out;
+}
+@keyframes pvIn { from { opacity: 0; } to { opacity: 1; } }
+#pdfview .pv-bar {
+  flex: none; display: flex; align-items: center; gap: 12px;
+  padding: 8px 12px; background: rgba(255, 255, 255, .04);
+  border-bottom: 1px solid rgba(255, 255, 255, .08);
+  font-size: 12.5px;
+}
+#pdfview .pv-doc { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
+#pdfview .pv-icon {
+  flex: none; padding: 1px 6px; border-radius: 5px;
+  background: rgba(250, 125, 0, .18); color: #ff9a40;
+  font-size: 10.5px; font-weight: 700; letter-spacing: .4px;
+}
+#pdfview .pv-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#pdfview .pv-size { flex: none; color: #8d939c; font-variant-numeric: tabular-nums; }
+#pdfview .pv-acts { flex: none; display: flex; align-items: center; gap: 6px; }
+#pdfview .pv-btn {
+  height: 28px; padding: 0 10px; border-radius: 7px; cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, .14); background: rgba(255, 255, 255, .06);
+  color: #e8eaed; font-size: 12px; font-family: inherit;
+  display: inline-flex; align-items: center; gap: 5px; text-decoration: none;
+}
+#pdfview .pv-btn:hover { background: rgba(255, 255, 255, .13); }
+#pdfview .pv-btn[aria-disabled="true"] { opacity: .45; pointer-events: none; }
+#pdfview .pv-x { width: 30px; padding: 0; justify-content: center; font-size: 14px; }
+#pdfview .pv-stage { position: relative; flex: 1; min-height: 0; }
+#pdfview .pv-frame {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  border: 0; background: #fff;
+}
+#pdfview .pv-loading {
+  position: absolute; inset: 0; z-index: 1;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+  background: #0e1014;
+}
+#pdfview .pv-loading.hidden { display: none; }
+#pdfview .pv-pct { font-size: 13px; color: #d7dae0; font-variant-numeric: tabular-nums; }
+#pdfview .pv-track { width: 220px; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .14); overflow: hidden; }
+#pdfview .pv-fill { width: 0; height: 100%; background: var(--accent); transition: width .12s linear; }
+#pdfview .pv-err {
+  position: absolute; inset: 0; z-index: 2;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  padding: 24px; text-align: center; background: #0e1014;
+}
+#pdfview .pv-err.hidden { display: none; }
+#pdfview .pv-err-t { font-size: 13.5px; }
+#pdfview .pv-err-d { font-size: 12px; color: #9aa0a8; max-width: 460px; line-height: 1.6; }
 
 /* 链接卡片 */
 .m-card {
@@ -808,6 +902,10 @@ button { font-family: inherit; }
 .m-card .c-rt .c-pics { margin-top: 6px; }
 .m-card .c-rt .c-thumb { width: 48px; height: 48px; }
 
+/* 微博卡片里的视频（status.page_info）：封面 + ▶，点开在原卡片内播放 */
+.m-card .c-video { margin-top: 8px; }
+.m-card .c-video .m-video-card { width: min(460px, 100%); margin-top: 0; }
+
 /* 隐藏的宽高比探针容器：不占位、不可见、不可点 */
 .v-probe-host {
   position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
@@ -825,7 +923,7 @@ button { font-family: inherit; }
 .m-video-card {
   display: inline-block; width: min(340px, 100%); margin-top: 6px;
   border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
-  background: var(--bg-elev); cursor: pointer; transition: border-color .12s;
+  background: var(--bg-elev); cursor: pointer; transition: border-color .16s cubic-bezier(.16, 1, .3, 1);
   box-sizing: border-box;
 }
 .m-video-card:hover { border-color: var(--border-strong); }
@@ -847,7 +945,7 @@ button { font-family: inherit; }
   background: rgba(0, 0, 0, .55); color: #fff;
   display: flex; align-items: center; justify-content: center;
   font-size: 17px; padding-left: 5px; box-sizing: border-box;
-  transition: transform .12s, background .12s;
+  transition: transform .16s cubic-bezier(.16, 1, .3, 1), background .16s cubic-bezier(.16, 1, .3, 1);
 }
 .m-video-card:hover .v-play { transform: scale(1.06); background: rgba(0, 0, 0, .68); }
 /* 时长角标（右下角；点开后卡片重建成播放器，角标随之消失） */
@@ -1076,7 +1174,7 @@ button { font-family: inherit; }
 }
 #msg-list.show-ptime .msg .m-acts { right: 60px; }   /* 精确时间占 40px + 右侧 10px，再留 10px 间距 */
 .msg:hover .m-acts, .m-acts:focus-within { opacity: 1; pointer-events: auto; }
-.m-quote-btn, .m-recall-btn, .m-att-btn {
+.m-quote-btn, .m-recall-btn, .m-att-btn, .m-sticker-btn {
   display: inline-flex; align-items: center; gap: 3px;
   height: 22px; padding: 0 8px;
   appearance: none; -webkit-appearance: none;
@@ -1088,8 +1186,8 @@ button { font-family: inherit; }
   transition: color .12s, border-color .12s;
   user-select: none;
 }
-.m-quote-btn .mq-ico, .m-recall-btn .mq-ico { font-size: 12px; line-height: 1; }
-.m-quote-btn:hover, .m-att-btn:hover { color: var(--accent); border-color: var(--accent); }
+.m-quote-btn .mq-ico, .m-recall-btn .mq-ico, .m-sticker-btn .mq-ico { font-size: 12px; line-height: 1; }
+.m-quote-btn:hover, .m-att-btn:hover, .m-sticker-btn:hover { color: var(--accent); border-color: var(--accent); }
 .m-recall-btn:hover { color: #c0504d; border-color: #c0504d; }
 .m-recall-btn:disabled { opacity: .55; cursor: default; }
 /* 分享挑选模式下点消息是「勾选」，发送不可用时也没有操作入口 */
@@ -1462,7 +1560,7 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
    只是把那张小位图拉伸 —— 一张 2000×4720 的长图在 159px 的布局盒上放大 12.6 倍，
    100% 也是糊的。只在动画/手势期间挂（lb-wc），停下就摘掉，浏览器会按当前缩放重新栅格化。 */
 #lightbox-img.lb-wc { will-change: transform; }
-#lightbox-img.lb-anim { transition: transform .18s cubic-bezier(.2, .7, .3, 1); }
+#lightbox-img.lb-anim { transition: transform .2s cubic-bezier(.16, 1, .3, 1); }   /* 与进入同一条 easeOutExpo：双击/± 缩放不抢拍 */
 /* 抓取光标为什么自绘：`grab/grabbing` 在 Windows 光标方案里没有对应形状，Chromium 用的是内置
    黑色手型位图（白描边），放在深色灯箱上又黑又突兀，和系统里那只白色 `pointer`（链接手）也对不上。
    CSS 只能换形状、不能改系统光标颜色，所以这里内嵌两只 32×32 自绘 PNG（白填充 + 深色描边，热点取掌心）。 */
@@ -1514,6 +1612,27 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 }
 #lightbox-progress.indet .lb-bar-fill { width: 100%; animation: lbPulse 1.2s ease-in-out infinite; }
 @keyframes lbPulse { 0%, 100% { opacity: .30; } 50% { opacity: .85; } }
+/* 点开大图前在缩略图上的加载遮罩（不打开灯箱；加载完成才弹出大图） */
+.lb-preload {
+  position: fixed; z-index: 99; pointer-events: none; overflow: hidden;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 5px; background: rgba(10, 12, 16, .55);
+  -webkit-backdrop-filter: blur(1px); backdrop-filter: blur(1px);
+}
+.lb-preload-bar {
+  width: 58%; max-width: 92px; height: 3px; border-radius: 3px;
+  background: rgba(255,255,255,.24); overflow: hidden;
+}
+.lb-preload-bar i {
+  display: block; height: 100%; width: 0%; border-radius: 3px;
+  background: #f2a54b; transition: width .15s ease;
+}
+.lb-preload.indet .lb-preload-bar i { width: 100%; animation: lbPulse 1.2s ease-in-out infinite; }
+.lb-preload-pct {
+  max-width: 90%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: #e8eaee; font-size: 10px; line-height: 1.2; font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 2px rgba(0,0,0,.55);
+}
 .lb-close, .lb-btn {
   position: fixed; top: 18px; right: 22px;
   width: 40px; height: 40px; border-radius: 50%;
@@ -1543,6 +1662,12 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
   cursor: pointer; user-select: none;
 }
 .lb-chip:hover { background: rgba(255,255,255,.26); }
+.lb-chip.hidden { display: none; }
+.lb-live-toggle {
+  top: 64px;
+  font-weight: 500;
+  letter-spacing: .3px;
+}
 .lb-count {
   position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 2;
   color: #d3d7de; font-size: 12.5px; letter-spacing: .5px;
@@ -1602,6 +1727,28 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 @media (max-width: 1100px) {
   #panel { width: 300px; flex-basis: 300px; }
   #sidebar { --side-w: 250px; }
+}
+
+/* 窄窗口 / 分屏：中央对话区要保留最小可用宽度。
+   旧规则只缩左右栏，760px 且两侧栏都打开时中央区被挤到 0（群名宽 0、输入框 26px）。
+   980px 以下继续缩栏宽，860px 以下右栏改成覆盖层，不再和对话区抢宽度。 */
+@media (max-width: 980px) {
+  #panel { width: 280px; flex-basis: 280px; }
+  #sidebar { --side-w: 210px; }
+}
+@media (max-width: 860px) {
+  /* 右栏不再浮在对话区上：参与布局，打开时由脚本自动折叠左栏（见 syncNarrowSidebar），
+     中央区始终保留可用宽度；窄屏下也不提供拖动改宽（会挤爆中央区）。 */
+  #panel { width: clamp(260px, 46vw, 340px); flex-basis: clamp(260px, 46vw, 340px); }
+  #panel-resizer { display: none; }
+  #main { min-width: 0; }
+}
+@media (max-width: 720px) {
+  #sidebar { --side-w: 180px; }
+  .chat-title { min-width: 110px; }
+  .chat-title .name { font-size: 14px; }
+  .cp-target-btn { max-width: 120px; }
+  .cp-target-name { max-width: 76px; }
 }
 
 /* 黑名单消息：默认打码 / 隐藏，点一下看原文（按群设置，只影响本机显示） */
@@ -1696,7 +1843,7 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 
 /* 每栏吸附日期标签（top 与群名条高度严格对齐，避免中间露缝） */
 .mg-dsep {
-  position: sticky; top: 32px; z-index: 3;
+  position: sticky; top: 32px; z-index: 4;   /* 高于「上次看到这里」线（z3）：吸顶时把线挡住 */
   display: flex; align-items: center; gap: 8px;
   padding: 5px 0 3px; background: var(--bg);
   color: var(--text-3); font-size: 11.5px; user-select: none;
@@ -1892,7 +2039,8 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
   padding: 10px 18px;
   background: var(--bg-elev);
   border-top: 1px solid var(--border);
-  z-index: 4;
+  /* 高于 #date-float(7) / #new-pill(6)：表情面板向上展开时不能被聊天日期条盖住 */
+  z-index: 8;
 }
 .composer.hidden { display: none; }
 
@@ -1954,7 +2102,7 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 .cp-btn.active { background: var(--accent-soft); color: var(--accent); }
 
 #cp-text {
-  flex: 1 1 auto; min-height: 38px; max-height: 168px;
+  flex: 1 1 auto; min-width: 120px; min-height: 38px; max-height: 168px;
   padding: 8px 12px; resize: none; overflow-y: auto;
   border: 1px solid var(--border-strong); border-radius: 10px;
   background: var(--bg); color: var(--text);
@@ -2072,7 +2220,7 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
   padding: 6px 8px 7px; border-top: 1px solid var(--border);
   order: 2;                    /* DOM 在面板前，视觉放最下面 */
 }
-.cp-emoji-grid, .cp-fav-pane { order: 1; }
+.cp-emoji-grid, .cp-fav-pane, .cp-sticker-pane, .cp-official-pane { order: 1; }
 .cp-emoji-tabs {
   display: flex; gap: 2px; flex: 1 1 100%; min-width: 0;
   flex-wrap: wrap; align-content: flex-start;
@@ -2106,42 +2254,45 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 .cp-face:hover { background: var(--hover); }
 .cp-face img { width: 22px; height: 22px; object-fit: contain; }
 
-.cp-fav-pane { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 150px; overflow: hidden; }
-.cp-fav-pane.hidden { display: none; }
-.cp-fav-tools {
+.cp-fav-pane, .cp-sticker-pane, .cp-official-pane { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 150px; overflow: hidden; }
+.cp-fav-pane.hidden, .cp-sticker-pane.hidden, .cp-official-pane.hidden { display: none; }
+.cp-fav-tools, .cp-sticker-tools, .cp-official-tools {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 7px 8px 3px;
 }
-.cp-fav-grid {
+.cp-sticker-tip, .cp-official-tip { flex: 1 1 100%; font-size: 11px; line-height: 1.5; color: var(--text-3); }
+.cp-fav-grid, .cp-sticker-grid, .cp-official-grid {
   flex: 1 1 auto; overflow-y: auto; padding: 4px 8px 8px;
   display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px;
 }
-.cp-fav-item { position: relative; min-width: 0; }
-.cp-fav-pick {
+.cp-fav-item, .cp-sticker-item, .cp-official-item { position: relative; min-width: 0; }
+.cp-fav-pick, .cp-sticker-pick, .cp-official-pick {
   width: 100%; height: 76px; padding: 3px; display: flex; align-items: center;
   justify-content: center; border: 1px solid var(--border); border-radius: 8px;
   background: var(--bg); cursor: pointer; overflow: hidden;
 }
-.cp-fav-pick:hover { border-color: var(--accent); background: var(--accent-soft); }
-.cp-fav-pick img { max-width: 100%; max-height: 68px; object-fit: contain; }
-.cp-fav-anim {
+.cp-fav-pick:hover, .cp-sticker-pick:hover, .cp-official-pick:hover { border-color: var(--accent); background: var(--accent-soft); }
+.cp-fav-pick img, .cp-sticker-pick img, .cp-official-pick img { max-width: 100%; max-height: 68px; object-fit: contain; }
+.cp-fav-anim, .cp-sticker-anim, .cp-official-anim {
   position: absolute; left: 5px; bottom: 5px; padding: 0 4px;
   border-radius: 4px; background: rgba(0,0,0,.58); color: #fff;
   font-size: 10px; line-height: 15px; pointer-events: none;
 }
-.cp-fav-del {
+.cp-fav-del, .cp-sticker-del, .cp-official-del {
   position: absolute; right: 2px; top: 2px; width: 19px; height: 19px;
   display: flex; align-items: center; justify-content: center;
   border: 0; border-radius: 50%; background: rgba(0,0,0,.52); color: #fff;
   font-size: 11px; line-height: 1; cursor: pointer; opacity: 0;
 }
-.cp-fav-item:hover .cp-fav-del, .cp-fav-del:focus-visible { opacity: 1; }
-.cp-fav-del:hover { background: #e5533d; }
-.cp-fav-empty { padding: 10px; color: var(--text-3); font-size: 12px; line-height: 1.55; }
-.cp-fav-empty.hidden { display: none; }
-.cp-fav-status { min-height: 18px; padding: 0 9px 7px; font-size: 11.5px; color: var(--text-3); }
-.cp-fav-status.err { color: #e5533d; }
-.cp-fav-status.ok { color: #2fbf71; }
+.cp-fav-item:hover .cp-fav-del, .cp-fav-del:focus-visible,
+.cp-sticker-item:hover .cp-sticker-del, .cp-sticker-del:focus-visible,
+.cp-official-item:hover .cp-official-del, .cp-official-del:focus-visible { opacity: 1; }
+.cp-fav-del:hover, .cp-sticker-del:hover, .cp-official-del:hover { background: #e5533d; }
+.cp-fav-empty, .cp-sticker-empty, .cp-official-empty { padding: 10px; color: var(--text-3); font-size: 12px; line-height: 1.55; }
+.cp-fav-empty.hidden, .cp-sticker-empty.hidden, .cp-official-empty.hidden { display: none; }
+.cp-fav-status, .cp-sticker-status, .cp-official-status { min-height: 18px; padding: 0 9px 7px; font-size: 11.5px; color: var(--text-3); }
+.cp-fav-status.err, .cp-sticker-status.err, .cp-official-status.err { color: #e5533d; }
+.cp-fav-status.ok, .cp-sticker-status.ok, .cp-official-status.ok { color: #2fbf71; }
 
 /* 从剪贴板粘贴的确认对话框（只有 Ctrl+V 才弹；文件选择器/拖拽直接发） */
 .cp-confirm-dialog {

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -75,11 +76,11 @@ def _fake_git(tree, contents=None):
 class ReleaseBuildGuardTest(unittest.TestCase):
     """打包前的敏感路径/内容自检：用假的 git 树，不碰真实仓库。"""
 
-    def _build(self, tree, contents=None, check=None):
+    def _build(self, tree, contents=None, check=None, **kw):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(mr, "_git", _fake_git(tree, contents)), \
                 mock.patch.object(mr, "OUT_DIR", Path(tmp)):
-            zip_path = mr.build("HEAD")
+            zip_path = mr.build("HEAD", **kw)
             if check is not None:
                 check(zip_path)
             return zip_path
@@ -87,28 +88,134 @@ class ReleaseBuildGuardTest(unittest.TestCase):
     def test_tracked_but_unlisted_sensitive_path_is_rejected(self):
         tree = sorted(mr.REQUIRED) + ["config.json"]
         with self.assertRaises(SystemExit) as cm:
-            self._build(tree)
+            self._build(tree, verify=False)
         self.assertIn("config.json", str(cm.exception))
 
     def test_config_json_backup_in_tree_is_rejected(self):
         tree = sorted(set(mr.REQUIRED) | {"config.json.bak", "config.backup.json"})
         with self.assertRaises(SystemExit) as cm:
-            self._build(tree)
+            self._build(tree, verify=False)
         msg = str(cm.exception)
         self.assertIn("config.json.bak", msg)
         self.assertIn("config.backup.json", msg)
 
     def test_private_key_content_is_rejected(self):
         contents = {"backend/main.py":
-                    b"-----BEGIN " + b"ENCRYPTED " + b"PRIVATE KEY-----\n"}
+                    b"-----BEGIN " + b"ENCRYPTED " + b"PRIVATE KEY-----\\n"}
         with self.assertRaises(SystemExit) as cm:
-            self._build(sorted(mr.REQUIRED), contents)
+            self._build(sorted(mr.REQUIRED), contents, verify=False)
         self.assertIn("私钥", str(cm.exception))
 
     def test_clean_tree_builds(self):
         def check(zip_path):
             self.assertTrue(Path(zip_path).exists(), zip_path)
-        self._build(sorted(mr.REQUIRED), check=check)
+        self._build(sorted(mr.REQUIRED), check=check, verify=False)
+
+    # ── 凭证内容 / 缺失文件 / 模块完整性 ─────────────────────
+
+    def test_session_token_in_content_is_rejected_without_echoing_it(self):
+        token = b"_2A25" + b"Zx9Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0Lz" * 2
+        contents = {"backend/main.py": b'GSID = "' + token + b'"\n'}
+        with self.assertRaises(SystemExit) as cm:
+            self._build(sorted(mr.REQUIRED), contents, verify=False)
+        msg = str(cm.exception)
+        self.assertIn("backend/main.py", msg)
+        self.assertIn("凭证", msg)
+        self.assertNotIn(b"Zx9Qw8Er", msg.encode("utf-8"),
+                         "报错信息里不能出现命中的凭证内容")
+
+    def test_missing_required_file_hint_says_uncommitted(self):
+        tree = sorted(mr.REQUIRED - {"stop.bat"})
+        self.assertTrue((mr.ROOT / "stop.bat").is_file(), "本用例假设工作区里有 stop.bat")
+        with self.assertRaises(SystemExit) as cm:
+            self._build(tree, verify=False)
+        msg = str(cm.exception)
+        self.assertIn("stop.bat", msg)
+        self.assertIn("工作区有", msg)
+
+    def test_missing_required_file_hint_says_absent(self):
+        tree = sorted(mr.REQUIRED - {"docs/CHANGELOG.md"})
+        with tempfile.TemporaryDirectory() as empty:
+            with mock.patch.object(mr, "ROOT", Path(empty)):
+                with self.assertRaises(SystemExit) as cm:
+                    self._build(tree, verify=False)
+        self.assertIn("仓库里没有", str(cm.exception))
+
+    def test_missing_imported_module_is_rejected(self):
+        """包里有 backend/main.py 却没有 official_stickers.py：解压后必然 ImportError。"""
+        required = mr.REQUIRED - {"backend/official_stickers.py"}
+        tree = sorted(required)
+        contents = {"backend/main.py":
+                    b"from . import official_stickers\nfrom backend import stickers\n"}
+        with mock.patch.object(mr, "REQUIRED", required):
+            with self.assertRaises(SystemExit) as cm:
+                self._build(tree, contents, verify=False)
+        msg = str(cm.exception)
+        self.assertIn("official_stickers", msg)
+        self.assertIn("模块引用不完整", msg)
+
+    def test_check_only_writes_no_zip(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(mr, "_git", _fake_git(sorted(mr.REQUIRED))), \
+                mock.patch.object(mr, "OUT_DIR", Path(tmp)):
+            got = mr.build("HEAD", check_only=True)
+            self.assertIsNone(got)
+            self.assertEqual(list(Path(tmp).glob("*.zip")), [])
+
+    def test_required_covers_new_entrypoints(self):
+        for p in ("start-background.vbs", "stop.bat",
+                  "scripts/launch_background.py", "scripts/stop_background.py",
+                  "scripts/_procutil.py", "backend/official_stickers.py",
+                  "backend/stickers.py"):
+            self.assertIn(p, mr.REQUIRED, p)
+
+
+class VerifyPackageTest(unittest.TestCase):
+    """解压自检：清单哈希 + 语法 + import backend.main。"""
+
+    def _make_zip(self, tmp: Path, *, tamper=False) -> Path:
+        files = {p: b"# placeholder\\n" for p in mr.REQUIRED}
+        files["backend/main.py"] = b"import os\n"
+        manifest = {"format": 1, "version": "0.0.1", "tag": "v0.0.1", "commit": "0" * 40,
+                    "files": {p: {"size": len(d), "sha256": mr._sha256(d)}
+                              for p, d in files.items()}}
+        if tamper:
+            manifest["files"]["backend/main.py"]["sha256"] = "0" * 64
+        zip_path = tmp / "pkg.zip"
+        with zipfile.ZipFile(zip_path, "w") as z:
+            for p, data in files.items():
+                z.writestr(f"{mr.ZIP_ROOT}/{p}", data)
+            z.writestr(f"{mr.ZIP_ROOT}/{mr.MANIFEST_ENTRY}",
+                       json.dumps(manifest).encode("utf-8"))
+        return zip_path
+
+    def test_valid_package_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mr._verify_package(self._make_zip(Path(tmp)))
+
+    def test_hash_mismatch_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(SystemExit) as cm:
+                mr._verify_package(self._make_zip(Path(tmp), tamper=True))
+        self.assertIn("哈希", str(cm.exception))
+
+    def test_missing_required_entry_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._make_zip(Path(tmp))
+            # 重写一个缺少 stop.bat 的包
+            with zipfile.ZipFile(path) as z:
+                keep = {n: z.read(n) for n in z.namelist()
+                        if not n.endswith("stop.bat") and not n.endswith(mr.MANIFEST_ENTRY)}
+            manifest = {"files": {n.split("/", 1)[1]: {"sha256": mr._sha256(d)}
+                                  for n, d in keep.items()}}
+            with zipfile.ZipFile(path, "w") as z:
+                for n, d in keep.items():
+                    z.writestr(n, d)
+                z.writestr(f"{mr.ZIP_ROOT}/{mr.MANIFEST_ENTRY}",
+                           json.dumps(manifest).encode("utf-8"))
+            with self.assertRaises(SystemExit) as cm:
+                mr._verify_package(path)
+        self.assertIn("stop.bat", str(cm.exception))
 
 
 class ReleaseBatchLineEndingTest(unittest.TestCase):
@@ -127,7 +234,7 @@ class ReleaseBatchLineEndingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(mr, "_git", _fake_git(tree, contents)), \
                 mock.patch.object(mr, "OUT_DIR", Path(tmp)):
-            mr.build("HEAD")
+            mr.build("HEAD", verify=False)
             zips = list(Path(tmp).glob("*.zip"))
             self.assertEqual(len(zips), 1, zips)
             with zipfile.ZipFile(zips[0]) as z:

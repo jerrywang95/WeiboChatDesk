@@ -164,7 +164,7 @@
     </div>
 
     <div id="new-pill" class="hidden" role="group" aria-label="新消息跳转">
-      <button id="new-pill-first" class="np-seg" title="跳到第一条未读"><span id="new-pill-n"></span> 条新消息</button>
+      <button id="new-pill-first" class="np-seg" title="跳到第一条未读（本地未读：按已读水位统计，重连补抓的历史消息不计入）"><span id="new-pill-n"></span> 条新消息</button>
       <button id="new-pill-latest" class="np-seg np-arrow" title="跳到最新" aria-label="跳到最新">↓</button>
     </div>
     <div id="ctx-loading" class="hidden">正在加载上下文…</div>
@@ -246,7 +246,28 @@
           <div id="cp-fav-empty" class="cp-fav-empty hidden">还没有收藏。可以把本机图片/GIF 加进来，或点消息图片左上角的「☆」收藏。</div>
           <div id="cp-fav-status" class="cp-fav-status" role="status"></div>
         </div>
+        <div id="cp-sticker-pane" class="cp-sticker-pane hidden" role="tabpanel" aria-label="表情包">
+          <div class="cp-sticker-tools">
+            <button type="button" id="cp-sticker-add" class="mini-btn">＋ 添加自定义表情</button>
+            <span class="cp-sticker-tip">点群里的表情「☆」收藏 · 点表情直接发送（首次发送时自动上传）</span>
+          </div>
+          <div id="cp-sticker-grid" class="cp-sticker-grid"></div>
+          <div id="cp-sticker-empty" class="cp-sticker-empty hidden">还没有表情。上传本机 GIF/图片，或点群里动画表情左上角的「☆」收藏。</div>
+          <div id="cp-sticker-status" class="cp-sticker-status" role="status"></div>
+        </div>
+        <div id="cp-official-pane" class="cp-official-pane hidden" role="tabpanel" aria-label="官方收藏">
+          <div class="cp-official-tools">
+            <button type="button" id="cp-official-sync" class="mini-btn">⟳ 同步</button>
+            <button type="button" id="cp-official-add" class="mini-btn">＋ 上传到官方收藏</button>
+            <span class="cp-official-tip">与手机 App 的自定义表情收藏同步 · 点表情直接发送</span>
+          </div>
+          <div id="cp-official-grid" class="cp-official-grid"></div>
+          <div id="cp-official-empty" class="cp-official-empty hidden">还没有官方收藏。上传图片/GIF，或在手机 App 里添加后点「同步」。</div>
+          <div id="cp-official-status" class="cp-official-status" role="status"></div>
+        </div>
         <input type="file" id="cp-fav-input" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+        <input type="file" id="cp-sticker-input" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" multiple hidden>
+        <input type="file" id="cp-official-input" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" multiple hidden>
       </div>
     </div>
 
@@ -406,6 +427,8 @@
   <div id="lb-prev" class="lb-nav hidden" title="上一张 (←)">‹</div>
   <div id="lb-next" class="lb-nav hidden" title="下一张 (→)">›</div>
   <div id="lb-jump" class="lb-chip hidden" title="跳到这张图片所在的消息">📍 跳到消息</div>
+  <div id="lb-live-toggle" class="lb-chip lb-live-toggle hidden" role="button" tabindex="0"
+       title="切换实况照片的静图 / 视频">◉ 静图</div>
   <div id="lb-count" class="lb-count hidden"></div>
   <div id="lb-zoom" class="lb-zoom hidden">
     <button id="lb-zoom-out" type="button" title="缩小 (-)">−</button>

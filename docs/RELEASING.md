@@ -43,10 +43,23 @@ macOS 打包命令为 `.venv/bin/python scripts/make_release.py`，也支持 `--
 5. 打包：
 
    ```bat
+   :: 先只做检查（敏感路径 / 凭证内容 / 必需文件 / 模块完整性），不生成 ZIP
+   .venv\Scripts\python.exe scripts\make_release.py --check
    .venv\Scripts\python.exe scripts\make_release.py --ref v0.3.0
    :: 未打标签的构建会写成 0.0.0-dev，只用于自测，不能发布
    .venv\Scripts\python.exe scripts\make_release.py --version v0.3.0   :: 临时覆盖版本号
    ```
+
+   打包脚本会做四类自检，任何一项失败都**不会**生成发布包：
+
+   - 整棵 Git 树的敏感路径检查（`data/`、数据库、`config.json*`、`*.pem` 等）；
+   - 文件内容里的私钥标记与**账号凭证**（`_2A…` gsid、`gsid =` 赋值、`SUB=` Cookie）；
+     报错只给文件路径和类型，不打印命中的内容；
+   - 必需文件清单（缺文件时区分「工作区有但没提交」和「仓库里没有」）；
+   - 包内 import 完整性：入口脚本引用的本地模块必须也在包里，否则解压后必然 ImportError。
+
+   打包完成后默认再做一次**解压自检**：校验 `upgrade-manifest.json` 的哈希、编译所有 `.py`、
+   在临时目录里 `import backend.main`（临时配置，不联网）。排障时可用 `--no-verify` 跳过。
 
 5.1 打包会在 ZIP 根目录生成 `version.json` 和 `upgrade-manifest.json`：
    - `version.json`：`{"version":"0.3.0","tag":"v0.3.0","commit":"...","source":"release"}`；

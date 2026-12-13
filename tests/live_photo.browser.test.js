@@ -135,7 +135,7 @@ function inside(label, inner, outer) {
   const R = {};
   const names = ["landscapeWide", "rotations", "resizeDuringHover", "errorRestore",
                  "playReject", "detachedDuringHover", "lateReject", "favoritePicker",
-                 "promoteContinuity"];
+                 "promoteContinuity", "galleryLive", "preloadOverlay"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -179,6 +179,45 @@ function inside(label, inner, outer) {
       const d = R.landscapeWide;
       assert.strictEqual(d.lightboxOpen, true, "点击实况图片没有打开灯箱");
       assert.strictEqual(d.lightboxVideoShown, true, "灯箱没有显示实况视频层");
+    });
+
+    check("galleryLive: 实况照片与普通图片按时间串联，翻到实况默认播视频", () => {
+      const d = R.galleryLive; assert(d, "用例未跑");
+      assert.strictEqual(d.open, true, "点击普通图片没有打开灯箱");
+      assert.strictEqual(d.firstCount, "1 / 3", `第一张计数错误：${d.firstCount}`);
+      assert.strictEqual(d.firstVideoHidden, true, "普通图片不应显示视频层");
+      assert.strictEqual(d.secondCount, "2 / 3", `实况计数错误：${d.secondCount}`);
+      assert.strictEqual(d.secondVideoShown, true, "翻到实况照片没有默认显示视频");
+      assert.strictEqual(d.secondImageHidden, true, "实况视频显示时图片应隐藏");
+      assert(d.secondVideoSrc, "实况视频没有 src");
+      assert.strictEqual(d.thirdCount, "3 / 3", `第三张计数错误：${d.thirdCount}`);
+      assert.strictEqual(d.thirdVideoHidden, true, "翻走实况后视频层没有收起");
+      assert.strictEqual(d.thirdImageHidden, false, "翻走实况后图片没有恢复");
+      assert.strictEqual(d.closed, true, "灯箱没有关闭");
+    });
+
+    check("galleryLive: 实况照片可在静图/视频之间切换", () => {
+      const d = R.galleryLive; assert(d, "用例未跑");
+      assert.strictEqual(d.liveToggleVisible, true, "实况照片没有显示静图/视频切换按钮");
+      assert.strictEqual(d.afterStillVideoHidden, true, "切静图后视频层没有收起");
+      assert.strictEqual(d.afterStillImageHidden, false, "切静图后图片没有显示");
+      assert.strictEqual(d.afterVideoVideoShown, true, "切回视频后视频层没有显示");
+      assert.strictEqual(d.afterVideoImageHidden, true, "切回视频后图片没有隐藏");
+    });
+
+    check("preloadOverlay: 先在缩略图上显示进度，加载完成再开灯箱", () => {
+      const d = R.preloadOverlay; assert(d, "用例未跑");
+      assert.strictEqual(d.preOpen, true, "点击后没有在小图上显示加载遮罩");
+      assert(d.prePct && d.prePct !== "加载中…", `遮罩没有显示真实进度：${d.prePct}`);
+      assert.strictEqual(d.lightboxClosed, true, "加载期间不应提前打开灯箱");
+      assert(d.moved && d.preRect && Math.abs(d.preRect.y - d.moved.y) <= 2,
+        `加载中消息移动后遮罩没有跟随：${JSON.stringify([d.moved, d.preRect])}`);
+      assert.strictEqual(d.open, true, "加载完成后灯箱没有打开");
+      assert.strictEqual(d.preGone, true, "灯箱打开后加载遮罩仍然残留");
+      assert.strictEqual(d.progressHidden, true, "灯箱打开后仍在灯箱里跑进度条");
+      assert.strictEqual(d.imgShown, true, "灯箱没有显示预加载完成的大图");
+      assert.strictEqual(d.imgSrcIsBlob, true, "灯箱没有复用预加载得到的 Blob");
+      assert.strictEqual(d.closed, true, "灯箱没有关闭");
     });
 
     // ── 旋转（竖图）与正方形 ───────────────────────────────

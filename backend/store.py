@@ -764,6 +764,81 @@ def _raw_find(obj, key, depth=0):
     return None
 
 
+def _video_cover_url(v) -> str:
+    """page_info / media_info 里各种封面写法 → 可直连的图片 URL。"""
+    if isinstance(v, str):
+        s = v.strip()
+        if s.startswith(("http://", "https://")):
+            return s
+        if re.fullmatch(r"[0-9a-zA-Z]{10,}", s):          # 有时 page_pic 只给 pid
+            return "https://wx1.sinaimg.cn/large/%s.jpg" % s
+        return ""
+    if isinstance(v, dict):
+        u = str(v.get("url") or "").strip()
+        if u.startswith(("http://", "https://")):
+            return u
+    return ""
+
+
+def weibo_page_video(page_info) -> dict | None:
+    """微博 status.page_info 里的视频（PC 接口、群分享的 status 都可能带）。
+
+    page_info 形如：
+      {"object_type":"video","object_id":"1034:5374853092671503",
+       "big_pic_info":{"pic_middle":{"url":...}, ...},
+       "media_info":{"duration":222,"video_orientation":"horizontal",
+                     "h5_url":"https://video.weibo.com/show?fid=1034:...",
+                     "video_title":"..."}}
+    只传 oid，播放时由 /api/video?oid= 重新签名（CDN 直链会过期）。
+    """
+    if not isinstance(page_info, dict):
+        return None
+    if str(page_info.get("object_type") or "").lower() != "video":
+        return None
+    mi = page_info.get("media_info") if isinstance(page_info.get("media_info"), dict) else {}
+    oid = str(page_info.get("object_id") or "").strip()
+    if not re.fullmatch(r"\d{1,6}:\d{6,25}", oid):
+        mid = str(mi.get("media_id") or page_info.get("page_id") or "").strip()
+        oid = ("1034:" + mid) if re.fullmatch(r"\d{6,25}", mid) else ""
+    if not oid:
+        h5 = str(mi.get("h5_url") or page_info.get("page_url") or "")
+        m = re.search(r"[?&]fid=(\d{1,6}:\d{6,25})", h5)
+        if m:
+            oid = m.group(1)
+    if not oid:
+        return None
+    cover = ""
+    for bp in (page_info.get("big_pic_info"), mi.get("big_pic_info")):
+        if cover:
+            break
+        if isinstance(bp, dict):
+            for k in ("pic_middle", "pic_big", "pic_small"):
+                cover = _video_cover_url(bp.get(k))
+                if cover:
+                    break
+    if not cover:
+        cover = _video_cover_url(page_info.get("page_pic"))
+    try:
+        dur = float(mi.get("duration") or page_info.get("duration") or 0)
+    except Exception:
+        dur = 0.0
+    title = str(mi.get("video_title") or mi.get("kol_title")
+                or page_info.get("content1") or mi.get("name") or "").strip()[:160]
+    href = share_https_url(str(mi.get("h5_url") or page_info.get("page_url") or "").strip())
+    if not href:
+        href = "https://video.weibo.com/show?fid=" + oid
+    return {
+        "oid": oid,
+        "play": "/api/video?oid=" + _urlquote(oid, safe=":"),
+        "cover": cover,
+        "duration": dur,
+        "orientation": str(mi.get("video_orientation")
+                           or page_info.get("video_orientation") or ""),
+        "title": title,
+        "href": href,
+    }
+
+
 def _video_link_payload(uo_json: str) -> dict | None:
     """链接分享里的**微博视频**：从 url_objects 离线取 oid / 封面 / 时长。
 
@@ -891,7 +966,9 @@ def _live_photo_payload(d: dict) -> dict | None:
         if m:
             src = m.group(1)
         u = "https://upload.api.weibo.com/2/mss/msget?fid=%s&source=%s" % (vfid, src)
-        return {"video": "/api/video?u=" + _urlquote(u, safe="")}
+        # rv：实况视频的「转正」逻辑版本。服务端会把旋转烘进像素，但浏览器对同一个 URL
+        # 有 24h 的 HTTP 缓存；换实现时必须换 URL，否则用户还会看到旧的（转错方向的）缓存。
+        return {"video": "/api/video?u=" + _urlquote(u, safe="") + "&rv=2"}
     except Exception:
         return None
 
@@ -977,14 +1054,22 @@ def _status_url(st: dict) -> str:
 
 
 def _status_brief(st: dict) -> dict:
-    """博文摘要：作者 / 正文 / 配图 / 时间 / 原文链接 / 是否截断。"""
+    """博文摘要：作者 / 正文 / 配图 / 视频 / 时间 / 原文链接 / 是否截断。"""
     stext = _clean_post_text(st.get("longTextContent") or "") or \
         _clean_post_text(st.get("text") or "")
     user = st.get("user") if isinstance(st.get("user"), dict) else {}
+    vid = weibo_page_video(st.get("page_info"))
+    try:
+        biz_ids = st.get("biz_ids") if isinstance(st.get("biz_ids"), list) else []
+        page_type = int(st.get("page_type") or 0)
+    except Exception:
+        biz_ids, page_type = [], 0
     return {
         "author": str(user.get("screen_name") or ""),
         "text": stext[:600],
         "pics": _status_pics(st),
+        "video": vid,
+        "has_video": bool(vid) or page_type == 96 or 230444 in (biz_ids or []),
         "created": str(st.get("created_at") or ""),
         "url": _status_url(st),
         "truncated": (bool(st.get("isLongText"))
@@ -1018,6 +1103,8 @@ def _cards_from_url_objects(uo_json: str) -> list[dict]:
                     "url": url, "title": brief["author"], "desc": brief["text"],
                     "pic": pics[0]["large"] if pics else "",
                     "pics": pics,
+                    "video": brief.get("video"),
+                    "has_video": bool(brief.get("has_video")),
                     "kind": "weibo", "author": brief["author"],
                     "created": brief["created"],
                     "truncated": brief["truncated"],
@@ -1440,6 +1527,39 @@ def _fetch_rows(gids, ids: list[int]) -> list[dict]:
     by_id = {r["id"]: r for r in rows}
     ordered = [by_id[i] for i in ids if i in by_id]
     return [enrich_row(r, cfg) for r in ordered]
+
+
+def unread_counts(gids, read_map: dict | None = None) -> dict[int, int]:
+    """各群「晚于本地已读水位」的消息条数（前端角标/胶囊的校准值）。
+
+    口径与 `group_overview()` 完全一致：`COUNT(*) WHERE gid=? AND created_at>水位`。
+    只 COUNT、不取消息，给前端在切群/回到窗口/读完一批之后校准用。
+
+    ``gids`` 允许单个群号或任何可迭代对象：调用方（HTTP 层）做严格校验，
+    这里再归一一次，避免把 int 直接丢进 `for` 循环抛 TypeError。
+    """
+    read_map = read_map or {}
+    if isinstance(gids, (int, str)) or not hasattr(gids, "__iter__"):
+        gids = [gids]
+    wanted: list[int] = []
+    for gid in gids:
+        try:
+            g = int(gid)
+        except (TypeError, ValueError):
+            raise ValueError(f"群号无效：{gid!r}")
+        if g not in wanted:
+            wanted.append(g)
+    conn = connect_ro()
+    try:
+        out: dict[int, int] = {}
+        for g in wanted:
+            ts = int(read_map.get(g) or 0)
+            out[g] = _q(conn,
+                """SELECT COUNT(*) FROM messages INDEXED BY idx_msg_gid_ctime
+                   WHERE gid=? AND created_at>?""", (g, ts)).fetchone()[0]
+        return out
+    finally:
+        conn.close()
 
 
 def page(gids, before_ts: int | None = None, before_id: int | None = None,
@@ -2063,6 +2183,26 @@ def fetch_by_mids(gid: int, mids: list[str]) -> list[dict]:
     return out
 
 
+def raw_by_mids(gid: int, mids: list[str]) -> list[dict]:
+    """按 mid 取**未富化**的库内行（含 pic_infos / url_objects / raw_json）。
+
+    表情收藏要从原始报文里取 pid：富化后的消息只保留代理 URL，拿不到图片 ID。
+    gid 必须一起传，避免同 mid 跨群串数据。
+    """
+    mids = [str(m).strip() for m in (mids or []) if str(m).strip()][:30]
+    if not mids:
+        return []
+    conn = connect_ro()
+    try:
+        marks = ",".join("?" * len(mids))
+        rows = _message_query(conn,
+            f"SELECT {_COLS} FROM messages WHERE gid=? AND mid IN ({marks})",
+            (int(gid), *mids)).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
 _ov_cache: dict = {}
 
 
@@ -2221,6 +2361,12 @@ _AVATAR_TTL = 600.0
 _GROUP_NAMES_CACHE: dict = {"t": 0.0, "data": None}
 _CONC_CACHE: dict = {}
 _CONC_TTL = 300.0
+
+
+def invalidate_group_names() -> None:
+    """群资料更新后让群名缓存立即失效（否则保存完仍显示旧名/群号）。"""
+    _GROUP_NAMES_CACHE["data"] = None
+    _GROUP_NAMES_CACHE["t"] = 0.0
 
 
 def group_names() -> dict:

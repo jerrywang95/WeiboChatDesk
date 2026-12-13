@@ -221,11 +221,26 @@ def inspect_install(install: Path) -> list[str]:
     return errs
 
 
+def _normalize_host(host: str) -> str:
+    """配置里的监听地址 → 真正能连的地址。
+
+    与 backend/settings.normalize_host 保持一致：通配地址落到本机回环，
+    `::` 实际监听在 `::1`；`[::1]` 要去掉方括号（socket 不认方括号，IPv6
+    字面量只在 URL 里才加）。
+    """
+    h = str(host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1].strip()
+    if h in ("", "*", "0.0.0.0"):
+        return "127.0.0.1"
+    if h == "::":
+        return "::1"
+    return h
+
+
 def service_endpoint(install: Path) -> tuple[str, int]:
     cfg = _read_json(Path(install) / "config.json")
-    host = str(cfg.get("host") or "127.0.0.1")
-    if host in ("0.0.0.0", "*", "::"):
-        host = "127.0.0.1"
+    host = _normalize_host(cfg.get("host") or "127.0.0.1")
     try:
         port = int(cfg.get("port") or 8766)
     except (TypeError, ValueError):

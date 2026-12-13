@@ -130,7 +130,10 @@ function yAsc(label, ms, mids) {
   const names = ["emptyColNew", "emptyColLate", "emptyAll", "asyncHeightTail",
                  "settleBound", "settleScrolling", "anchor", "systemAnchor", "foldAffectsOld",
                  "foldLateSummary", "summarySameTs", "tailAppendPerf", "emptySwitch",
-                 "lateBareGreet", "ctxExitToLatest"];
+                 "lateBareGreet", "ctxExitToLatest",
+                 "resumeMergePos", "resumeMergeSetChanged", "resumeMergeUnread",
+                 "seenMark", "seenMarkAllRead",
+                 "cardVideo", "cardVideoEnhance"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -342,8 +345,9 @@ function yAsc(label, ms, mids) {
       assert.strictEqual(d.posMode, "unread", `阅读位置不是第一条未读（${d.posMode}）`);
       assert.strictEqual(d.atBottomAfterBoot, false, `普通进入合并视图贴底了（first=${d.bootFirstMid}）`);
       assert(d.firstUnreadTop != null, "第一条未读不在 DOM 里");
-      assert(d.firstUnreadTop >= -24 && d.firstUnreadTop <= 120,
-        `第一条未读没有停在视口顶部（top=${d.firstUnreadTop}，首条=${d.bootFirstMid}）`);
+      // 模式 2 = 线居中：第一条未读应当落在视口中段（不是贴顶，也不是贴底）
+      assert(d.firstUnreadTop >= d.scH * 0.28 && d.firstUnreadTop <= d.scH * 0.75,
+        `第一条未读没有居中（top=${d.firstUnreadTop}，视口高=${d.scH}，首条=${d.bootFirstMid}）`);
     });
     check("ctxExitToLatest: 上下文「回到最新」必须贴底、不能跳回第一条未读", () => {
       const d = R.ctxExitToLatest; assert(d, "用例未跑");
@@ -353,6 +357,65 @@ function yAsc(label, ms, mids) {
       assert.strictEqual(d.exitAtBottom, true, `回到最新没贴底（gap=${d.exitGap}）`);
       assert.strictEqual(d.exitLastVisible, true, "最后一条消息不在视口内");
       assert.strictEqual(d.exitBannerHidden, true, "退出上下文后提示条还在");
+    });
+
+    // ── 断言：合并视图跨重启位置恢复 ──────────────────────
+    check("resumeMergePos: 合并视图有本机位置时停回锚点，不落到底部", () => {
+      const d = R.resumeMergePos; assert(d, "用例未跑");
+      assert.strictEqual(d.atBottom, false, `合并视图启动后贴底了（gap=${d.gap}）`);
+      assert.strictEqual(d.firstVisibleMid, d.anchorMid,
+        `视口首条不是上次离开的锚点（first=${d.firstVisibleMid}, anchor=${d.anchorMid}）`);
+      assert(d.anchorTop != null && d.anchorTop >= -24 && d.anchorTop <= 120,
+        `锚点没有停在视口顶部（top=${d.anchorTop}）`);
+    });
+    check("resumeMergeSetChanged: 合并范围/栏序变过时不套用旧位置", () => {
+      const d = R.resumeMergeSetChanged; assert(d, "用例未跑");
+      assert.strictEqual(d.atBottom, true, `换过合并范围后没有贴底（gap=${d.gap}）`);
+      assert.notStrictEqual(d.firstVisibleMid, d.anchorMid,
+        "gids 不一致的旧位置档案被错误套用了");
+    });
+    check("resumeMergeUnread: 首条未读在首屏之外时载入真正起点", () => {
+      const d = R.resumeMergeUnread; assert(d, "用例未跑");
+      assert.strictEqual(d.posMode, "unread", `阅读位置不是第一条未读（${d.posMode}）`);
+      assert.strictEqual(d.atBottom, false, `首条未读定位失败，贴底了（gap=${d.gap}）`);
+      assert(d.firstUnreadTop != null
+        && d.firstUnreadTop >= d.scH * 0.28 && d.firstUnreadTop <= d.scH * 0.75,
+        `首条未读没有居中（top=${d.firstUnreadTop}，视口高=${d.scH}，首条=${d.firstVisibleMid}）`);
+      assert(d.msgCount >= 50, `后台没有续载到最新（msgCount=${d.msgCount}）`);
+    });
+
+    // ── 断言：「上次看到这里」临时分割线 ──────────────────
+    check("seenMark: 已读水位处出现「上次看到这里」，且不占布局", () => {
+      const d = R.seenMark; assert(d, "用例未跑");
+      assert.strictEqual(d.exists, true, "没有出现「上次看到这里」分割线");
+      assert.strictEqual(d.text, "以下是新消息", `分割线文案不对：${d.text}`);
+      assert.strictEqual(d.inList, true, "分割线不在消息列表容器里");
+      assert.strictEqual(d.position, "absolute", `分割线参与布局了（position=${d.position}）`);
+      assert(d.markTop != null && d.boundaryTop != null,
+        `缺少定位数据：mark=${d.markTop}, boundary=${d.boundaryTop}`);
+      const refTop = d.groupTop != null ? d.groupTop : d.boundaryTop;
+      assert(Math.abs(d.markTop - (refTop - 20)) <= 3,
+        `分割线没有贴在第一条未读上方（mark=${d.markTop}, group=${refTop}, boundary=${d.boundaryTop}）`);
+    });
+    check("seenMarkAllRead: 全部已读时不画「上次看到这里」", () => {
+      const d = R.seenMarkAllRead; assert(d, "用例未跑");
+      assert.strictEqual(d.exists, false, "全部已读时仍画了「上次看到这里」");
+    });
+
+    // ── 断言：微博卡片里的视频 ──────────────────────────────
+    check("cardVideo: 离线 status 带视频时卡片内可播放", () => {
+      const d = R.cardVideo; assert(d, "用例未跑");
+      assert.strictEqual(d.exists, true, "卡片没有渲染视频封面");
+      assert.strictEqual(d.video, true, "点播放后卡片内没有出现 <video>");
+      assert.strictEqual(d.still, true, "点视频把消息列表弄丢了（<a> 默认跳转没拦住？）");
+      assert.strictEqual(d.tag, "DIV", `视频卡片不应是 <a>（tag=${d.tag}）`);
+      assert(/^https:\/\/weibo\.com\//.test(d.href || ""), `卡片链接不对：${d.href}`);
+    });
+    check("cardVideoEnhance: 联网预览补到的视频也要渲染并可播放", () => {
+      const d = R.cardVideoEnhance; assert(d, "用例未跑");
+      assert.strictEqual(d.exists, true, "联网补到视频后没有渲染视频封面");
+      assert.strictEqual(d.video, true, "点播放后卡片内没有出现 <video>");
+      assert(d.hint.includes("enhanced"), `卡片没有走增强路径：${d.hint}`);
     });
 
   } finally {

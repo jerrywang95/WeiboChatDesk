@@ -277,6 +277,24 @@ class HelpersTest(unittest.TestCase):
 class FinalSendVerifyTest(unittest.TestCase):
     """最终发送验收：HTTP 200 的 result=false / 缺少消息 ID 都不能算成功。"""
 
+    def test_send_timeout_is_unconfirmed_without_retry(self):
+        for fn in (send.send_group_text, send.send_dm_text):
+            with self.subTest(fn=fn.__name__), mock.patch.object(send, "_session") as session:
+                post = session.return_value.post
+                post.side_effect = send.requests.ReadTimeout()
+                with self.assertRaises(send.SendUnconfirmed) as ctx:
+                    fn(GID, "hi")
+                post.assert_called_once()
+                self.assertEqual(ctx.exception.code, "send_unconfirmed")
+                self.assertIn("核对聊天记录", str(ctx.exception))
+
+    def test_upload_init_timeout_is_still_a_failure(self):
+        session = mock.Mock()
+        session.post.side_effect = send.requests.ReadTimeout()
+        with self.assertRaises(send.SendError) as ctx:
+            send._post(session, "unused", {}, what="初始化上传")
+        self.assertEqual(ctx.exception.code, "send_failed")
+
     def test_http200_result_false_is_explicit_rejection(self):
         fake = FakeSession(lambda url, kw: {"result": False, "error_code": 99999})
         with mock.patch.object(send, "_session", return_value=fake):
@@ -395,7 +413,7 @@ class RecallApiTest(unittest.TestCase):
         with mock.patch.object(self.m.store, "fetch_by_mids",
                                return_value=(rows or [])), \
              mock.patch.object(self.m, "_send_info",
-                               return_value={"own_uid": 3285711065, "own_name": "示例我"}), \
+                               return_value={"own_uid": 10000099, "own_name": "示例我"}), \
              mock.patch.object(send, "recall_group_message", side_effect=fake_recall):
             return asyncio.run(self.m.api_recall(_SendReq(body)))
 

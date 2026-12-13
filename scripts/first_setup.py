@@ -251,7 +251,19 @@ def _choose(cfg: dict, groups: list[dict]) -> list[dict]:
             raise Cancelled()
         if not val:
             kept = [by_id[c] for c in cur if c in by_id]
-            if kept:
+            missing = [c for c in cur if c not in by_id]
+            if kept and not missing:
+                return kept
+            if kept and missing:
+                # 直接回车“保持不变”却会悄悄少监控几个群：先把要移除的群列出来，
+                # 默认继续（只保留可用群），输入 n 可以回到列表重新选。
+                print("注意：以下已配置的群不在本次「已加入」列表里，继续将不再监控："
+                      + "、".join(str(c) for c in missing))
+                ans = _ask("将只保留 " + "、".join(
+                    f"{g.get('name') or '(无名)'}({g['id']})" for g in kept)
+                    + "。输入 n 重新选择，其它任意键继续: ").strip().lower()
+                if ans in ("n", "no", "否"):
+                    continue
                 return kept
             if cur_set:
                 print("当前监控的群不在这次可选的已加入群列表里，不能原样保留；"
@@ -402,6 +414,25 @@ def main(root=None) -> int:
         # 合并写回：保留用户原有的其他配置项，只更新监控群；
         # 只有用户确认改来源时，才在同一个原子提交里清空 cookie_env_path。
         cfg["watched_gids"] = want
+        # 并发修改保护：写回前重读磁盘配置，把队列里这次要改的字段合并进「最新版本」。
+        # 旧实现直接原子写启动时读到的整份旧快照——向导等待期间别的窗口把发送开关
+        # 关掉、改了端口/主题，都会被原样写回。
+        try:
+            latest = _load_json(cfg_path) if cfg_path.is_file() else {}
+        except Exception:
+            latest = {}
+        if isinstance(latest, dict) and latest:
+            merged = dict(latest)
+            for k, v in cfg.items():
+                if k in ("watched_gids", "cookie_env_path"):
+                    continue
+                if k not in merged:          # 向导新增的缺省字段才补，已有的一律以磁盘为准
+                    merged[k] = v
+            merged["watched_gids"] = want
+            if str(cfg.get("cookie_env_path") or "") == "" and str(latest.get("cookie_env_path") or "") != "":
+                # 只有本次确认改用库内 Cookie 时才清空外置来源
+                merged["cookie_env_path"] = ""
+            cfg = merged
         try:
             _atomic_write_json(cfg_path, cfg)
         except Exception:

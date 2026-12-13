@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import random
 import ssl
@@ -214,7 +215,7 @@ class LiveClient(threading.Thread):
         self._lock = threading.Lock()
         self._status = {
             "state": "starting", "connected": False, "subscribed": False,
-            "own_uid": "", "own_name": "", "client_id": "",
+            "own_uid": "", "own_name": "", "client_id": "", "cred": "",
             "connected_at": 0, "last_push_at": 0, "last_error": "",
             "pushed": 0, "cookie_warn": "",
         }
@@ -381,7 +382,8 @@ class LiveClient(threading.Thread):
         ws.send(json.dumps([{"id": self._next_id(), "channel": "/meta/subscribe",
                              "clientId": client_id, "subscription": f"/im/{own_uid}"}]))
 
-        self._set(emit=False, own_uid=own_uid, own_name=own_name, client_id=client_id)
+        self._set(emit=False, own_uid=own_uid, own_name=own_name, client_id=client_id,
+                  cred=hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16])
         # 记到配置里：搜索面板的「与我相关 / @我」需要知道自己的昵称，
         # 实时连接断开时也能用（否则只能等下次连上）。
         try:

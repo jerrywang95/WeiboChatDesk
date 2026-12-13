@@ -82,8 +82,11 @@
     emoji: {},
     emojiItems: [],          // [{p,u,c,hot}]：p=短语，c=官方系列，hot=热门
     favorites: [],           // 本地收藏（工具自有，不与 APP 同步）
+    stickers: [],            // 表情包库（pid 优先，按 media_type=15 发送）
+    officialStickers: [],    // 官方自定义表情收藏（与 App 账号级同步）
     notif: localStorage.getItem("wcd.notif") === "1",
     theme: localStorage.getItem("wcd.theme") || "light",
+    instance: "",            // 服务进程身份（重启后变化：用于刷新群表/发送设置）
     searchCursor: null,
     _searchSeq: 0,             // 搜索代次：最新条件生效，迟到响应整批丢弃
     _searchBusy: false,
@@ -472,7 +475,7 @@
         img.remove();
         probeVideoRatio(d, v);   // 封面挂了就退回探测播放地址
       };
-      img.src = v.cover;
+      img.src = proxyPic(v.cover);
       cover.appendChild(img);
     } else {
       cover.classList.add("noimg");
@@ -485,7 +488,12 @@
     d.appendChild(cover);
     // 不再加「视频 · 点击在线播放」那行：中间的 ▶ 已经足够说明这是可播放的视频，
     // 少一行文字卡片更干净，封面高度也正好等于视频高度（点开后不会变高变矮）。
-    d.addEventListener("click", () => {
+    d.addEventListener("click", (e) => {
+      // 点缩略图的语义只有一条：就地播放，绝不打开微博原文。
+      // 这里必须自己截住冒泡：startVideo() 会把卡片内容整块换掉，事件目标随之脱离
+      // 文档，外层 .m-card 再靠 closest() 找 .c-video 祖先就找不到了 → 播放和
+      // "打开这条微博"会同时发生（实测）。preventDefault 兜住万一还挂在 <a> 里的情况。
+      if (e) { e.preventDefault(); e.stopPropagation(); }
       // 已经有播放器就别再重建：否则点一下画面/进度条就会把 video 整个换掉、进度归零，
       // 30 秒的视频看起来就像「播完又自动从头开始」。
       if (d.querySelector("video")) return;
@@ -515,9 +523,10 @@
     if (prevH > 0) box.style.height = prevH + "px";
     // 用封面图垫底：点开后封面立刻被移除、视频还没出画面，这一瞬间区域里是空的，
     // 视觉上像"闪了一下"。把封面留作背景，视频就绪后淡入覆盖，过渡就平滑了。
-    if (v.cover) box.style.background = `#000 url("${v.cover}") center/cover no-repeat`;
+    if (v.cover) box.style.background = `#000 url("${proxyPic(v.cover)}") center/cover no-repeat`;
     vid.style.opacity = "0";
-    vid.style.transition = "opacity .18s ease";
+    // 与灯箱同一族曲线（easeOutExpo）：封面到画面的交接是渐进的，不是"啪"一下换掉
+    vid.style.transition = "opacity .24s cubic-bezier(.16,1,.3,1)";
     // 全屏时 UA 给 video 加 position:fixed，元素脱离文档流 → 父容器高度塌陷 →
     // 列表整体变矮、内容上移（就是"右边消息往上蹦一下"）。把非全屏时的实际高度
     // 记成 min-height，进出全屏都能保住这块占位。
@@ -750,14 +759,24 @@
       // 只显示 "502 /api/send" 用户看不出是 cookie 过期还是文件太大）
       let msg = `${r.status} ${url}`;
       let code = "";
+      let extra = null;
       try {
         const j = await r.json();
         if (j && j.error) msg = j.error;
         if (j && j.code) code = String(j.code);   // 发送结果未确认等要单独提示
+        extra = j && typeof j === "object" ? j : null;
       } catch (e) {}
       const err = new Error(msg);
       err.status = r.status;
       if (code) err.code = code;
+      // 换号/配置变更：所有写操作共用同一套提示，页面立刻停止发送
+      if (code === "identity_changed") {
+        if (S.send) S.send.identity_stale = true;
+        try { refreshComposer(); } catch (e) {}
+        try { toast(msg || "登录账号已变更，页面已停止发送；请刷新页面", 9000); } catch (e) {}
+      }
+      // 官方收藏上传：图片可能已经传到图床、只是「加入收藏」失败，界面要分段提示
+      if (extra && extra.uploaded) err.uploaded = true;
       throw err;
     }
     return r.json();
@@ -826,9 +845,15 @@
         return `<a class="lnk-chip ${badge[1]}" href="${esc(target)}" target="_blank"`
           + ` rel="noopener noreferrer" title="${esc(target)}">${badge[0]}</a>`;
       });
-    // @提及
-    s = s.replace(/(^|[\s（(【「，。；;!！?？:：])@([\u4e00-\u9fa5A-Za-z0-9_\-.]{1,24})/g,
-      (m0, pre, name) => `${pre}<span class="mention">@${opts.mention ? opts.mention(name) : name}</span>`);
+    // @提及：前面可以是任意非 ASCII 字母数字（中文、顿号、引号、括号……），
+    // 这样「新年好、@小蓝」「谢谢@小明」都能识别；邮箱 a@b 仍不会误判。
+    s = s.replace(/(^|[^A-Za-z0-9_@])@([\u4e00-\u9fa5A-Za-z0-9_\-.]{1,24})/g,
+      (m0, pre, raw) => {
+        const name = raw.replace(/[.\-_,]+$/, "");
+        const tail = raw.slice(name.length);
+        if (!name) return m0;
+        return `${pre}<span class="mention">@${opts.mention ? opts.mention(name) : name}</span>${tail}`;
+      });
     return s;
   }
   function isEmojiOnly(text) {
@@ -1011,19 +1036,25 @@
   }
   function fileClickAction(f, viewable, name) {
     if (!f || !f.url) return "";
-    if (viewable) return "tab";
+    const label = String(name || f.name || "");
+    // 本地 PDF 交给系统默认程序打开：不经过浏览器，下载软件（IDM 等连 fetch 都截）
+    // 没有插手的余地。在线 PDF 才走应用内预览。
+    if (viewable) return (f.local && isPdfName(label)) ? "open" : "tab";
     if (!f.local) return "save";
-    const n = String(name || f.name || "").trim();
+    const n = String(label || "").trim();
     if (!n || n === "未命名文件" || fileOpenUnsafe(n)) return "save";
     return "open";
   }
   function fileClickHint(f, viewable, canSaveAs, name) {
     if (!f || !f.url) return "文件尚未保存到本地";
-    const action = fileClickAction(f, viewable, name);
+    const label = String(name || f.name || "");
+    const action = fileClickAction(f, viewable, label);
     if (action === "tab") {
+      // PDF 走应用内预览（openPdfPreview）：提示语跟真实动作对齐
+      if (isPdfName(label)) return f.local ? "本地文件 · 点击预览" : "在线获取 · 点击预览";
       return f.local ? "本地文件 · 点击在浏览器中打开" : "在线获取 · 点击在浏览器中打开";
     }
-    if (action === "open") return "本地文件 · 点击打开";
+    if (action === "open") return isPdfName(label) ? "本地文件 · 用本机程序打开" : "本地文件 · 点击打开";
     if (f.local) return canSaveAs ? "本地文件 · 点击另存为" : "本地文件 · 点击下载";
     return canSaveAs ? "在线获取 · 点击另存为" : "在线获取 · 点击下载";
   }
@@ -1087,7 +1118,25 @@
     } else if (f.url) {
       a.href = f.url;
       if (viewable) {
-        a.target = "_blank"; a.rel = "noopener";
+        const isPdf = isPdfName(displayName);
+        // 已经落盘的 PDF：交给系统默认程序打开（后端 os.startfile），浏览器完全不参与，
+        // IDM 这类连 fetch 都截的下载软件也就无从下手。在线 PDF 才走应用内 blob 预览。
+        const localOpen = isPdf && f.local;
+        if (!localOpen) { a.target = "_blank"; a.rel = "noopener"; }
+        if (isPdf) {
+          a.title = localOpen
+            ? "点击用本机程序打开（不经过浏览器，不会被下载软件接管）"
+            : "点击预览（应用内打开，不会被下载软件接管）";
+          // 其余点击方式保留原来的链接语义（右键「链接另存为」、拖到文件夹、
+          // Cmd/Ctrl+点击开新标签都照旧）。
+          a.addEventListener("click", (ev) => {
+            if (ev.defaultPrevented || ev.button > 0 || ev.metaKey || ev.ctrlKey
+                || ev.shiftKey || ev.altKey) return;
+            ev.preventDefault();
+            if (localOpen) openLocalFile(f);
+            else openPdfPreview(f, displayName);
+          });
+        }
       } else {
         // download 属性保留：拖到文件夹、右键「链接另存为」仍可复制一份原名文件。
         a.setAttribute("download", displayName || "download");
@@ -1112,10 +1161,155 @@
     const unknownHint = !f.url ? "文件尚未保存到本地"
       : (canSaveAs ? "文件名未知 · 点击另存为" : "文件名未知 · 点击下载");
     const tip = unknown ? (unknownHint + sizePart) : hint;
-    a.innerHTML = `<span class="f-icon">${esc(unknown ? "FILE" : ext)}</span>
+    // 角标里的扩展名最多 4 个字符（EPUB/XLSX/FILE…）：4 字符时标 x4 收窄字距、
+    // 块子按 min-width + padding 自适应宽度，文字不会顶出底色
+    const iconText = unknown ? "FILE" : ext;
+    const iconCls = "f-icon" + (iconText.length >= 4 ? " x4" : "");
+    a.innerHTML = `<span class="${iconCls}">${esc(iconText)}</span>
       <span><div class="f-name">${esc(shown)}</div>
       <div class="f-hint">${esc(tip)}</div></span>`;
     return a;
+  }
+
+  // ── PDF 预览（应用内，blob 直开）────────────────────────────────
+  // 群聊文件里的 PDF 以前点开就是把 /media/xxx.pdf 交给浏览器导航。响应本身是
+  // `Content-Type: application/pdf` + `Content-Disposition: inline`，浏览器本该
+  // 内嵌显示；但装了下载软件（IDM 之类会把 PDF 列进「自动接管」类型）时，这一下
+  // 会在半路被截成下载 —— 标签页留在空白，或者直接弹下载框。
+  // 现在先 fetch 成 Blob，再把 blob: 地址喂给弹窗里的 <iframe>：blob 没有扩展名、
+  // 也不产生文档导航，下载软件的浏览器集成没有插手的余地。
+  const PDF_MAX_BYTES = 240 * 1024 * 1024;   // 超过就不整包读进内存，退回原始地址
+  let pdfView = null;                        // { box, frame, ctrl, objURL, keyFn }
+  function isPdfName(name) {
+    return /\.pdf$/i.test(String(name || "").trim());
+  }
+  function pdfViewOpen() {
+    return !!(pdfView && pdfView.box && pdfView.box.isConnected);
+  }
+  function pdfViewClose() {
+    if (!pdfView) return;
+    const v = pdfView;
+    pdfView = null;
+    try { if (v.ctrl) v.ctrl.abort(); } catch (e) {}
+    try { document.removeEventListener("keydown", v.keyFn, true); } catch (e) {}
+    try { v.frame.src = "about:blank"; } catch (e) {}
+    try { v.box.remove(); } catch (e) {}
+    if (v.objURL) { try { URL.revokeObjectURL(v.objURL); } catch (e) {} }
+  }
+  function pdfShell(name, sizeTxt) {
+    const box = el("div", "");
+    box.id = "pdfview";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.innerHTML =
+      `<div class="pv-bar">
+        <span class="pv-doc">
+          <span class="pv-icon">PDF</span>
+          <span class="pv-name">${esc(name)}</span>
+          ${sizeTxt ? `<span class="pv-size">${esc(sizeTxt)}</span>` : ""}
+        </span>
+        <span class="pv-acts">
+          <a class="pv-btn" data-act="tab" target="_blank" rel="noopener" aria-disabled="true" title="在新标签打开（blob 地址，下载软件接管不到）">↗ 新标签</a>
+          <button type="button" class="pv-btn" data-act="save" title="另存一份到本机">⤓ 下载</button>
+          <button type="button" class="pv-btn pv-x" data-act="close" title="关闭 (Esc)" aria-label="关闭">✕</button>
+        </span>
+      </div>
+      <div class="pv-stage">
+        <iframe class="pv-frame" title="PDF 预览" referrerpolicy="no-referrer"></iframe>
+        <div class="pv-loading">
+          <div class="pv-pct">正在载入 PDF…</div>
+          <div class="pv-track"><div class="pv-fill"></div></div>
+        </div>
+        <div class="pv-err hidden"></div>
+      </div>`;
+    return box;
+  }
+  async function openPdfPreview(f, name) {
+    if (!f || !f.url) return;
+    if (pdfViewOpen()) pdfViewClose();       // 连点两张卡片：先收掉旧的
+    const title = String(name || f.name || "文件");
+    const known = Number((f._info && f._info.size) || f.size || 0) || 0;
+    if (known > PDF_MAX_BYTES) {
+      toast("文件太大，改用原始地址打开：" + title, 3200);
+      window.open(f.url, "_blank", "noopener");
+      return;
+    }
+    const box = pdfShell(title, fmtBytes(known));
+    document.body.appendChild(box);
+    const frame = box.querySelector(".pv-frame");
+    const loading = box.querySelector(".pv-loading");
+    const pct = box.querySelector(".pv-pct");
+    const fill = box.querySelector(".pv-fill");
+    const errBox = box.querySelector(".pv-err");
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const keyFn = (ev) => {
+      if (ev.key !== "Escape") return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      pdfViewClose();
+    };
+    box.addEventListener("click", (ev) => {
+      const hit = ev.target && ev.target.closest ? ev.target.closest("[data-act]") : null;
+      if (!hit) return;
+      const act = hit.getAttribute("data-act");
+      const objURL = pdfView && pdfView.objURL;
+      // 「新标签」是真实 <a target=_blank>：交给浏览器自己导航，既不吃弹窗拦截也不怕下载软件
+      if (act === "tab") return;
+      ev.preventDefault();
+      if (act === "close") pdfViewClose();
+      else if (act === "save" && objURL) {
+        const a = el("a", "");
+        a.href = objURL;
+        a.setAttribute("download", title);
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+    });
+    pdfView = { box, frame, ctrl, objURL: "", keyFn };
+    document.addEventListener("keydown", keyFn, true);
+    const alive = () => !!(pdfView && pdfView.box === box);
+    try {
+      const r = await fetch(f.url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const total = Number(r.headers.get("content-length") || 0) || 0;
+      const chunks = [];
+      let got = 0;
+      if (r.body && r.body.getReader) {
+        const reader = r.body.getReader();
+        for (;;) {
+          const step = await reader.read();
+          if (step.done) break;
+          if (!alive()) { try { reader.cancel(); } catch (e) {} return; }
+          if (step.value) { chunks.push(step.value); got += step.value.length || 0; }
+          if (total) {
+            const p = Math.min(100, Math.round((got / total) * 100));
+            fill.style.width = p + "%";
+            pct.textContent = "正在载入 PDF… " + p + "%";
+          } else {
+            pct.textContent = "正在载入 PDF… " + fmtBytes(got);
+          }
+        }
+      } else {
+        const buf = await r.arrayBuffer();
+        chunks.push(new Uint8Array(buf));
+      }
+      if (!alive()) return;
+      const objURL = URL.createObjectURL(new Blob(chunks, { type: "application/pdf" }));
+      pdfView.objURL = objURL;
+      const tabA = box.querySelector('[data-act="tab"]');
+      if (tabA) { tabA.href = objURL; tabA.removeAttribute("aria-disabled"); }
+      loading.classList.add("hidden");
+      frame.src = objURL;
+    } catch (e) {
+      if (!alive() || (e && e.name === "AbortError")) return;
+      loading.classList.add("hidden");
+      errBox.classList.remove("hidden");
+      errBox.innerHTML =
+        `<div class="pv-err-t">打不开这个 PDF：${esc((e && e.message) || e)}</div>` +
+        `<div class="pv-err-d">可以先「下载」到本机再用本机程序打开；用原始地址打开时，装了下载软件的机器可能仍会被接管。</div>` +
+        `<a class="pv-btn" href="${esc(f.url)}" target="_blank" rel="noopener">用原始地址打开</a>`;
+    }
   }
 
   function roleHas(ids, sid) {
@@ -1310,21 +1504,23 @@
         img.src = u; img.loading = "lazy"; img.alt = "[图片]";
         applyImgDims(img, u);            // 预留真实宽高比，加载完成时不再撑高
         if (liveV) img.dataset.live = liveV;
-        img.addEventListener("click", () => showLightbox(u, liveV, img));
+        img.addEventListener("click", () => openImageWithLoader(u, liveV, img));
         cell.appendChild(img);
-        // 从「已经显示出来的」图片收藏：只传 mid + 图片序号，服务端回库
-        // 走现有安全媒体读取路径；不在前端传 URL / 路径。
-        const favoritable = !m.recalled && ((m.kind === "image" && [1, 9].includes(Number(m.media_type)))
-          || (m.kind === "minicard" && Number(m.media_type) === 15));
-        if (m.mid != null && favoritable && cpVisible() && !SC_STATIC) {
+        // 表情（mt15 动画表情 / mt9 t.cn 表情包）收藏进「表情包」库：只存 pid，
+        // 不下载、不重新上传；普通图片（mt1）仍收藏到本机图片收藏。
+        const mtype = Number(m.media_type);
+        const stickerable = !m.recalled && (mtype === 15 || mtype === 9);
+        const favoritable = !m.recalled && m.kind === "image" && mtype === 1;
+        if (m.mid != null && (stickerable || favoritable) && cpVisible() && !SC_STATIC) {
           const fb = el("button", "m-fav-btn");
           fb.type = "button";
           fb.textContent = "☆";
-          fb.title = m.media_type === 15 ? "收藏这个动画表情到本地" : "收藏这张图片到本地";
+          fb.title = stickerable ? "收藏这个表情到「表情包」" : "收藏这张图片到本地";
           fb.setAttribute("aria-label", fb.title);
           fb.addEventListener("click", (ev) => {
             ev.preventDefault(); ev.stopPropagation();
-            cpFavFromMessage(m, imgIdx, fb);
+            if (stickerable) cpStickerFromMessage(m, imgIdx, fb);
+            else cpFavFromMessage(m, imgIdx, fb);
           });
           cell.appendChild(fb);
         }
@@ -1345,9 +1541,8 @@
       m.cards.slice(0, 2).forEach((c) => {
         const puid = weiboProfileUid(c && c.url);      // 微博个人主页链接：换资料卡
         if (puid) { pbody.appendChild(profileCardEl(c, puid)); return; }
-        const a = el("a", "m-card");
         const curl = c.url ? shareHttpsUrl(c.url) : "";
-        if (curl) { a.href = curl; a.target = "_blank"; a.rel = "noopener"; }
+        const a = cardElFor(c, curl);
         const cardPics = (c.pics || []).filter((p) => p && p.thumb);
         if (cardPics.length) a.classList.add("has-pics");
         const pic = (!cardPics.length && c.pic)
@@ -1371,6 +1566,7 @@
             ${host ? `<div class="c-url">${esc(host)}</div>` : ""}
           </div>${pic}`;
         bindThumbs(a);
+        if (c.video && c.video.play) attachCardVideo(a, c.video, m);   // 离线 status 自带 page_info 时直接可播
         const rtl = a.querySelector(".c-rt-link");
         if (rtl) rtl.addEventListener("click", (e) => {
           e.preventDefault(); e.stopPropagation();
@@ -1383,7 +1579,7 @@
         });
         pbody.appendChild(a);
         if (!SC_STATIC) {      // 卡片是静态快照：不做链接预览/视频探测，避免出图前 DOM 还在变
-          enhanceCard(a, c, isWb);
+          enhanceCard(a, c, isWb, m);
           probeRtVideos(a);   // 原博视频 chip：先探明再决定显不显示
         }
       });
@@ -1454,6 +1650,20 @@
         rcb.innerHTML = '<span class="mq-ico" aria-hidden="true">↶</span><span>撤回</span>';
         acts.appendChild(rcb);
       }
+      // 表情消息（mt15 动画表情 / mt9 t.cn 表情包）：一键「同款」直接复用 pid，
+      // 不收藏、不下载、不重新上传。
+      const sType = Number(m.media_type);
+      if (m.mid != null && (sType === 15 || sType === 9) && cpVisible() && !SC_STATIC) {
+        const sb = el("button", "m-sticker-btn");
+        sb.type = "button";
+        sb.dataset.mid = String(m.mid);
+        sb.dataset.gid = String(m.gid || 0);
+        const st = "把这张表情原样再发一次（复用图片 ID，不重新上传）";
+        sb.title = st;
+        sb.setAttribute("aria-label", st);
+        sb.innerHTML = '<span class="mq-ico" aria-hidden="true">↻</span><span>同款</span>';
+        acts.appendChild(sb);
+      }
       const qsrc = msgQuoteSource(m);
       if (String(qsrc || "").trim()) {
         const peekAll = msgQuotePreviewOf(m);
@@ -1500,6 +1710,9 @@
     const node = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(mid))}"]`);
     if (!node) return;
     node.classList.add("recalled");
+    // 已撤回的消息不能再引用/表态：远端撤回也要把悬停操作收掉，
+    // 否则按钮还在、点了才提示「不能引用」（本机撤回原本就走这里）。
+    node.querySelectorAll(".m-acts").forEach((n) => n.remove());
     let tg = node.querySelector(".recalled-tag");
     if (!tg) {
       tg = recalledTagEl(who);
@@ -1556,6 +1769,76 @@
       (rt.text ? `<div class="c-rt-desc">${esc(rt.text)}</div>` : "") +
       picsHTML(pics) +
       `</div>`;
+  }
+
+  // 点击是否落在 sel 内部。用 composedPath() 而不是 closest()：它对"派发瞬间"
+  // 的祖先链做快照，事件目标在半路被替换/移除也照样命中。视频卡片就是这种情形——
+  // startVideo() 在冒泡途中把卡片内容整块换掉，closest('.c-video') 于是返回 null，
+  // 结果是"就地播放"和"打开微博原文"同时发生。
+  function clickWithin(e, sel) {
+    if (!e) return false;
+    const path = typeof e.composedPath === "function" ? e.composedPath() : null;
+    if (path && path.length) {
+      for (let i = 0; i < path.length; i++) {
+        const n = path[i];
+        if (n && n.nodeType === 1 && n.matches && n.matches(sel)) return true;
+      }
+      return false;
+    }
+    const t = e.target;
+    return !!(t && t.closest && t.closest(sel));
+  }
+  // 卡片容器：有视频的卡片不能套 <a>（原生播放控件需要自己的点击默认行为，
+  // <a> 会把控件点击当成打开原文；preventDefault 又会把播放/拖动一起拦掉）。
+  // → 视频卡片用 <div class="m-card">，点卡片空白处仍然打开原文。
+  function cardElFor(c, url) {
+    const hasVid = !!((c && c.video && c.video.play) || (c && c.has_video));
+    if (!hasVid) {
+      const a = el("a", "m-card");
+      if (url) { a.href = url; a.target = "_blank"; a.rel = "noopener"; }
+      return a;
+    }
+    const d = el("div", "m-card");
+    if (url) {
+      d.dataset.href = shareHttpsUrl(url);
+      d.style.cursor = "pointer";
+      d.addEventListener("click", (e) => {
+        if (clickWithin(e, ".c-video")) return;   // 视频区自己处理（就地播放）
+        window.open(shareHttpsUrl(url), "_blank", "noopener");
+      });
+    }
+    return d;
+  }
+  // 已经建成 <a> 的卡片在增强阶段才发现是视频：把链接壳换成 div（保留 class 和内容）
+  function unlinkCard(cardEl) {
+    if (!cardEl || cardEl.tagName !== "A") return cardEl;
+    const d = cardElFor({ has_video: true }, cardEl.getAttribute("href") || "");
+    d.className = cardEl.className;
+    while (cardEl.firstChild) d.appendChild(cardEl.firstChild);
+    cardEl.replaceWith(d);
+    return d;
+  }
+
+  // 微博卡片里的视频：封面 + 播放按钮，点开就地播放（卡片已保证是 div，不在 <a> 里）
+  function cardVideoEl(m, v) {
+    if (!v || !v.play) return null;
+    const d = videoCard(m || {}, v);
+    if (v.title) d.title = v.title;
+    return d;
+  }
+  function attachCardVideo(cardEl, v, m) {
+    if (!cardEl || !v || !v.play) return cardEl;
+    if (cardEl.querySelector(".c-video")) return cardEl;
+    cardEl = unlinkCard(cardEl);
+    const main = cardEl.querySelector(".c-main");
+    if (!main) return cardEl;
+    const box = el("div", "c-video");
+    const d = cardVideoEl(m, v);
+    if (!d) return cardEl;
+    box.appendChild(d);
+    const ref = main.querySelector(".c-pics") || main.querySelector(".c-rt") || main.querySelector(".c-url");
+    main.insertBefore(box, ref || null);
+    return cardEl;
   }
 
   // 原博视频 chip 的「先探测再显示」：队列 + 4 并发，别一次打十几个请求
@@ -1687,7 +1970,7 @@
       img.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        showLightbox(img.dataset.large || img.src, null, img);
+        openImageWithLoader(img.dataset.large || img.src, null, img);
       });
       img.addEventListener("mouseenter", () => {
         const pre = new Image();   // 悬停预取大图，点击秒开
@@ -1712,11 +1995,12 @@
   }
 
   // 链接卡片正文预览：微博博文（后端从库内 status 提取 / 联网补全）、普通网页（og+正文）
-  function enhanceCard(cardEl, c, isWb) {
+  function enhanceCard(cardEl, c, isWb, msg, force) {
     const curl = shareHttpsUrl(c.url);
     if (!curl || !/^https?:/i.test(curl)) return;
-    const need = !isWb || !c.desc || c.truncated; // 微博卡片缺正文或长文截断时才联网
-    if (!need) return;
+    // 微博卡片缺正文/长文截断时联网；离线 status 标记了是视频但没带 page_info 时也要联网补视频
+    const need = !isWb || !c.desc || c.truncated || (c.has_video && !(c.video && c.video.play));
+    if (!need && !force) return;
     let p = S.linkPreviews.get(curl);
     if (!p) {
       p = fetch("/api/linkpreview?u=" + encodeURIComponent(curl))
@@ -1812,6 +2096,12 @@
         bindThumbs(main);
         const oldPic = cardEl.querySelector(".c-pic");
         if (oldPic) oldPic.remove();
+      }
+      // 联网补到的微博视频（status.page_info）：封面 + 播放按钮，卡片内直接播
+      if (data.video && data.video.play) {
+        cardEl = attachCardVideo(cardEl, data.video, msg) || cardEl;
+        // 卡片可能刚从 <a> 换成 <div>：重挂一次，别让搜索结果的行点击顺带跳上下文
+        cardEl.addEventListener("click", (e) => e.stopPropagation());
       }
       cardEl.classList.add("enhanced");
     });
@@ -2241,7 +2531,7 @@
   function renderAll(items) {
     if (SHARE.on) exitSharePick();     // 整表重建（切群/跳日期/进上下文）：勾选状态作废
     scheduleDateFloat();               // 重建后日期浮条按新内容重算（双栏会自行隐藏）
-    if (S.merge) return renderMergeCols(items);   // 合并视图：左右双栏
+    if (S.merge) { renderMergeCols(items); scheduleSeenMark(); return; }   // 合并视图：左右双栏
     listEl.classList.remove("merged-cols");
     S.mgSeq = null;
     closeRecallPop();          // 列表整体重建：撤回存档气泡的锚点没了，直接收掉
@@ -2276,6 +2566,7 @@
     S.renderedLast = items.length ? items[items.length - 1] : null;
     S.renderedFirstEl = listEl.children.length ? listEl.children[listEl.children.length - 1] : null;
     applyCompaction();
+    scheduleSeenMark();     // 「上次看到这里」：整表重建后重新贴到未读边界（纯视觉，不进布局）
   }
 
   function appendItems(items) {
@@ -2304,6 +2595,7 @@
     S.renderedLast = items.length ? items[items.length - 1] : S.renderedLast;
     applyCompaction();
     scheduleDateFloat();
+    scheduleSeenMark();     // 尾追加可能带来第一条未读：分割线要跟到它上面
     // 第一条可见消息已经上屏：清掉残留的空状态（首次回填不经过 renderAll）
     refreshEmptyState();
   }
@@ -2460,6 +2752,7 @@
     }
     applyCompaction();
     scheduleDateFloat();
+    scheduleSeenMark();    // 上方补历史后整段下移：重新贴线
     scheduleSticky(0);     // 补历史后组高变了：沿用现有的防抖调度重算吸顶头像
   }
 
@@ -3130,6 +3423,7 @@
     hookMgImages();
     scheduleMgSettle(220);
     mgObserveAll();
+    scheduleSeenMark();   // 合并双栏：边界节点重排后重新贴线（绝对定位，不参与拉链）
 
     S.mgLast = {};
     gids.forEach((g) => { S.mgLast[g] = per[g].prev; });
@@ -3437,6 +3731,7 @@
       restoreScroll();
       if (S.mgLate) S.mgLate.clear();     // 本批插入结束：迟到的节点不再永久排除在锚点之外
       scheduleSticky(0);
+      scheduleSeenMark();
       return true;        // 迟到插入已按锚点补过滚动位置，调用方不要再回填
     }
     const all = mgAppendNewNodes(newItems);
@@ -3479,6 +3774,7 @@
       mgObserveAll();
     }
     S.renderedLast = newItems.length ? newItems[newItems.length - 1] : S.renderedLast;
+    scheduleSeenMark();   // 尾追加后：第一条未读可能刚上屏
     return false;
   }
 
@@ -3733,6 +4029,7 @@
     S.mgLastGid = placed.lastGid;
     if (quiet) {                                                              // 滚动中达上限：绝不显式改 scrollTop
       scheduleSticky(60);
+      scheduleSeenMark();
       return;
     }
     if (S.restoring && S.restoreFix) {
@@ -3747,6 +4044,7 @@
       if (Math.abs(d) > 2) sc.scrollTop += d;
     }
     scheduleSticky(60);
+    scheduleSeenMark();
   }
 
   // ── 低信息量消息精简 ─────────────────────────────────
@@ -3926,9 +4224,16 @@
   // 若先按估算高度画出来，随后几次重排会把“最新消息”顶出视口（用户看到闪一下再上跳）。
   // 这段时间：① 列表先隐藏；② 每次布局变化都强制贴底；③ 用户一动手就立即交还控制权。
   let bootPin = false, bootPinTimer = 0;
+  let bootPhase = true;            // 首次启动/恢复落点期间：别用临时加载态覆盖上次位置
+  let bootPosMap = readPosMap();   // 启动瞬间的存档快照：首屏任何二次切视图都读这份
+  let bootUserTouched = false;     // 用户一动滚轮/触摸就放弃强制落点
+  ["wheel", "touchstart", "keydown"].forEach((ev) =>
+    sc.addEventListener(ev, () => { bootUserTouched = true; }, { passive: true }));
+  setTimeout(() => { bootPhase = false; }, 8000);   // 首屏布局/二次切视图/补抓稳定后再允许写位置
   let bootUnreadMid = null;        // 首屏要定位的「第一条未读」mid（null = 正常贴底）
   let bootPillAfterMid = null;     // 回上次位置后：把锚点下方已载入的消息计入浮标（在恢复滚动后执行）
   let bootRestorePos = null;       // 首屏要恢复的「上次离开位置」（模式=last 且有本机记录）
+  let bootLineMid = null;          // 首屏要把「上次看到这里」分割线垂直居中时的边界 mid
   // 视图刚加载（切群/合并加载最新页）后的短暂贴底窗口：这段时间里图片、卡片、双栏定位还会陆续
   // 把内容撑高，需要继续贴住底部才不会停在“离最新还有几百 px”的地方。窗口结束（或新消息到达时提前结束）
   // 后就把控制权交还用户——新消息只计数、不滚动（自动跟读关闭时的行为）。
@@ -3951,10 +4256,72 @@
     listEl.classList.remove("boot-hide");
   }
   function bootPinUserEnd() { if (bootPin) bootPinEnd(); }
+  // 首屏二次切视图/补抓可能把视口又带回最新：在启动窗口内再钉几次，用户一动就停。
+  function applyBootTarget(pos) {
+    if (bootUserTouched || !S.items.length) return;
+    if (lineHold) return;            // 正在把「上次看到这里」居中：别把它顶回吸顶区
+    // 只有存在「上次看到这里」锚点时才强制；普通「上次位置」交给 restoreScroll 原逻辑
+    if (!pos.seenAboveMid && !pos.seenMid) return;
+    const scTop = sc.getBoundingClientRect().top;
+    const topOff = (() => {
+      if (!S.merge) return 12;
+      const hh = listEl.querySelector(".mg-head");
+      const dd = listEl.querySelector(".mg-dsep");
+      const pad = parseFloat(getComputedStyle(sc).paddingTop) || 0;
+      return pad + (hh ? hh.offsetHeight : 32) + (dd ? dd.offsetHeight : 26) + 8;
+    })();
+    for (const mid of [pos.seenAboveMid, pos.seenMid, pos.anchorMid].filter(Boolean)) {
+      const el = listEl.querySelector(
+        `.msg[data-mid="${CSS.escape(String(mid))}"], .msg-system[data-mid="${CSS.escape(String(mid))}"]`);
+      if (!el) continue;
+      const delta = el.getBoundingClientRect().top - scTop - topOff;
+      if (delta < -8 || delta > 40) sc.scrollTop = Math.max(0, sc.scrollTop + delta);
+      return;
+    }
+  }
+  function enforceBootPos(pos) {
+    [700, 2000, 4500].forEach((t) => setTimeout(() => applyBootTarget(pos), t));
+  }
+  // 首屏不管被哪次自动重载/二次切视图带回最新，都在启动窗口内按存档快照再钉几次。
+  const bootViewGid = localStorage.getItem("wcd.gid") || "";
+  function enforceBootSaved() {
+    if (bootUserTouched || !bootPosMap) return;
+    if (bootLineMid || lineHold || lineGuard) return;   // 本次落点是「线居中」，不能再按旧书签顶到顶部
+    if (bootViewGid === "merge") { if (!S.merge) return; }
+    else if (!bootViewGid || S.merge || String(S.current) !== bootViewGid) return;
+    const key = S.merge ? mergePosKey() : String(S.current);
+    const p = bootPosMap[key];
+    if (!p || p.atBottom || (!p.seenAboveMid && !p.seenMid)) return;
+    if (S.merge) {
+      const gids = (p.gids || []).map(Number);
+      const want = S.mergeGids.map(Number);
+      if (gids.length !== want.length || gids.some((g, i) => g !== want[i])) return;
+    }
+    applyBootTarget({ anchorMid: p.mid, seenAboveMid: p.seenAboveMid, seenMid: p.seenMid });
+  }
+  [900, 1800, 3200, 5000].forEach((t) => setTimeout(() => { try { enforceBootSaved(); } catch (e) {} }, t));
   function bootReveal() {
     // 先在同一帧里贴到底，再把列表显示出来
     requestAnimationFrame(() => {
-      if (!bootPin) return;
+      if (!bootPin && !bootLineMid && !bootRestorePos && !bootUnreadMid) return;
+      // 首屏恢复「上次看到这里」：把分割线垂直居中（线是视觉层，等布局稳定后由 centerSeenLine 校正）
+      if (bootLineMid) {
+        const mid = String(bootLineMid);
+        bootLineMid = null;
+        pinUntil = 0;
+        bootPinEnd();
+        listEl.classList.remove("boot-hide");
+        S.userAwayBottom = true;
+        const node = listEl.querySelector(
+          `.msg[data-mid="${CSS.escape(mid)}"], .msg-system[data-mid="${CSS.escape(mid)}"]`);
+        if (node) {
+          centerOnUnread(mid);
+          if (bootPillAfterMid) { const m0 = bootPillAfterMid; bootPillAfterMid = null; pillAddAfterAnchor(m0); }
+          return;
+        }
+        // 边界没渲染出来：退回贴底，别把列表留在隐藏状态
+        if (typeof lineGuard !== "undefined") lineGuard = false;
+      }
       // 首屏恢复「上次离开的位置」：直接按锚点落位，别再贴底
       if (bootRestorePos) {
         const pos = bootRestorePos;
@@ -3963,6 +4330,7 @@
         bootPinEnd();
         listEl.classList.remove("boot-hide");
         restoreScroll(pos);
+        enforceBootPos(pos);
         S.userAwayBottom = true;      // 停在历史里，别自动跟到最新
         if (bootPillAfterMid) { const m0 = bootPillAfterMid; bootPillAfterMid = null; pillAddAfterAnchor(m0); }
         return;
@@ -3994,6 +4362,7 @@
   function autoFollowOn() { return S.follow || bootPin; }
   const SCROLL_LOG = [];              // DEBUG: 最近 200 次 scrollToBottom 调用（含调用栈），排查“不该滚时滚了”
   function scrollToBottom(smooth, force) {
+    if (force && !bootPin) releaseLineHold(true);   // 明确要求回到底部：撤销线居中锚；首屏加载中的贴底不算用户意图
     SCROLL_LOG.push({
       t: Math.round(performance.now()), smooth: !!smooth, force: !!force,
       follow: !!S.follow, boot: bootPin, away: !!S.userAwayBottom, mode: S.mode,
@@ -4026,6 +4395,8 @@
 
   // ── 每群浏览位置记忆 ───────────────────────────────────
   function saveViewState() {
+    if (bootPhase) return;   // 首次恢复还没落定：这时 S.items/scrollTop 是临时加载态
+    if (S.restoring) return; // 正在按锚点恢复：等恢复结束再存，别把中间态写回去
     if ((!S.current && !S.merge) || (S.mode !== "live" && !S.ctxRestore) || !S.items.length) return;
     const scrollTop = sc.scrollTop;
     // 以视口顶部第一条可见消息为锚点：存「消息 + 它在视口里的位置」。
@@ -4048,6 +4419,45 @@
     // ctxRestore 的窗口底部不是“最新”，别把它记成 atBottom。
     const bottomGap = sc.scrollHeight - scrollTop - sc.clientHeight;
     const atBottom = bottomGap < 2 && !S.ctxRestore;
+    // 「上次看到这里」分割线如果就在这次视口里，额外记下它的消息：下次恢复时优先把线顶到
+    // 吸顶区下面，而不是恢复“视口顶部那条更老的消息”（那会看起来停在分割线上方一屏）。
+    let seenMid = "";
+    let seenAboveMid = "";
+    let historyAbove = false;
+    const sb = seenBoundaryMsg();
+    // 用当前真正渲染出线的节点保存：首条未读可能被黑名单/折叠隐藏，此时线画在下一条渲染出来的消息上。
+    // 只按 sb.mid 查 DOM 会查不到 → 误判成“用户在翻历史”，切回来就不回线了。
+    const renderedLineNode = (seenMarkNode && seenMarkNode.isConnected) ? seenMarkNode : null;
+    if (!atBottom) {
+      const node = renderedLineNode || (sb && listEl.querySelector(
+        `.msg[data-mid="${CSS.escape(String(sb.mid))}"], .msg-system[data-mid="${CSS.escape(String(sb.mid))}"]`));
+      if (node && node.getClientRects().length) {
+        const nr = node.getBoundingClientRect();
+        const rel = nr.top - r0.top;
+        const nodeMid = String(node.dataset.mid || (sb && sb.mid) || "");
+        // 线整个在视口下方 → 用户在往上翻历史；回到这个群时保持原视口，不把线拉回中间
+        if (nr.top >= r0.bottom) historyAbove = true;
+        // 线在视口上部 85% 才记：用户主动上翻看历史、线在屏幕底部时不强行拉回
+        else if (nodeMid && nr.bottom > r0.top + 1 && rel < sc.clientHeight * 0.85) {
+          seenMid = nodeMid;
+          // 还要记「线上面第一条」：重开时从这条开始显示，线落在它下面
+          const idx = S.items.findIndex((x) => String(x.mid) === seenMid);
+          for (let k = idx - 1; k >= 0; k--) {
+            const n = listEl.querySelector(
+              `.msg[data-mid="${CSS.escape(String(S.items[k].mid))}"], .msg-system[data-mid="${CSS.escape(String(S.items[k].mid))}"]`);
+            if (n && n.getClientRects().length) { seenAboveMid = String(S.items[k].mid); break; }
+          }
+        }
+      } else {
+        // 线不在当前窗口里：用「视口顶部这条」和它所属群的已读水位判断
+        const a = S.items.find((m) => String(m.mid) === String(anchorMid));
+        if (a) {
+          const ag = Number(a.gid) || Number(S.current) || 0;
+          const mark = Number((seenRead || {})[ag]) || 0;
+          if (mark > 0 && Number(a.ts) <= mark) historyAbove = true;
+        }
+      }
+    }
     S.groupCache[S.merge ? "merge" : S.current] = {
       items: S.items,
       mids: S.mids,
@@ -4058,17 +4468,27 @@
       anchorMid: anchorMid,
       anchorTop: anchorTop,
       anchorDelta: anchorTop,   // 兼容旧字段名
+      seenMid: seenMid,
+      seenAboveMid: seenAboveMid,
+      historyAbove: historyAbove,
       pending: pillCount,
       pendingMids: Array.from(pillPending),
     };
-    // 落点偏好 = 「回到上次离开的位置」时，位置要跨重启保留：单群记到 localStorage。
-    // 双栏合并视图的集合/栏序可能变，只记内存缓存。
-    if (!S.merge && S.current) {
+    // 落点偏好 = 「回到上次离开的位置」时，位置要跨重启保留：单群和合并都记到
+    // localStorage。合并视图额外存群集合/顺序，启动时不一致就不用（栏位变了，
+    // 旧锚点所在的窗口也不一定是同一批消息）。
+    if (S.current) {
       const map = readPosMap();
-      map[String(S.current)] = {
+      const key = S.merge ? mergePosKey() : String(S.current);
+      const rec = {
         mid: anchorMid || "", top: Math.round(anchorTop || 0),
         scrollTop: Math.round(scrollTop || 0), atBottom: atBottom, ts: Date.now(),
+        seenMid: seenMid || "",
+        seenAboveMid: seenAboveMid || "",
+        historyAbove: historyAbove,
       };
+      if (S.merge) rec.gids = S.mergeGids.map(Number);
+      map[key] = rec;
       const keys = Object.keys(map);
       if (keys.length > 60) {
         keys.sort((a, b) => (Number(map[a] && map[a].ts) || 0) - (Number(map[b] && map[b].ts) || 0));
@@ -4079,8 +4499,385 @@
   }
 
   function savedPosFor(gid) {
-    const p = readPosMap()[String(gid)];
+    const map = (bootPhase && bootPosMap) ? bootPosMap : readPosMap();
+    const p = map[String(gid)];
     return p && p.mid ? p : null;
+  }
+
+  // 合并视图的位置档案键：带上群集合与栏序，换过合并范围就互不串用。
+  function mergePosKey() { return "merge:" + S.mergeGids.join(","); }
+
+  function savedMergePos() {
+    const map = (bootPhase && bootPosMap) ? bootPosMap : readPosMap();
+    const p = map[mergePosKey()];
+    if (!p || !p.mid) return null;
+    const gids = (p.gids || []).map(Number);
+    const want = S.mergeGids.map(Number);
+    if (gids.length !== want.length || gids.some((g, i) => g !== want[i])) return null;
+    return p;
+  }
+
+  // ── 已读分割线（线下＝新消息）─────────────────────────
+  // 进入视图时冻结各群已读水位，在「最后一条已读」和「第一条未读」之间画一条线。
+  // 只做视觉标记：不进 S.items、不参与排版/已读/浮标，也不写 localStorage。
+  // 下次进入视图（切群/重开）会重新冻结；那时旧线自然消失，只按新水位画新线。
+  let seenRead = null, seenMarkEl = null, seenMarkNode = null, seenMarkGroup = null;
+  let seenGapEl = null;                 // 合并双栏里边界是“续条”时补的 34px 空隙
+  let seenMarkRaf = 0, seenMarkT = 0, seenMarkN = 0;
+  // 合并双栏：除了时间最早的那条线（视口锚点），每个群各画一条自己的首条未读线。
+  // key=gid；el/node/group/gapEl 各自独立，锚点变量仍只指向最早那条。
+  const seenExtra = new Map();
+  function removeSeenGap() {
+    if (seenGapEl) { if (seenGapEl.isConnected) seenGapEl.remove(); seenGapEl = null; }
+  }
+  function ensureSeenGap(node) {
+    if (!S.merge || !node || !node.parentNode) return;
+    if (seenGapEl && seenGapEl.isConnected && seenGapEl.nextSibling === node) return;
+    removeSeenGap();
+    const gap = el("div", "seen-gap");
+    gap.setAttribute("aria-hidden", "true");
+    node.parentNode.insertBefore(gap, node);
+    seenGapEl = gap;
+  }
+  function removeExtraGap(x) {
+    if (x && x.gapEl) { if (x.gapEl.isConnected) x.gapEl.remove(); x.gapEl = null; }
+  }
+  function ensureExtraGap(x, node) {
+    if (!S.merge || !node || !node.parentNode) return;
+    if (x.gapEl && x.gapEl.isConnected && x.gapEl.nextSibling === node) return;
+    removeExtraGap(x);
+    const gap = el("div", "seen-gap");
+    gap.setAttribute("aria-hidden", "true");
+    node.parentNode.insertBefore(gap, node);
+    x.gapEl = gap;
+  }
+  function dropExtra(x, keepClasses) {
+    if (!x) return;
+    if (x.el) { if (x.el.isConnected) x.el.remove(); x.el = null; }
+    removeExtraGap(x);
+    if (!keepClasses && x.group) x.group.classList.remove("seen-boundary", "seen-boundary-cont");
+    if (x.node) x.node = null;
+    if (x.group) x.group = null;
+  }
+  function clearSeenExtras() {
+    for (const x of seenExtra.values()) dropExtra(x, false);
+    seenExtra.clear();
+  }
+  function captureSeenRead() {
+    seenRead = Object.assign({}, S.read || {});
+    seenMarkEl = null;
+    removeSeenGap();
+    clearSeenExtras();
+    if (seenMarkNode) seenMarkNode.classList.remove("seen-boundary", "seen-boundary-cont");
+    if (seenMarkGroup) seenMarkGroup.classList.remove("seen-boundary", "seen-boundary-cont");
+    seenMarkNode = null;
+    seenMarkGroup = null;
+    if (seenMarkRaf) { cancelAnimationFrame(seenMarkRaf); seenMarkRaf = 0; }
+    clearTimeout(seenMarkT); seenMarkT = 0; seenMarkN = 0;
+  }
+  function clearSeenRead() {
+    seenRead = null;
+    if (seenMarkEl) { seenMarkEl.remove(); seenMarkEl = null; }
+    removeSeenGap();
+    clearSeenExtras();
+    if (seenMarkNode) seenMarkNode.classList.remove("seen-boundary", "seen-boundary-cont");
+    if (seenMarkGroup) seenMarkGroup.classList.remove("seen-boundary", "seen-boundary-cont");
+    seenMarkNode = null;
+    seenMarkGroup = null;
+    if (seenMarkRaf) { cancelAnimationFrame(seenMarkRaf); seenMarkRaf = 0; }
+    clearTimeout(seenMarkT); seenMarkT = 0; seenMarkN = 0;
+  }
+  // 当前视图里第一条「自己群未读」的消息（按 S.items 时间升序扫）
+  function seenBoundaryMsg() {
+    if (!seenRead) return null;
+    for (const m of S.items || []) {
+      const gid = Number(m.gid) || Number(S.current) || 0;
+      const mark = Number(seenRead[gid]) || 0;
+      if (mark > 0 && Number(m.ts) > mark) return m;
+    }
+    return null;
+  }
+  // 某个群在当前窗口里第一条真正渲染出来的未读消息
+  function firstUnreadNodeOf(gid, mark) {
+    if (!(mark > 0)) return null;
+    const g = Number(gid) || 0;
+    for (const m of S.items || []) {
+      if (Number(m.gid) !== g || Number(m.ts) <= mark) continue;
+      const n = listEl.querySelector(
+        `.msg[data-mid="${CSS.escape(String(m.mid))}"], .msg-system[data-mid="${CSS.escape(String(m.mid))}"]`);
+      if (n && n.getClientRects().length) return n;
+    }
+    return null;
+  }
+  // 把一条 .seen-mark 定位到它所属栏的范围；单群恢复默认 left/right。
+  function placeSeenMark(markEl, node, top) {
+    if (!markEl) return;
+    let spanLeft = "", spanWidth = "";
+    if (S.merge && listEl.classList.contains("merged-cols")) {
+      const col = node.closest(".mg-col");
+      if (col) {
+        const cr = col.getBoundingClientRect(), lr = listEl.getBoundingClientRect();
+        spanLeft = Math.max(0, Math.round((cr.left - lr.left) * 10) / 10) + "px";
+        spanWidth = Math.max(0, Math.round(cr.width * 10) / 10) + "px";
+      }
+    }
+    if (markEl.dataset.span !== spanLeft + ":" + spanWidth) {
+      markEl.style.left = spanLeft;
+      markEl.style.width = spanWidth;
+      markEl.style.right = spanWidth ? "auto" : "";
+      markEl.dataset.span = spanLeft + ":" + spanWidth;
+    }
+    if (markEl.dataset.top !== String(top)) {
+      markEl.style.top = top + "px";
+      markEl.dataset.top = String(top);
+    }
+  }
+  // 合并双栏里每个群各一条线；锚点仍由上面 time 最早的 seenBoundaryMsg 决定。
+  function updateSeenExtras(anchorGid) {
+    if (!S.merge || !seenRead || !listEl.classList.contains("merged-cols")) {
+      clearSeenExtras();
+      return;
+    }
+    const wanted = new Set();
+    const anchor = Number(anchorGid) || 0;
+    for (const raw of S.mergeGids || []) {
+      const g = Number(raw) || 0;
+      if (!g || g === anchor) continue;
+      const mark = Number(seenRead[g]) || 0;
+      if (!(mark > 0)) continue;
+      const node = firstUnreadNodeOf(g, mark);
+      if (!node || (seenMarkNode && node === seenMarkNode)) continue;
+      const key = String(g);
+      wanted.add(key);
+      let x = seenExtra.get(key);
+      if (!x) {
+        const line = el("div", "seen-mark");
+        line.setAttribute("role", "separator");
+        line.innerHTML = "<span>以下是新消息</span>";
+        listEl.appendChild(line);
+        x = { gid: g, el: line, node: null, group: null, gapEl: null };
+        seenExtra.set(key, x);
+      }
+      const run = node.closest(".msg-run");
+      const firstMsg = run ? run.querySelector(".msg") : null;
+      const atRunStart = !run || firstMsg === node;
+      const group = atRunStart ? (run || node) : node;
+      if (x.group && x.group !== group) x.group.classList.remove("seen-boundary", "seen-boundary-cont");
+      x.node = node;
+      x.group = group;
+      group.classList.add(atRunStart ? "seen-boundary" : "seen-boundary-cont");
+      if (group === node) ensureExtraGap(x, node);
+      else removeExtraGap(x);
+      const lb = listEl.getBoundingClientRect(), gb = group.getBoundingClientRect();
+      placeSeenMark(x.el, node, seenMarkTop(group, lb, gb));
+    }
+    for (const [key, x] of Array.from(seenExtra.entries())) {
+      if (wanted.has(key)) continue;
+      const keep = !!(x.group && x.group === seenMarkGroup);
+      dropExtra(x, keep);
+      seenExtra.delete(key);
+    }
+  }
+  function updateSeenMark() {
+    seenMarkRaf = 0;
+    const m = seenBoundaryMsg();
+    if (!m) {
+      if (seenMarkEl) { seenMarkEl.remove(); seenMarkEl = null; }
+      removeSeenGap();
+      clearSeenExtras();
+      if (seenMarkNode) seenMarkNode.classList.remove("seen-boundary", "seen-boundary-cont");
+      if (seenMarkGroup) seenMarkGroup.classList.remove("seen-boundary", "seen-boundary-cont");
+      seenMarkNode = null;
+      seenMarkGroup = null;
+      return;
+    }
+    // 边界消息可能被黑名单隐藏/折叠掉：向后找第一条真正渲染出来的消息
+    let node = seenMarkNode;
+    if (!node || !node.isConnected || node.dataset.mid !== String(m.mid)) {
+      const i = S.items.indexOf(m);
+      for (let k = Math.max(0, i); k < S.items.length; k++) {
+        const n = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(S.items[k].mid))}"], .msg-system[data-mid="${CSS.escape(String(S.items[k].mid))}"]`);
+        if (n && n.getClientRects().length) { node = n; break; }
+      }
+      if (seenMarkNode && seenMarkNode !== node) seenMarkNode.classList.remove("seen-boundary", "seen-boundary-cont");
+      if (seenMarkNode && seenMarkNode !== node) removeSeenGap();
+      seenMarkNode = node || null;
+    }
+    if (!node) {
+      if (seenMarkEl) { seenMarkEl.remove(); seenMarkEl = null; }
+      removeSeenGap();
+      clearSeenExtras();
+      if (seenMarkGroup) seenMarkGroup.classList.remove("seen-boundary", "seen-boundary-cont");
+      seenMarkGroup = null;
+      return;
+    }
+    // 线要放在整个消息组（含 sticky 头像）上面：只有边界是该组第一条消息时，
+    // 才给整组加间距；如果边界是组内续条（头像在上一条上），别再给这条加间距，
+    // 否则会把 sticky 头像和正文拆到线两侧。
+    const run = node.closest(".msg-run");
+    const firstMsg = run ? run.querySelector(".msg") : null;
+    const atRunStart = !run || firstMsg === node;
+    const group = atRunStart ? (run || node) : node;
+    if (seenMarkGroup && seenMarkGroup !== group) {
+      seenMarkGroup.classList.remove("seen-boundary", "seen-boundary-cont");
+    }
+    seenMarkGroup = group;
+    group.classList.add(atRunStart ? "seen-boundary" : "seen-boundary-cont");
+    // 合并双栏里 mgPlaceGlobal 会给每条消息写内联 marginTop，CSS 的 34px
+    // .seen-boundary-cont 边距会被覆盖。边界是续条（组首已读过）时，在它前面
+    // 插一个 34px 的真实空隙，线才能落在上下两条消息之间而不是压着上一条。
+    if (S.merge) {
+      if (group === node) ensureSeenGap(node);
+      else removeSeenGap();
+    }
+    const lb = listEl.getBoundingClientRect(), gb = group.getBoundingClientRect();
+    const top = seenMarkTop(group, lb, gb);
+    if (!seenMarkEl || !seenMarkEl.isConnected) {
+      seenMarkEl = el("div", "seen-mark");
+      seenMarkEl.setAttribute("role", "separator");
+      seenMarkEl.innerHTML = "<span>以下是新消息</span>";
+      listEl.appendChild(seenMarkEl);
+    }
+    // 合并双栏：每条线只画在自己那一栏；单群保持整行。
+    placeSeenMark(seenMarkEl, node, top);
+    updateSeenExtras(Number(m.gid) || Number(S.current) || 0);
+  }
+  // 「上次看到这里」线的纵向位置（相对 #msg-list）。边界消息正好是「当天第一条」时，
+  // -17px 会落进日期分隔条那条带子里（横穿"今天 · …"那行字）——日期条是这条线的天花板：
+  // 把它挪到日期条底部，仍留在边界消息上方。
+  function seenMarkTop(group, lb, gb) {
+    let top = Math.max(0, Math.round((gb.top - lb.top - 17) * 10) / 10);
+    const sep = prevDaySep(group);
+    if (sep) {
+      const sr = sep.getBoundingClientRect();
+      const sepTop = sr.top - lb.top, sepBottom = sr.bottom - lb.top;
+      if (top > sepTop - 26 && top < sepBottom + 2) {
+        const cap = Math.max(sepBottom + 1, gb.top - lb.top - 6);
+        top = Math.round(Math.max(sepBottom + 1, Math.min(sepBottom + 4, cap)) * 10) / 10;
+      }
+    }
+    return top;
+  }
+  // 边界节点紧邻的日期分隔条（合并双栏是 .mg-dsep；中间可能夹着 seen-gap）
+  function prevDaySep(node) {
+    let n = node && node.previousElementSibling;
+    for (let i = 0; n && i < 6; i++) {
+      const cls = n.classList;
+      if (!cls) return null;
+      if (cls.contains("day-sep") || cls.contains("mg-dsep")) return n;
+      if (cls.contains("seen-gap") || cls.contains("mg-row")) { n = n.previousElementSibling; continue; }
+      return null;
+    }
+    return null;
+  }
+  // 图片/卡片陆续撑高会让边界节点下移：渲染后补几次定位，不重建元素
+  function scheduleSeenMark() {
+    if (!seenRead) return;
+    if (!seenMarkRaf) seenMarkRaf = requestAnimationFrame(updateSeenMark);
+    clearTimeout(seenMarkT);
+    seenMarkN = 0;
+    const step = () => {
+      updateSeenMark();
+      seenMarkN += 1;
+      if (seenMarkN < 4) {
+        const delay = [140, 420, 900][seenMarkN - 1] || 900;
+        seenMarkT = setTimeout(step, delay);
+      }
+    };
+    seenMarkT = setTimeout(step, 120);
+  }
+
+  // ── 把「上次看到这里」这条线垂直居中 ─────────────────
+  // 线是视觉层，不能只靠一次 scrollTop：图片/卡片/双栏重排会继续把它推走。
+  // 这里用一个短命的“线锚”反复校正；用户一滚动/触摸/按键就立刻交还控制权。
+  let lineHold = 0;                  // 当前锁定线的 viewGen；0 = 没锁
+  let lineGuard = false;             // 落点还没定（可能要回线）：先别自动标已读
+  let lineHoldFix = null;
+  let lineHoldRO = null;
+  let lineHoldTimers = [];
+  function releaseLineHold(markRead) {
+    const had = !!lineHold;
+    lineHold = 0;
+    lineGuard = false;
+    lineHoldFix = null;
+    lineHoldTimers.forEach((t) => clearTimeout(t));
+    lineHoldTimers = [];
+    if (lineHoldRO) { try { lineHoldRO.disconnect(); } catch (e) {} lineHoldRO = null; }
+    if (had && markRead && S.mode === "live") scheduleMarkRead();
+  }
+  function lineHoldInput() {
+    if (lineHold) releaseLineHold(true);
+  }
+  function centerSeenLine() {
+    const gen = viewGen;
+    releaseLineHold(false);
+    lineHold = gen;
+    lineGuard = true;
+    S.userAwayBottom = true;
+    S.restoring = false;
+    restoreCancel();
+    pinUntil = 0;
+    const fix = () => {
+      if (lineHold !== gen || gen !== viewGen) return;
+      updateSeenMark();
+      if (!seenMarkEl || !seenMarkEl.isConnected) return;
+      const top = parseFloat(seenMarkEl.style.top);
+      if (!Number.isFinite(top)) return;
+      const lr = listEl.getBoundingClientRect();
+      const target = sc.getBoundingClientRect().top + sc.clientHeight / 2;
+      const delta = (lr.top + top) - target;
+      if (Math.abs(delta) <= 0.5) return;
+      const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      sc.scrollTop = Math.max(0, Math.min(max, sc.scrollTop + delta));
+    };
+    lineHoldFix = fix;
+    requestAnimationFrame(() => { fix(); requestAnimationFrame(fix); });
+    lineHoldTimers = [0, 60, 180, 400, 800, 1400, 2200].map((t) => setTimeout(fix, t));
+    lineHoldTimers.push(setTimeout(() => {
+      if (lineHold === gen && (!seenMarkEl || !seenMarkEl.isConnected)) releaseLineHold(false);
+    }, 2600));
+    try {
+      lineHoldRO = new ResizeObserver(() => {
+        if (lineHold === gen) requestAnimationFrame(fix);
+      });
+      lineHoldRO.observe(listEl);
+    } catch (e) {}
+    scheduleSeenMark();
+  }
+
+  // 模式 2「第一条未读」的落点：把那条未读消息的顶边对到视口垂直中央，
+  // 「以下是新消息」线就贴在它上方（≈ 居中）。合并视图两栏各有一条线、高度不齐，
+  // 按线居中会把另一栏的首条未读顶到屏幕外，所以统一按「首条未读消息」定位。
+  function centerOnUnread(mid) {
+    const gen = viewGen;
+    const key = String(mid);
+    releaseLineHold(false);
+    lineHold = gen;
+    lineGuard = true;
+    S.userAwayBottom = true;
+    S.restoring = false;
+    restoreCancel();
+    pinUntil = 0;
+    const fix = () => {
+      if (lineHold !== gen || gen !== viewGen) return;
+      const n = pillNode(key);
+      if (!n || !n.isConnected) return;
+      const target = sc.getBoundingClientRect().top + sc.clientHeight / 2;
+      const delta = n.getBoundingClientRect().top - target;
+      if (Math.abs(delta) <= 0.5) return;
+      const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+      sc.scrollTop = Math.max(0, Math.min(max, sc.scrollTop + delta));
+    };
+    lineHoldFix = fix;
+    requestAnimationFrame(() => { fix(); requestAnimationFrame(fix); });
+    lineHoldTimers = [0, 60, 180, 400, 800, 1400, 2200].map((t) => setTimeout(fix, t));
+    try {
+      lineHoldRO = new ResizeObserver(() => {
+        if (lineHold === gen) requestAnimationFrame(fix);
+      });
+      lineHoldRO.observe(listEl);
+    } catch (e) {}
+    scheduleSeenMark();
   }
 
   // 当前视图里的未读快照：n=未读条数（取已读水位与侧栏角标的较大值），
@@ -4098,17 +4895,72 @@
     return { n: Math.max(list.length, badges), first: list[0] || null, items: list };
   }
 
+  // 一条消息「算不算未读」：只看它是否晚于该群的**本地已读水位**（和「上次看到这里」
+  // 分割线同一口径）。补抓/重连补齐的历史消息时间早于水位 → 不算，否则胶囊会一路涨。
+  function unreadSince(m, read, fallbackGid) {
+    if (!m) return false;
+    const gid = Number(m.gid) || Number(fallbackGid) || 0;
+    const ts = Number(m.ts) || 0;
+    return ts > (Number((read || {})[gid]) || 0);
+  }
+  function isUnreadMsg(m) {
+    return unreadSince(m, S.read, Number(S.current) || 0);
+  }
+
   // 切群后的落点：bottom=贴底最新 / unread=第一条未读 / restore=回上次位置
   // 纯函数，方便前端 vm 回归。
   function posLanding(mode, hasUnread, atBottom, hasPos) {
-    if (mode === "latest") return "bottom";
-    if (mode === "unread") return hasUnread ? "unread" : (atBottom ? "bottom" : "restore");
-    if (atBottom) return "bottom";
-    return hasPos ? "restore" : (hasUnread ? "unread" : "bottom");
+    if (mode === "latest") return "bottom";                          // 3：最新
+    if (mode === "unread") return hasUnread ? "line" : "bottom";     // 2：线居中；没有未读 → 最新
+    if (atBottom) return "bottom";                                   // 1：离开时在底部 → 最新
+    return hasPos ? "restore" : "bottom";                            // 1：完全还原；没存档 → 最新
+  }
+
+  // 「回到上次离开的位置」的新语义：优先认「上次看到这里」这条线。
+  //   history=true    → 切走前线已经在视口下方（用户在往上翻历史），恢复原视口
+  //   （分割线不参与模式 1 的落点计算）
+  //   有存档但不在底部 → 没有线时也要回到上次位置（历史优先）
+  //   其余            → 最新
+  // 模式 1「回到上次离开的位置」的落点：只认本机存档，不参考分割线。
+  // 有存档且离开时不在底部 → 完全还原；离开时在底部 / 没有存档 → 最新。
+  function lastLanding(hasSaved, savedAtBottom) {
+    if (hasSaved && !savedAtBottom) return "saved";
+    return "bottom";
+  }
+  function hasUnreadNow(gids) {
+    return (gids || []).some((gid) => Number((groupById(gid) || {}).unread) > 0);
+  }
+  function hasWatermarkNow(gids) {
+    return (gids || []).some((gid) => Number((S.read || {})[gid]) > 0);
+  }
+  // 「第一条未读」落点：返回线锚点（第一条未读的 mid）。线不在当前窗口里
+  // （补抓进来的历史未读）先按 /api/around 载入它附近，载不到就返回 null。
+  async function resolveLineAnchor(gids, snap) {
+    const anchor = await currentFirstUnreadMid(gids, snap);
+    if (!anchor) return null;
+    if (S.items.some((m) => String(m.mid) === String(anchor))) return String(anchor);
+    const hit = await loadContextWindow(anchor);
+    return hit ? String(hit.mid) : null;
+  }
+
+  function savedHistoryFlag(p) {
+    return !!(p && (p.historyAbove || p.histAbove));
+  }
+  // 当前视图真正的第一条未读：窗口内的快照只够用「未读数没有超出窗口」的时候；
+  // 一下午攒几百条时 snap.first 只是首屏窗口的第一条，要用已读水位取真正起点。
+  async function currentFirstUnreadMid(gids, snap) {
+    if (snap && snap.first && !(snap.n > snap.items.length)) return String(snap.first.mid);
+    return await firstUnreadMidOf(gids);
   }
 
   // 关窗/刷新前把当前位置记下来（落点偏好=上次位置时，下次启动能接着看）
-  window.addEventListener("pagehide", () => { try { saveViewState(); } catch (e) {} });
+  window.addEventListener("pagehide", () => {
+    // 先把「已经滚过去的」那一批已读提交掉，再存位置：平时靠 scheduleMarkRead 的
+    // 0.7s 防抖，如果滚完马上关窗口，定时器会被卸载清掉 → 水位停在进视图时那一格，
+    // 下次打开就又回到同一条线，看起来像"位置没记住"。
+    try { flushMarkRead(); } catch (e) {}
+    try { saveViewState(); } catch (e) {}
+  });
 
   function restoreCancel() {
     S.restoreFix = null;
@@ -4133,8 +4985,31 @@
     S._restoreT = setTimeout(() => {
       S.restoring = false;
       restoreCancel();
+      if (gen === viewGen) { try { saveViewState(); } catch (e) {} }
     }, 2600);
     const anchorTop = cache.anchorTop != null ? cache.anchorTop : (cache.anchorDelta || 0);
+    // 「上次看到这里」优先：把分割线（边界消息）顶到吸顶区下面，而不是恢复更老的视口顶锚点
+    const topInset = () => {
+      if (!S.merge) return 12;
+      const hh = listEl.querySelector(".mg-head");
+      const dd = listEl.querySelector(".mg-dsep");
+      const pad = parseFloat(getComputedStyle(sc).paddingTop) || 0;
+      return pad + (hh ? hh.offsetHeight : 32) + (dd ? dd.offsetHeight : 26) + 8;
+    };
+    const resolveAnchor = () => {
+      const tryMid = (mid, top) => {
+        if (!mid) return null;
+        const el = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(mid))}"], .msg-system[data-mid="${CSS.escape(String(mid))}"]`);
+        return el ? { el, top } : null;
+      };
+      // 「回到上次离开的位置」= 同一条消息、同一个屏幕偏移，优先级必须是
+      // 视口顶锚点本身。旧实现先拿「上次看到这里」分割线顶到 12px，
+      // 结果实测 msg41 从 540px 被挪到 89px（和设置说明不符）。
+      // 分割线定位只属于「第一条未读」模式（走 centerOnUnread，不经这里）。
+      return tryMid(cache.anchorMid, anchorTop)
+        || (cache.seenAboveMid && tryMid(cache.seenAboveMid, topInset()))
+        || (cache.seenMid && tryMid(cache.seenMid, topInset()));
+    };
     const applyFallback = () => {
       if (gen !== viewGen || S.restoreMoved) return;
       const target = Math.max(0, Math.min(cache.scrollTop, sc.scrollHeight - sc.clientHeight));
@@ -4142,14 +5017,13 @@
     };
     const fix = () => {
       if (gen !== viewGen || S.restoreMoved) return;   // 已经切走/用户接管，别再动
-      if (!cache.anchorMid) { applyFallback(); return; }
-      const el = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(cache.anchorMid))}"]`);
-      if (!el) { applyFallback(); return; }
+      const a = resolveAnchor();
+      if (!a) { applyFallback(); return; }
       // 双栏的布局是异步落定的（mgSettle / 图片 / 引用作者行）：
       // 每次都用「锚点消息现在离视口顶部多远」重新算，差 0.5px 就补，
       // 不能只在大偏移时补一次——否则会停在“差一点”的位置。
-      const dy = el.getBoundingClientRect().top - sc.getBoundingClientRect().top;
-      const delta = dy - anchorTop;
+      const dy = a.el.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      const delta = dy - a.top;
       if (Math.abs(delta) > 0.5) sc.scrollTop += delta;
     };
     // 先按存档位置落一次；随后在布局稳定过程中反复按锚点校正。
@@ -4167,6 +5041,62 @@
     } catch (e) {}
     [0, 60, 180, 400, 800, 1400, 2200].forEach((t) => setTimeout(fix, t));
   }
+
+  // 合并视图的「上次未读」起点：每个有未读的群各取自己水位后的第一条，
+  // 再取时间最早的那条。不能拿全范围共用一个水位查 —— 别的群在那个时刻
+  // 之后的消息可能早已读过（水位更晚），会被误当成“首条未读”。
+  // 未读可能远在首屏 80 条之外（一下午攒几百条），只靠窗口内的快照会从
+  // “最新 80 条的第一条”开始，跳过中间几百条 —— 这里用已读水位取真正的那条。
+  async function firstUnreadMidOf(gids) {
+    const read = S.read || {};
+    const jobs = [];
+    for (const gid of gids || []) {
+      const g = groupById(gid);
+      if (!g || !(Number(g.unread) > 0)) continue;
+      const ts = Number(read[gid]) || 0;
+      if (ts <= 0) continue;          // 没有已读水位：整群未读，不当作可定位的起点
+      jobs.push((async () => {
+        try {
+          const d = await api(`/api/newer?gid=${gid}&after_ts=${ts + 1}&limit=1`);
+          const m = (d.items || [])[0];
+          return m ? { mid: String(m.mid), ts: Number(m.ts) || 0 } : null;
+        } catch (e) { return null; }
+      })());
+    }
+    if (!jobs.length) return null;
+    const found = (await Promise.all(jobs)).filter(Boolean);
+    if (!found.length) return null;
+    found.sort((a, b) => a.ts - b.ts);
+    return found[0].mid;
+  }
+
+  // 锚点在首屏窗口之外：载入锚点前后各 40 条，切到历史上下文窗口。
+  // 返回锚点消息；窗口里找不到（被删/换库）返回 null，调用方退回其它落点。
+  async function loadContextWindow(anchorMid) {
+    const gen0 = viewGen;
+    const scope = scopeQS();
+    let a = null;
+    try {
+      a = await api(`/api/around?${scope}&mid=${encodeURIComponent(anchorMid)}&before=40&after=40`);
+    } catch (e) { a = null; }
+    if (gen0 !== viewGen) return null;                 // 期间切走了：整批丢弃
+    const hit = a && (a.items || []).find((m) => String(m.mid) === String(anchorMid));
+    if (!hit) return null;
+    await preloadImageDims(a.items);
+    if (gen0 !== viewGen) return null;
+    S.items = a.items;
+    S.mids = new Set(a.items.map((m) => String(m.mid)));
+    S.hasMore = true;
+    S.hasMoreDown = true;
+    S.mode = "context";
+    S.ctxRestore = true;
+    renderAll(a.items);
+    updateLoadTop();
+    updateLoadBottom();
+    startCtxCatchUp();   // 后台续载更晚的消息（只追加，不改变当前锚点）
+    return hit;
+  }
+
   async function loadOlder() {
     if (S.loading || !S.hasMore || !S.current || !S.items.length) return;
     const scope0 = scopeQS();          // 请求发起时的视图（单群 gid / 合并 gids）
@@ -4220,11 +5150,21 @@
   }
   function updateLoadBottom() {
     const showLoading = S.loadingNewer;
-    const showDone = S.mode === "context" && !S.hasMoreDown && !S.loadingNewer;
+    const err = !!S.newerFailStopped && S.mode === "context";
+    const showDone = err || (S.mode === "context" && !S.hasMoreDown && !S.loadingNewer);
     $("load-bottom-loading").classList.toggle("hidden", !showLoading);
-    $("load-bottom-done").classList.toggle("hidden", !showDone);
+    $("load-bottom-done").textContent = err
+      ? "加载失败 · 点这里重试" : "— 已是最新消息 · 点「回到最新」恢复实时 —";
+    $("load-bottom-done").classList.toggle("hidden", err ? false : !showDone);
     $("load-bottom").classList.toggle("hidden", !(showLoading || showDone));
+    $("load-bottom").classList.toggle("clickable", err);
   }
+  $("load-bottom").addEventListener("click", () => {
+    if (!S.newerFailStopped) return;
+    S.newerFailStopped = false; S.newerFail = 0; S.newerRetryAt = 0;
+    updateLoadBottom();
+    if (S.ctxRestore) startCtxCatchUp(); else loadNewer();
+  });
   // 「回到上次位置」载入的历史窗口：后台自动续载更晚的消息，直到真正的最新。
   // 不用等用户往下翻；途中载入的消息进浮标，数字持续上涨，到最新后稳定。
   let ctxCatchTimer = 0;
@@ -4243,7 +5183,10 @@
       if (S.loading || S.loadingNewer) { ctxCatchTimer = setTimeout(step, 250); return; }
       await loadNewer();
       if (S.ctxRestore && S.mode === "context" && S.hasMoreDown) {
-        ctxCatchTimer = setTimeout(step, 80);
+        // 失败退避：指数增长、只保留一个计时器；连续失败到上限就停下来等用户点重试，
+        // 不能 80ms 一轮地打接口（实测 935ms 内 64 次）。
+        const wait = Math.max(80, (Number(S.newerRetryAt) || 0) - Date.now());
+        ctxCatchTimer = setTimeout(step, wait);
       }
     };
     ctxCatchTimer = setTimeout(step, 350);
@@ -4252,6 +5195,7 @@
     // 上下文模式：触底自动续载更晚的消息（live 模式底部由 WS 实时推送负责，不走这里）
     if (S.loading || S.loadingNewer || S.mode !== "context" ||
         !S.hasMoreDown || !S.current || !S.items.length) return;
+    if (Date.now() < (Number(S.newerRetryAt) || 0)) return;   // 退避期：不再发请求
     const scope0 = scopeQS();
     const gen0 = viewGen;              // 期间跳转/切群 → 这一页不能再往新窗口里塞
     S.loadingNewer = true;
@@ -4267,6 +5211,7 @@
       const items = raw.filter((m) => !S.mids.has(String(m.mid)));
       if (!items.length) S.hasMoreDown = false;      // 返回的全是已见消息 → 没有后续了（防死循环）
       if (items.length) {
+        S.newerFail = 0; S.newerRetryAt = 0; S.newerFailStopped = false;
         items.forEach((m) => S.mids.add(String(m.mid)));
         S.items.push(...items);
         appendItems(items);
@@ -4275,7 +5220,16 @@
           pillAdd(items);
         }
       }
-    } catch (e) { toast("加载失败：" + e.message); }
+    } catch (e) {
+      S.newerFail = (Number(S.newerFail) || 0) + 1;
+      if (S.newerFail === 1) toast("加载更晚的消息失败：" + e.message, 5200);
+      if (S.newerFail >= 3) {
+        S.newerFailStopped = true;       // 停下来，底部给「点这里重试」
+        stopCtxCatchUp();
+      } else {
+        S.newerRetryAt = Date.now() + Math.min(30000, 1000 * Math.pow(2, S.newerFail - 1));
+      }
+    }
     finally {
       S.loadingNewer = false;
       updateLoadBottom();
@@ -4285,7 +5239,7 @@
       stopCtxCatchUp();
       S.ctxRestore = false;
       S.mode = "live";
-      S.userAwayBottom = false;
+      S.userAwayBottom = !nearBottom();   // 停在历史里就继续停住；只有真的在底部才恢复跟读
       hideBanner();
       updateLoadBottom();
       scheduleMarkRead();
@@ -4313,20 +5267,28 @@
       if (pillPending.size) {
         pillRefreshSoon();   // 向下翻动：按阅读进度逐步减少“新消息”计数
       }
+      // 停在历史里也要提交已读：以前只有「滚到底」才 scheduleMarkRead，结果在中间往下翻
+      // 看了一大段，水位一点不动 ——「以下是新消息」的线不会跟着走，关掉重开又回到原处。
+      // readPositionsByGid 只认「真的滚过去、完整进过视口」的消息，往上翻看旧消息不会误推进。
+      if (S.mode === "live") scheduleMarkRead();
     }
     pillSegmentsSoon();      // ↓ 段随“是否在底部”显隐（落点偏好=最新时尤其需要）
     scheduleDateFloat();     // 顶部日期浮条跟随视口
   });
   // 底部吸附：用户主动上滚/按键才脱离（内容变高不误判）
   sc.addEventListener("wheel", (e) => {
+    lineHoldInput();
     if (e.deltaY < 0) S.userAwayBottom = true;
     S.restoring = false; mgLastUserInput = performance.now();
   }, { passive: true });
-  sc.addEventListener("touchmove", () => { S.userAwayBottom = true; mgLastUserInput = performance.now(); }, { passive: true });
+  sc.addEventListener("touchmove", () => { lineHoldInput(); S.userAwayBottom = true; mgLastUserInput = performance.now(); }, { passive: true });
   sc.addEventListener("keydown", (e) => {
+    lineHoldInput();
     if (["ArrowUp", "PageUp", "Home"].includes(e.key)) S.userAwayBottom = true;
     mgLastUserInput = performance.now();
   });
+  // 滚动条拖拽/点击也属于用户接管：不能让线锚继续和手势抢
+  sc.addEventListener("pointerdown", () => { bootUserTouched = true; lineHoldInput(); }, { passive: true });
 
   // 新消息浮标（计数 = 仍在视口下方、还没翻到的“新消息”条数；
   // 向下翻动时随阅读进度逐条递减，全部翻到即自动消失）
@@ -4335,6 +5297,7 @@
   // 数字不随视口可见性自动扣减，直到点它/滑回底部/切走（见 armPillHold）。
   let pillHold = null;                // {n, mid, moved}
   const pillPending = new Set();      // 待读新消息的 mid 集合
+  const pillMeta = new Map();         // mid → { ts, gid }：重算时按「当前」水位再判一次
   // mid → 节点缓存。原实现对**每条未读**都做一次 listEl.querySelector（全表扫描），
   // 成本 = O(未读数 × 消息数)：实测 1650 条 + 210 条未读时单次 pillRefresh 要 111~226ms，
   // 而它挂在每个 scroll 事件上 —— 这就是「开久了滚动慢半拍」的主因。
@@ -4363,13 +5326,79 @@
     if (num) num.textContent = pillCount;
     updatePillSegments();
   }
+  // 胶囊上的数字 = 本视图的「本地未读总数」，和侧栏群角标同一个来源（后端
+  // `COUNT(*) WHERE created_at > 本地已读水位`）。旧实现数的是「已加载窗口里、
+  // 还在视口下方的条数」——窗口外的未读永远数不到，于是角标 65、胶囊 40 两套数。
+  function pillUnreadTotal() {
+    const gids = S.merge ? (S.mergeGids || []) : [Number(S.current) || 0];
+    let n = 0;
+    for (const gid of gids) n += Number((groupById(gid) || {}).unread) || 0;
+    return n;
+  }
+  function syncPill() {
+    const total = pillUnreadTotal();
+    setPill(pillHold ? Math.max(pillHold.n, total) : total);
+  }
+  // 未读校准：角标只在 bootstrap 取一次 COUNT，之后全靠本地增量；补抓补洞、别的标签页
+  // 读过、推送丢帧都会让增量偏掉（数字偏小，直到刷新）。这里按需向服务端重新 COUNT
+  // 一次（只回数字），顺便把其它标签页推进过的水位同步过来。
+  let unreadSyncTimer = 0;
+  // 每个群一个「本地变更版本」：实时消息 +n、标已读清零、读接口回写都会 +1。
+  // 校准请求发出时记下版本；响应回来时版本变了，说明这条结果已被本地事件推翻
+  //（典型时序：未读 2 → 发起校准 → 实时消息变成 3 → 旧响应把角标改回 2）。
+  // 只对「期间没动过」的群采用服务端数字；动过的群等下一次校准。
+  const unreadRev = new Map();
+  function unreadBump(gid) {
+    const g = Number(gid) || 0;
+    if (!g) return;
+    unreadRev.set(g, (unreadRev.get(g) || 0) + 1);
+  }
+  function unreadRevOf(gid) {
+    return unreadRev.get(Number(gid) || 0) || 0;
+  }
+  async function syncUnread() {
+    if (S.mode !== "live" || !S.current) return;
+    const scope = S.merge ? (S.mergeGids || []).map(Number) : [Number(S.current) || 0];
+    if (!scope.length) return;
+    // 序号挂在函数自己身上：只靠函数体就能判「这次响应是不是最新的」，便于单测抽取
+    const seq = (syncUnread.seq = (syncUnread.seq || 0) + 1);
+    const revs = new Map(scope.map((gid) => [gid, unreadRevOf(gid)]));
+    let d = null;
+    try { d = await api(`/api/unread?gids=${scope.join(",")}`); } catch (e) { return; }
+    if (!d || seq !== syncUnread.seq) return;       // 期间又发过一次：只认最后一次
+    let changed = false, stale = false;
+    const counts = d.counts || {};
+    scope.forEach((gid) => {
+      // 请求期间这个群的未读被本地事件改过（新消息 / 已读 / 其它窗口的 read 推送）：
+      // 服务端这一份是旧快照，丢弃，不能覆盖本地较新的数字。
+      if (unreadRevOf(gid) !== revs.get(gid)) { stale = true; return; }
+      const g = groupById(gid);
+      if (!g) return;
+      const n = Number(counts[String(gid)]);
+      if (Number.isFinite(n) && n !== (Number(g.unread) || 0)) { g.unread = n; changed = true; }
+    });
+    if (d.read) {
+      Object.keys(d.read).forEach((k) => {
+        const gid = Number(k), ts = Number(d.read[k]) || 0;
+        if (gid && ts > (Number(S.read[gid]) || 0)) S.read[gid] = ts;   // 别的窗口读过的水位
+      });
+    }
+    if (changed) { renderGroups(); syncPill(); }
+    // 有群被本地事件抢跑：稍后再校准一次，让数字最终收敛（而不是停在旧值）
+    if (stale) scheduleUnreadSync(1500);
+  }
+  function scheduleUnreadSync(delay) {
+    clearTimeout(unreadSyncTimer);
+    unreadSyncTimer = setTimeout(() => { unreadSyncTimer = 0; syncUnread(); }, delay == null ? 900 : delay);
+  }
   function armPillHold(n, mid) {
-    pillHold = { n: Math.max(1, Number(n) || 1), mid: String(mid || ""), moved: false };
+    pillHold = { n: Math.max(1, Number(n) || 0, pillUnreadTotal()), mid: String(mid || ""), moved: false };
     pillClearPending();
     pillRefresh();
   }
   function pillClearPending() {
     pillPending.clear();
+    pillMeta.clear();
     pillNodes.clear();
   }
   function pillClearHold(repaint) {
@@ -4378,15 +5407,22 @@
     if (repaint !== false) pillRefresh();
   }
   function pillAdd(items) {
+    // 只收「真正未读」：晚于该群本地已读水位的才算。重连补抓的历史消息虽然刚进列表，
+    // 时间却早于水位 —— 计进去只会让胶囊越涨越大，和侧栏的未读彻底对不上。
+    const unread = (items || []).filter((m) => m && m.mid != null && isUnreadMsg(m));
     if (pillHold) {
-      // 已经是「本次 N 条新消息」导航胶囊：新到的继续累加数字，不改成可见性计数
-      const fresh = (items || []).filter((m) => m && m.mid != null && !pillPending.has(String(m.mid)));
+      // 「本次 N 条新消息」导航胶囊：数字由角标推出来（新消息到达时 setBadge 会同步涨），
+      // 这里只把新到的登记进待读集合，供「跳第一条未读」用
+      const fresh = unread.filter((m) => !pillPending.has(String(m.mid)));
       if (!fresh.length) return;
-      pillHold.n += fresh.length;
       pillRefresh();
       return;
     }
-    (items || []).forEach((m) => { if (m && m.mid != null) pillPending.add(String(m.mid)); });
+    unread.forEach((m) => {
+      const k = String(m.mid);
+      pillPending.add(k);
+      pillMeta.set(k, { ts: Number(m.ts) || 0, gid: Number(m.gid) || 0 });
+    });
     pillRefresh();
   }
   // 「回到上次位置」时：锚点下方（更新）的消息都算“还没翻到的新消息”，先计入浮标。
@@ -4396,8 +5432,16 @@
     if (i >= 0 && i < S.items.length - 1) pillAdd(S.items.slice(i + 1));
   }
   function pillRefresh() {
-    if (pillHold) { setPill(pillHold.n); return; }
-    if (!pillPending.size) { pillNodes.clear(); setPill(0); return; }
+    if (pillHold) { syncPill(); return; }
+    if (!pillPending.size) { pillNodes.clear(); syncPill(); return; }
+    // 水位可能已经前进（刚读到那里）：先按「当前」水位重判一遍，已读的剔出待读集合
+    pillPending.forEach((mid) => {
+      if (unreadSince(pillMeta.get(mid), S.read)) return;
+      pillPending.delete(mid);
+      pillMeta.delete(mid);
+      pillNodes.delete(mid);
+    });
+    if (!pillPending.size) { pillNodes.clear(); syncPill(); return; }
     // 有缓存缺失/失效才做一次全表遍历（一次 querySelectorAll + Set 判定），
     // 而不是「每条未读一次 querySelector」
     let missing = false;
@@ -4413,20 +5457,17 @@
         if (mid && pillPending.has(mid) && !pillNodes.has(mid)) pillNodes.set(mid, node);
       });
     }
+    // 视口判定只用来把「已经翻到」的消息移出待读集合（点胶囊跳转的目标要跟着走），
+    // 不再决定显示的数字：数字来自本地未读总数，跟侧栏角标永远一致。
     const fold = sc.getBoundingClientRect().bottom;
-    let n = 0;
     pillPending.forEach((mid) => {
       const node = pillNodes.get(mid);
-      let seen = true;                                          // 不在当前列表 / 被精简隐藏 → 不占计数
-      if (node) {
-        const rects = node.getClientRects();
-        // 整条消息都进了视口才算读到：关掉自动跟读后，停在底部时新消息的“顶边”往往已经在
-        // 视口里（列表底部有 30px 内边距），按顶边判定会让胶囊直接不出现。
-        if (rects.length) seen = rects[0].bottom <= fold + 1;
-      }
-      if (seen) { pillPending.delete(mid); pillNodes.delete(mid); } else n += 1;
+      if (!node) return;                                        // 不在当前列表 / 被精简隐藏 → 留着
+      const rects = node.getClientRects();
+      if (!rects.length) return;
+      if (rects[0].bottom <= fold + 1) { pillPending.delete(mid); pillNodes.delete(mid); }
     });
-    setPill(n);
+    syncPill();
   }
   // 滚动中每个 scroll 事件都同步重算没有意义：合并到下一帧只跑一次
   let pillRaf = 0;
@@ -4472,12 +5513,44 @@
     node = pillNode(mid);
     return node && node.getClientRects().length ? node : null;
   }
+  // 未读不在已加载窗口里时：先按本地水位问服务端要第一条未读，加载到它再滚过去
+  async function jumpToOldestUnreadFromServer(force) {
+    const gids = S.merge ? S.mergeGids.slice() : [Number(S.current) || 0];
+    let mid = "";
+    try {
+      // force：计数显示还有更多未读，但已加载窗口里找不到（第一条未读在窗口之前）。
+      // 这时不能再拿窗口首条当起点，必须按本地水位向服务端要真正的那条。
+      mid = String((force ? await firstUnreadMidOf(gids)
+                          : await currentFirstUnreadMid(gids, unreadSnapshot(S.items, gids))) || "");
+    } catch (e) { mid = ""; }
+    if (!mid) { hidePill(); scrollToBottom(true, true); if (S.mode === "live") scheduleMarkRead(); return; }
+    const hit = await loadContextWindow(mid);
+    const node = pillNode(mid) || (hit ? pillNode(hit.mid) : null);
+    if (!node) { hidePill(); scrollToBottom(true, true); return; }
+    scrollToMsg(node, { top: true });
+    node.classList.add("flash");
+    setTimeout(() => node.classList.remove("flash"), 1900);
+    pillRefresh();
+  }
+
   function jumpToFirstUnread() {
     // 落点偏好=最新时切进来给的「本次 N 条新消息」导航胶囊：跳到它记下的第一条未读。
     // 跳完就撤掉计数（导航完成）；视图已在历史里，↓ 会自动出现（见 updatePillSegments）。
+    releaseLineHold(false);   // 显式跳转优先：撤掉线居中锚
     restoreUserEnd();         // 正在恢复上次位置时：用户主动跳转优先，直接交还控制权
     if (pillHold) {
       const mid = pillHold.mid;
+      const heldN = Number(pillHold.n) || 0;
+      const unreadInView = S.items.filter((m) => isUnreadMsg(m)).length;
+      // 「100 条新消息」但窗口里只有 80 条未读：第一条未读在已加载窗口之前。
+      // 旧实现直接跳窗口首条（第 21 条），前面 20 条被漏掉。
+      // 只看「承诺数 > 窗口内未读数」：水位可能刚被推进，不能再叠加实时未读总数
+      // 作为条件（否则按钮上的 100 与已读后的 0 冲突，永远不进服务端定位）。
+      if (heldN > unreadInView) {
+        pillHold = null;
+        void jumpToOldestUnreadFromServer(true);
+        return;
+      }
       pillHold = null;
       const held = mid ? pillReveal(mid) : null;
       if (held) {
@@ -4494,8 +5567,11 @@
     }
     const m = pillOldest();
     const node = m ? pillReveal(m.mid) : null;
-    if (!node) {          // 目标不在当前列表（切群 / 缓存边界）→ 退回原来的“跳到最新”
-      hidePill();
+    if (!node) {
+      // 未读可能整批落在已加载窗口之外（合并窗口一次只有 80 条）：按本地水位向服务端
+      // 问「第一条未读」，加载到它再跳。直接跳底部会把这一批未读一次性读掉。
+      if (pillUnreadTotal() > 0) { void jumpToOldestUnreadFromServer(); return; }
+      hidePill();                                   // 没有未读了（切群 / 缓存边界）
       scrollToBottom(true, true);
       if (S.mode === "live") scheduleMarkRead();
       return;
@@ -4532,25 +5608,28 @@
       const ts = Number(m.ts) || 0;
       if (ts > (out.get(g) || 0)) out.set(g, ts);
     };
-    if (nearBottom()) {
-      // 停在底部：已加载的最后一条视作"看到了"。但浮标里还没真正进入视口的
-      // （返回后合并进来的新消息常常就落在视口下方几像素）不能算已读 ——
-      // 否则"返回原位 + 浮标显示 1 条"会立刻把这条标成已读。
-      S.items.forEach((m) => {
-        if (pillPending.has(String(m.mid))) return;
-        bump(m);
-      });
-      return out;
-    }
+    // 一条消息算「看过了」= 它的**下边框完整进入过视口**（bottom ≤ 视口底边）。
+    // 旧逻辑看的是顶边（top < 视口底 - 24）：消息刚在屏幕底部露出一点点就算已读，
+    // 比一屏还高的长消息更是只看到第一行就被标成读过了。
+    // 停在底部时也不用特判：完整露出来的都会命中，最后一条若还被切着就不算。
     const box = sc.getBoundingClientRect();
     for (const m of S.items) {
       const n = pillNode(m.mid);
       if (!n) continue;
-      if (n.getBoundingClientRect().top < box.bottom - 24) bump(m);
+      // 折叠/防诈隐藏的节点被 CSS 设成不占布局：getBoundingClientRect() 全 0，
+      // bottom=0 会被误判成「完整进入视口」，把屏幕外的正常消息一起标成已读。
+      const cl = n.classList;
+      if (cl && (cl.contains("compact-hidden") || cl.contains("notice-hidden"))) continue;
+      if (typeof n.getClientRects === "function" && !n.getClientRects().length) continue;
+      const r = n.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      if (r.bottom <= box.bottom + 0.5) bump(m);
     }
     return out;
   }
   async function doMarkRead() {
+    if ((typeof lineHold !== "undefined" && lineHold)
+        || (typeof lineGuard !== "undefined" && lineGuard)) return;   // 线居中/落点未定：别一进来就把「未读」读掉，否则下次线就消失了
     if (S.mode !== "live" || !S.current || S.sendingRead) return;
     const pos = readPositionsByGid();
     if (!pos.size) return;
@@ -4581,13 +5660,40 @@
         }
         applyUnreadRead(g, readNow);
       }
+      scheduleUnreadSync();      // 本地增量可能已经偏了：读完一批顺手向服务端校准一次
     } catch (e) { /* 忽略 */ }
     finally { S.sendingRead = false; }
   }
-  window.addEventListener("focus", () => scheduleMarkRead());
+  // 卸载阶段把待提交的已读立刻送出去：sendBeacon 优先（浏览器保证发出去），
+  // 退路是 keepalive fetch。水位只推进到「真正滚过去看过的」位置，口径和 doMarkRead 一致。
+  function flushMarkRead() {
+    if (S.mode !== "live" || !S.current) return;
+    if ((typeof lineHold !== "undefined" && lineHold) || (typeof lineGuard !== "undefined" && lineGuard)) return;
+    const pos = readPositionsByGid();
+    if (!pos.size) return;
+    const targets = S.merge ? Array.from(pos.entries())
+                            : [[Number(S.current), pos.get(Number(S.current)) || 0]];
+    for (const [gid, ts] of targets) {
+      if (!gid || !(Number(ts) > (Number(S.read[gid]) || 0))) continue;
+      sendReadBeacon(gid, ts);
+      S.read[gid] = Number(ts);          // 本地先记上：同一次卸载里别重复发
+    }
+  }
+  function sendReadBeacon(gid, ts) {
+    const body = JSON.stringify({ gid: Number(gid), ts: Number(ts) });
+    try {
+      if (navigator.sendBeacon && navigator.sendBeacon("/api/read", new Blob([body], { type: "application/json" }))) return;
+    } catch (e) { /* 落到 fetch */ }
+    try {
+      fetch("/api/read", { method: "POST", keepalive: true,
+                          headers: { "Content-Type": "application/json" }, body });
+    } catch (e) { /* 卸载阶段尽力而为 */ }
+  }
+  window.addEventListener("focus", () => { scheduleMarkRead(); scheduleUnreadSync(300); });
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       scheduleMarkRead();
+      scheduleUnreadSync(300);
       // 后台期间 ResizeObserver 不回调，引用作者/图片等晚增长没进双栏账本；
       // 回到前台先补一次重排（留 120ms 让浏览器完成一次布局/图片解码）。
       if (S.merge) scheduleMgSettle(120);
@@ -5413,9 +6519,9 @@
   // ── 阅读位置：切群时停在哪（本机偏好，立即生效）─────────────
   const POS_OPTIONS = [
     { v: "last", t: "回到上次离开的位置（默认）",
-      d: "像书签：你停在哪就回到哪；位置很久远时会载入那附近，并自动把更晚的消息补到最新，期间「N 条新消息」持续增加，到最新后稳定。" },
+      d: "完全还原上次离开时的位置：同一条消息、同一个屏幕位置，不参考「以下是新消息」那条线。离开时就在底部 → 回最新；没有记录过（新群、首次打开）也回最新。" },
     { v: "unread", t: "第一条未读消息",
-      d: "像 Telegram、飞书：一进来就停在最早没看的那条，从这里往下读；没有未读时回到最新。" },
+      d: "把「以下是新消息」那条线垂直居中：线上是看过的上下文，线下从这里往下读。没有未读（没有线）时回最新。" },
     { v: "latest", t: "最新一条消息",
       d: "像微信 / 微博 / QQ：一进来就是最新消息，有未读时用「N 条新消息 ↑」气泡提示；飞书也可选「最新消息位置」。向上翻过之后才出现「↓ 回到底部」。" },
   ];
@@ -5504,7 +6610,9 @@
     const g = groupById(gid);
     if (!g) return;
     g.unread = n;
+    unreadBump(gid);     // 本地改写了角标：在途的校准结果对它已经过期
     renderGroups();
+    syncPill();          // 胶囊数字跟侧栏角标同源，角标动了它跟着动
   }
   function renderGroups() {
     groupListEl.innerHTML = "";
@@ -5553,6 +6661,8 @@
       groupListEl.appendChild(item);
     });
     refreshGroupFilterBtn();
+    // 角标渲染完顺手让胶囊对齐：胶囊数字就是这里的本地未读总数（启动期也不会再错位）
+    syncPill();
   }
 
   function updateChatHeader() {
@@ -5595,22 +6705,59 @@
     try { NAV_LOG.push([Date.now() % 100000, ...arguments].join(" ")); if (NAV_LOG.length > 200) NAV_LOG.shift(); } catch (e) {}
   }
 
+  // ── 首屏加载期间的实时推送 ─────────────────────────────
+  // 首屏请求返回前到达的实时消息先放进 loadBuf，响应回来时按 mid 合并、
+  // 统一排序后一次性上屏。旧实现里首屏直接 S.items = d.items 覆盖列表，
+  // 但推送已经把 mid 写进 S.mids，导致这条消息永远不再显示（重放也被去重）。
+  function takeLoadBuf(items, gen) {
+    const list = Array.isArray(items) ? items.slice() : [];
+    const buf = (S.loadBuf && S.loadBuf.gen === gen) ? S.loadBuf.items : [];
+    S.loadBuf = null;
+    if (!buf.length) return list;
+    const seen = new Set(list.map((m) => String(m.mid)));
+    buf.forEach((m) => {
+      if (m && m.mid != null && !seen.has(String(m.mid))) { seen.add(String(m.mid)); list.push(m); }
+    });
+    return list.sort(cmpTsId);
+  }
+
+  // 加载锁只防并发加载，不该吞掉用户后来的切群：保留最后一次选择，加载完再切。
+  let pendingNav = null;
+  function flushPendingNav() {
+    if (!pendingNav) return;
+    const p = pendingNav; pendingNav = null;
+    setTimeout(() => {
+      if (p.merge) selectMerge(p.opts);
+      else if (p.date) jumpToDate(p.date);
+      else selectGroup(p.gid, p.opts);
+    }, 0);
+  }
+
   async function selectGroup(gid, opts = {}) {
     navLog("selectGroup", gid, "from", S.current, "merge", S.merge, "mode", S.mode, "reason", opts.reason || "user");
-    if (!takeOverJumpNav((opts.reason || "user") === "user")) return;
+    if (!takeOverJumpNav((opts.reason || "user") === "user")) {
+      if ((opts.reason || "user") === "user") pendingNav = { gid: Number(gid), opts: { ...opts } };
+      return;
+    }
     gid = Number(gid);
     if ((opts.reason || "user") === "user") clearJumpStack();   // 用户切群：作废返回链
     if (!S.merge && gid === Number(S.current) && S.mode === "live" && !opts.force && S.items.length) return; // 已在该群视图（空列表时允许重载）
+    if (typeof releaseLineHold === "function") releaseLineHold(false);  // 旧视图的线锚作废
     viewGen++;
     searchCancel();          // 切群后，上一群的搜索请求/结果不能继续显示
-    // 保存当前群的浏览位置（切回来后精确还原）
-    saveViewState();
+    // 保存当前群的浏览位置（切回来后精确还原）。后台自动重载（补抓后重画）不算用户离开，
+    // 不能用它加载中的临时落点覆盖存档。
+    const autoReload = (opts.reason || "user") === "auto";
+    if (!autoReload) saveViewState();
+    captureSeenRead();       // 冻结本次进入时的已读水位：「上次看到这里」分割线只按这个快照画
+    if (typeof lineGuard !== "undefined") lineGuard = S.posMode === "unread";  // 线居中落点定之前先别标已读
     restoreCancel();
     hidePill();
     bootPinEnd();
     bootUnreadMid = null;
     bootPillAfterMid = null;
     bootRestorePos = null;
+    bootLineMid = null;
 
     S.merge = false;
     S.current = gid;
@@ -5623,6 +6770,7 @@
     localStorage.setItem("wcd.gid", String(gid));
     hideBanner();
     updateChatHeader(); renderGroups(); updateLoadBottom();
+    panelScopeChanged();       // 右栏成员/统计跟着切群刷新（不能留上一个群的数据）
 
     const cache = (opts.force || opts.toLatest) ? null : S.groupCache[gid];
     if (cache && cache.items.length) {
@@ -5639,7 +6787,12 @@
       renderAll(S.items);
       updateLoadTop();
       updateLoadBottom();
-      if (S.ctxRestore) { showBanner("已回到上次阅读的位置"); startCtxCatchUp(); }
+      if (S.ctxRestore) {
+        // 切群 / 重开窗口恢复上次位置：不算「用户在阅读上下文历史」，
+        // 所以不弹顶部上下文条，只给一条一次性 toast。
+        if (!autoReload) toast("已回到上次阅读的位置", 2500);
+        startCtxCatchUp();
+      }
       const snap = unreadSnapshot(S.items, [gid]);
       // 通知点击：等一帧让缓存视图布局稳定，直接定位到通知那条，别被落点偏好抢走视口
       if (opts.revealMid != null) {
@@ -5652,23 +6805,41 @@
         return;
       }
       // 按「阅读位置」偏好落点：last=回上次位置 / unread=第一条未读 / latest=最新
+      if (S.posMode === "last") {
+        // 模式 1「回到上次离开的位置」：完全还原，不看线、也不做居中。
+        // 离开时就在底部 → 回最新（新到的消息直接可见）。
+        lineGuard = false;
+        if (cache.atBottom) scrollToBottom(false, true);
+        else restoreScroll(cache);
+        if (S.ctxRestore) pillAddAfterAnchor(cache.anchorMid);
+        else if (snap.items.length) pillAdd(snap.items);
+        if (!autoReload && !cache.atBottom && !S.ctxRestore) toast("已回到上次阅读的位置", 2500);
+        scheduleMarkRead();
+        return;
+      }
       const landing = posLanding(S.posMode, !!snap.first, cache.atBottom, true);
       if (landing === "bottom") {
         scrollToBottom(false, true);
         if (S.posMode === "latest") {
-          if (snap.n > 0 && snap.first) armPillHold(snap.n, snap.first.mid);
+          if (snap.first) armPillHold(snap.items.length, snap.first.mid);
           scheduleMarkRead();
         } else {
           if (snap.items.length) pillAdd(snap.items);
           scheduleMarkRead();
         }
-      } else if (landing === "unread") {
-        // 先大致回到旧位置做背景，再在下一帧跳到第一条未读；
-        // 不跑 restoreScroll 的纠偏循环，免得它把视口从第一条未读拽回旧锚点。
-        sc.scrollTop = Math.max(0, Math.min(cache.scrollTop || 0, sc.scrollHeight - sc.clientHeight));
-        if (snap.items.length) pillAdd(snap.items);
-        requestAnimationFrame(() => { if (pillPending.size) jumpToFirstUnread(); });
-      } else { // restore：回到上次离开的位置
+      } else if (landing === "line") {
+        // 模式 2「第一条未读」：把「以下是新消息」那条线垂直居中。
+        lineGuard = true;                 // 用户没动之前不自动标已读，否则线一进来就被读掉
+        S.userAwayBottom = true;
+        const anchor = await resolveLineAnchor([gid], snap);
+        if (!anchor) { lineGuard = false; scrollToBottom(false, true); return; }
+        const snap2 = unreadSnapshot(S.items, [gid]);
+        if (snap2.items.length) pillAdd(snap2.items);
+        const genL = viewGen;
+        requestAnimationFrame(() => {
+          if (genL === viewGen && !S.merge && Number(S.current) === gid) centerOnUnread(anchor);
+        });
+      } else { // restore：回到上次离开的位置（模式 1 用）
         restoreScroll(cache);
         if (S.ctxRestore) pillAddAfterAnchor(cache.anchorMid);
         else if (snap.items.length) pillAdd(snap.items);
@@ -5683,15 +6854,28 @@
     showCtxLoading("正在加载消息…");
     try {
       S.items = []; S.mids = new Set(); S.hasMore = true;
+      S.loadBuf = { gen: viewGen, items: [] };
       const d = await api(`/api/messages?gid=${gid}&limit=80`);
-      await preloadImageDims(d.items);          // 先拿到图片宽高，渲染时就预留好空间
-      S.items = d.items;
-      d.items.forEach((m) => S.mids.add(String(m.mid)));
+      const merged = takeLoadBuf(d.items, viewGen);
+      await preloadImageDims(merged);          // 先拿到图片宽高，渲染时就预留好空间
+      S.items = merged;
+      merged.forEach((m) => S.mids.add(String(m.mid)));
       S.hasMore = d.items.length >= 80;
-      renderAll(d.items);
+      renderAll(merged);
       updateLoadTop();
       scrollToBottom(false, true);                        // 置底（含估算漂移修正；明确加载最新 → 强制到底）
-      requestAnimationFrame(() => scrollToBottom(false, true));
+      const genBottom = viewGen;
+      requestAnimationFrame(() => {
+        if (genBottom !== viewGen) return;
+        // 这一帧可能被后台标签页延迟到落点之后；不能把它当成“用户要最新”再贴一次底，
+        // 否则刚居中的线/刚恢复的历史位置会被拽回底部。
+        if ((typeof bootLineMid !== "undefined" && bootLineMid)
+            || (typeof bootRestorePos !== "undefined" && bootRestorePos)
+            || (typeof bootUnreadMid !== "undefined" && bootUnreadMid)
+            || (typeof lineHold !== "undefined" && lineHold)
+            || (typeof lineGuard !== "undefined" && lineGuard)) return;
+        scrollToBottom(false, true);
+      });
       bootPinArm(3000);
       pinBottomWindow(3000);
       // 打开群时按「阅读位置」偏好落点（通知点击优先）：
@@ -5701,19 +6885,37 @@
       const snap = unreadSnapshot(d.items, [gid]);
       const saved = S.posMode === "last" ? savedPosFor(gid) : null;
       let landing;
+      let lineAnchorMid = null;
       if (opts.toLatest) landing = "bottom";
       else if (opts.revealMid != null) landing = "reveal";
       else if (S.posMode === "latest") landing = "bottom";
-      else if (S.posMode === "unread") landing = snap.first ? "unread" : "bottom";
-      else if (saved && !saved.atBottom
-               && d.items.some((m) => String(m.mid) === String(saved.mid))) landing = "saved";
-      else if (saved && !saved.atBottom) landing = "around";   // 锚点在首屏之外：加载锚点附近
-      else landing = (saved && saved.atBottom) ? "bottom" : (snap.first ? "unread" : "bottom");
+      else if (S.posMode === "unread") {
+        // 模式 2「第一条未读」：把线居中；没有未读 → 最新
+        if (snap.first) {
+          const anchor = await resolveLineAnchor([gid], snap);
+          if (anchor) { lineAnchorMid = anchor; landing = "line"; } else landing = "bottom";
+        } else landing = "bottom";
+      } else {
+        const plan = lastLanding(!!saved, !!(saved && saved.atBottom));
+        if (plan === "saved" && saved) {
+          if (d.items.some((m) => String(m.mid) === String(saved.mid)
+              || (saved.seenAboveMid && String(m.mid) === String(saved.seenAboveMid))
+              || (saved.seenMid && String(m.mid) === String(saved.seenMid)))) landing = "saved";
+          else if (!saved.atBottom) landing = "around";
+          else landing = "bottom";
+        } else landing = "bottom";
+      }
+      if (typeof lineGuard !== "undefined") lineGuard = landing === "line";
 
       bootUnreadMid = null;
       bootPillAfterMid = null;
       bootRestorePos = null;
-      if (landing === "reveal") {
+      bootLineMid = null;
+      if (landing === "line") {
+        bootLineMid = lineAnchorMid;
+        const s2 = unreadSnapshot(S.items, [gid]);
+        if (s2.items.length) pillAdd(s2.items);
+      } else if (landing === "reveal") {
         const target = d.items.find((m) => String(m.mid) === String(opts.revealMid)) || null;
         bootUnreadMid = target ? String(target.mid) : null;
       } else if (landing === "unread") {
@@ -5721,17 +6923,27 @@
         if (snap.items.length) pillAdd(snap.items);
       } else if (landing === "saved") {
         bootRestorePos = { anchorMid: saved.mid, anchorTop: saved.top || 0,
-                           scrollTop: saved.scrollTop || 0, atBottom: false };
+                           scrollTop: saved.scrollTop || 0, atBottom: false,
+                           seenMid: saved.seenMid || "",
+                           seenAboveMid: saved.seenAboveMid || "" };
+        if (!autoReload) toast("已回到上次阅读的位置", 2500);
       } else if (landing === "around") {
         // 「回到上次位置」而锚点已经不在最新 80 条里：用 /api/around 把锚点前后
         // 一窗消息载进来，先按历史视图停回原位；往下翻到底会自动接回实时。
+        // 优先「线上方第一条」→「线本身」→视口顶锚点。
         const genA = viewGen;
-        let a = null;
-        try {
-          a = await api(`/api/around?gid=${gid}&mid=${encodeURIComponent(saved.mid)}&before=40&after=40`);
-        } catch (e) { a = null; }
-        if (genA !== viewGen) return;                 // 期间用户切走了：整批丢弃
-        const hit = a && (a.items || []).find((m) => String(m.mid) === String(saved.mid));
+        let a = null, hit = null, hitAbove = "";
+        for (const targetMid of [saved.seenAboveMid, saved.seenMid, saved.mid].filter(Boolean)) {
+          try {
+            a = await api(`/api/around?gid=${gid}&mid=${encodeURIComponent(targetMid)}&before=40&after=40`);
+          } catch (e) { a = null; }
+          if (genA !== viewGen) return;                 // 期间用户切走了：整批丢弃
+          hit = a && (a.items || []).find((m) => String(m.mid) === String(targetMid));
+          if (hit) {
+            hitAbove = String(targetMid) === String(saved.seenAboveMid) ? String(saved.seenAboveMid) : "";
+            break;
+          }
+        }
         if (hit) {
           await preloadImageDims(a.items);
           if (genA !== viewGen) return;
@@ -5744,11 +6956,13 @@
           renderAll(a.items);
           updateLoadTop();
           updateLoadBottom();
-          bootRestorePos = { anchorMid: saved.mid, anchorTop: saved.top || 0,
-                             scrollTop: saved.scrollTop || 0, atBottom: false };
-          bootPillAfterMid = saved.mid;   // 恢复滚动后把锚点下方的已载入消息计入浮标
-          showBanner("已回到上次阅读的位置");
-          startCtxCatchUp();   // 后台把更晚的消息续到最新，不用等用户往下翻
+          bootRestorePos = { anchorMid: hit.mid, anchorTop: saved.top || 0,
+                             scrollTop: saved.scrollTop || 0, atBottom: false,
+                             seenMid: saved.seenMid ? String(saved.seenMid) : "",
+                             seenAboveMid: hitAbove };
+          bootPillAfterMid = saved.seenMid || hit.mid;   // 浮标从线上方第一条之后开始算
+          if (!autoReload) toast("已回到上次阅读的位置", 2500);
+          startCtxCatchUp();   // 后台续载更晚的消息（只追加，不改变当前锚点）
         } else {
           // 锚点消息已不存在（被删/换了库）：退回第一条未读
           S.mode = "live";
@@ -5759,37 +6973,47 @@
           }
         }
       } else if (S.posMode === "latest" && snap.n > 0 && snap.first) {
-        armPillHold(snap.n, snap.first.mid);
+        armPillHold(snap.items.length, snap.first.mid);
       }
       bootReveal();                                       // 贴底/定位后再显示，避免先画在中间再跳
-      if (bootUnreadMid || bootRestorePos) S.userAwayBottom = true;  // 停在未读/历史里，别自动跟到最新
+      if (bootUnreadMid || bootRestorePos || bootLineMid) S.userAwayBottom = true;  // 停在未读/历史/线居中处，别自动跟到最新
       else scheduleMarkRead();
       // 等落点/恢复滚动开始后再建缓存，避免把“贴底那一瞬”的位置写进本机记录（会覆盖上次位置）
-      setTimeout(() => { try { saveViewState(); } catch (e) {} }, 60);
+      if (!autoReload && landing !== "line") setTimeout(() => { try { saveViewState(); } catch (e) {} }, 60);
     } catch (e) {
       listEl.innerHTML = `<div class="empty-state">加载失败：${esc(e.message)}</div>`;
       bootPinEnd();
     } finally { hideCtxLoading(); }
     S.loading = false;
+    flushPendingNav();          // 加载期间用户又点了别的群：现在切过去
     prefetchSenders(gid);        // 空闲时预热成员下拉，点开搜索即用
   }
 
   // ── 合并时间线（多个群共用一个时间轴）──────────────────
   async function selectMerge(opts = {}) {
     navLog("selectMerge", "merge", S.merge, "mode", S.mode, "reason", opts.reason || "user");
-    if (!takeOverJumpNav((opts.reason || "user") === "user")) return;
+    if (!takeOverJumpNav((opts.reason || "user") === "user")) {
+      if ((opts.reason || "user") === "user") pendingNav = { merge: true, opts: { ...opts } };
+      return;
+    }
     if (S.mergeGids.length < 2) { toast("至少需要配置两个群才能合并显示"); return; }
     if ((opts.reason || "user") === "user") clearJumpStack();   // 用户切换视图：作废返回链
     if (S.merge && S.mode === "live" && !opts.force) return;   // 已在该视图
+    if (typeof releaseLineHold === "function") releaseLineHold(false);  // 旧视图的线锚作废
     const gen = ++viewGen;
     searchCancel();          // 切换合并范围/视图后，上一范围的搜索结果作废
-    saveViewState();
+    // 后台自动重载（补抓后重画）不保存当前落点：那是加载态，不是用户离开的位置。
+    const autoReload = (opts.reason || "user") === "auto";
+    if (!autoReload) saveViewState();
+    captureSeenRead();       // 冻结本次进入时的已读水位：「上次看到这里」分割线只按这个快照画
+    if (typeof lineGuard !== "undefined") lineGuard = S.posMode === "unread";  // 线居中落点定之前先别标已读
     restoreCancel();
     hidePill();
     bootPinEnd();
     bootUnreadMid = null;
     bootPillAfterMid = null;
     bootRestorePos = null;
+    bootLineMid = null;
 
     S.merge = true;
     S.mode = "live";
@@ -5802,6 +7026,7 @@
     localStorage.setItem("wcd.gid", "merge");
     hideBanner();
     updateChatHeader(); renderGroups(); updateLoadBottom();
+    panelScopeChanged();
 
     const cache = (opts.force || opts.toLatest) ? null : S.groupCache["merge"];
     if (cache && cache.items.length) {
@@ -5809,25 +7034,48 @@
       S.items = cache.items;
       S.mids = cache.mids;
       S.hasMore = cache.hasMore;
+      // 上次停在历史窗口（ctxRestore）：合并视图要像单群一样恢复 context 模式、
+      // 分页进度和后台续载，否则切回来是 live 模式，滚到底也不再加载。
+      S.ctxRestore = !!cache.ctxRestore;
+      if (S.ctxRestore) { S.mode = "context"; S.hasMoreDown = true; }
       S.userAwayBottom = !cache.atBottom;
       renderAll(S.items);
       updateLoadTop();
+      updateLoadBottom();
+      if (S.ctxRestore) startCtxCatchUp();
       const snap = unreadSnapshot(S.items, S.mergeGids);
       // 按「阅读位置」偏好落点（与单群同一套规则）
+      if (S.posMode === "last") {
+        // 模式 1：完全还原，不看线、不居中
+        lineGuard = false;
+        if (cache.atBottom) scrollToBottom(false, true);
+        else restoreScroll(cache);
+        if (S.ctxRestore) pillAddAfterAnchor(cache.anchorMid);
+        else if (snap.items.length) pillAdd(snap.items);
+        if (!autoReload && !cache.atBottom && !S.ctxRestore) toast("已回到上次阅读的位置", 2500);
+        scheduleMarkRead();
+        return;
+      }
       const landing = posLanding(S.posMode, !!snap.first, cache.atBottom, true);
       if (landing === "bottom") {
         scrollToBottom(false, true);
         if (S.posMode === "latest") {
-          if (snap.n > 0 && snap.first) armPillHold(snap.n, snap.first.mid);
+          if (snap.first) armPillHold(snap.items.length, snap.first.mid);
           scheduleMarkRead();
         } else {
           if (snap.items.length) pillAdd(snap.items);
           scheduleMarkRead();
         }
-      } else if (landing === "unread") {
-        sc.scrollTop = Math.max(0, Math.min(cache.scrollTop || 0, sc.scrollHeight - sc.clientHeight));
-        if (snap.items.length) pillAdd(snap.items);
-        requestAnimationFrame(() => { if (pillPending.size) jumpToFirstUnread(); });
+      } else if (landing === "line") {
+        // 模式 2：线居中（合并视图取时间最早的那条线）
+        lineGuard = true;
+        S.userAwayBottom = true;
+        const anchor = await resolveLineAnchor(S.mergeGids, snap);
+        if (!anchor) { lineGuard = false; scrollToBottom(false, true); return; }
+        const snap2 = unreadSnapshot(S.items, S.mergeGids);
+        if (snap2.items.length) pillAdd(snap2.items);
+        const genL = viewGen;
+        requestAnimationFrame(() => { if (genL === viewGen) centerOnUnread(anchor); });
       } else { // restore
         restoreScroll(cache);
         if (snap.items.length) pillAdd(snap.items);
@@ -5841,39 +7089,130 @@
     bootPinStart();
     try {
       S.items = []; S.mids = new Set(); S.hasMore = true;
+      S.loadBuf = { gen: viewGen, items: [] };
       const d = await api(`/api/messages?gids=${S.mergeGids.join(",")}&limit=80`);
       if (gen !== viewGen) return;     // 期间切群 / 改了合并设置：旧集合的结果不能上屏
-      await preloadImageDims(d.items);
+      const merged = takeLoadBuf(d.items, viewGen);
+      await preloadImageDims(merged);
       if (gen !== viewGen) return;
-      S.items = d.items;
-      d.items.forEach((m) => S.mids.add(String(m.mid)));
+      S.items = merged;
+      merged.forEach((m) => S.mids.add(String(m.mid)));
       S.hasMore = d.items.length >= 80;
-      renderAll(d.items);
+      renderAll(merged);
       updateLoadTop();
       scrollToBottom(false, true);
-      requestAnimationFrame(() => scrollToBottom(false, true));
+      const genBottom = viewGen;
+      requestAnimationFrame(() => {
+        if (genBottom !== viewGen) return;
+        if ((typeof bootLineMid !== "undefined" && bootLineMid)
+            || (typeof bootRestorePos !== "undefined" && bootRestorePos)
+            || (typeof bootUnreadMid !== "undefined" && bootUnreadMid)
+            || (typeof lineHold !== "undefined" && lineHold)
+            || (typeof lineGuard !== "undefined" && lineGuard)) return;
+        scrollToBottom(false, true);
+      });
       bootPinArm(3000);
       pinBottomWindow(3000);
-      // 合并视图没有跨重启的位置记录：last 落到最新；unread 跳第一条未读；latest 给导航胶囊
+      // 按「阅读位置」偏好落点（与单群同一套规则）：
+      //   last   = 回上次离开的位置（本机记录，跨重启保留；超出首屏时载入附近）
+      //   unread = 第一条未读（按已读水位取真正的那条，可能在首屏窗口之外）
+      //   latest = 最新一条；有未读时给「本次 N 条新消息」导航胶囊
       // 显式 toLatest（上下文里的「回到最新」）优先于阅读偏好：一律贴底，不能再跳未读
       const snap = unreadSnapshot(d.items, S.mergeGids);
+      const saved = (!opts.toLatest && S.posMode === "last") ? savedMergePos() : null;
+      let landing;
+      let lineAnchorMid = null;
+      if (opts.toLatest) landing = "bottom";
+      else if (S.posMode === "latest") landing = "bottom";
+      else if (S.posMode === "unread") {
+        // 模式 2：线居中；没有未读 → 最新
+        if (snap.n > 0) {
+          const anchor = await resolveLineAnchor(S.mergeGids, snap);
+          if (anchor) { lineAnchorMid = anchor; landing = "line"; } else landing = "bottom";
+        } else landing = "bottom";
+      } else {
+        const plan = lastLanding(!!saved, !!(saved && saved.atBottom));
+        if (plan === "saved" && saved) {
+          if (d.items.some((m) => String(m.mid) === String(saved.mid)
+              || (saved.seenAboveMid && String(m.mid) === String(saved.seenAboveMid))
+              || (saved.seenMid && String(m.mid) === String(saved.seenMid)))) landing = "saved";
+          else if (!saved.atBottom) landing = "around";
+          else landing = "bottom";
+        } else landing = "bottom";
+      }
+      if (typeof lineGuard !== "undefined") lineGuard = landing === "line";
+
       bootUnreadMid = null;
       bootPillAfterMid = null;
       bootRestorePos = null;
-      if (!opts.toLatest && S.posMode === "unread" && snap.first) bootUnreadMid = String(snap.first.mid);
-      if (!opts.toLatest && S.posMode === "latest" && snap.n > 0 && snap.first) {
-        armPillHold(snap.n, snap.first.mid);
+      bootLineMid = null;
+      if (landing === "line") {
+        bootLineMid = lineAnchorMid;
+        const s2 = unreadSnapshot(S.items, S.mergeGids);
+        if (s2.items.length) pillAdd(s2.items);
+      } else if (landing === "saved") {
+        bootRestorePos = { anchorMid: saved.mid, anchorTop: saved.top || 0,
+                           scrollTop: saved.scrollTop || 0, atBottom: false,
+                           seenMid: saved.seenMid || "",
+                           seenAboveMid: saved.seenAboveMid || "" };
+        if (!autoReload) toast("已回到上次阅读的位置", 2500);
+      } else if (landing === "around") {
+        // 优先「线上方第一条」→「线本身」→视口顶锚点；前两者失效再退回
+        let hit = null, hitAbove = "";
+        for (const targetMid of [saved.seenAboveMid, saved.seenMid, saved.mid].filter(Boolean)) {
+          hit = await loadContextWindow(String(targetMid));
+          if (hit) { hitAbove = String(targetMid) === String(saved.seenAboveMid) ? String(saved.seenAboveMid) : ""; break; }
+        }
+        if (hit) {
+          bootRestorePos = { anchorMid: hit.mid, anchorTop: saved.top || 0,
+                             scrollTop: saved.scrollTop || 0, atBottom: false,
+                             seenMid: saved.seenMid ? String(saved.seenMid) : "",
+                             seenAboveMid: hitAbove };
+          bootPillAfterMid = saved.seenMid || hit.mid;   // 浮标从线上方第一条之后开始算
+          if (!autoReload) toast("已回到上次阅读的位置", 2500);
+          startCtxCatchUp();   // 后台续载更晚的消息（只追加，不改变当前锚点）
+        } else {
+          landing = snap.n > 0 ? "unread" : "bottom";   // 锚点已不存在：退回第一条未读
+        }
+      }
+      if (landing === "unread") {
+        let anchor = snap.first ? String(snap.first.mid) : null;
+        // 窗口内未读数 < 侧栏角标：还有更早的未读没载入，按已读水位找真正起点
+        if (!anchor || snap.n > snap.items.length) {
+          const real = await firstUnreadMidOf(S.mergeGids);
+          if (real) anchor = real;
+        }
+        if (anchor && d.items.some((m) => String(m.mid) === anchor)) {
+          bootUnreadMid = anchor;
+          if (snap.items.length) pillAdd(snap.items);
+        } else if (anchor) {
+          // 首条未读在首屏之外：载入它附近的窗口，仍按“未读”定位（不标已读）
+          const hit = await loadContextWindow(anchor);
+          if (hit) {
+            bootUnreadMid = String(hit.mid);
+            const snap2 = unreadSnapshot(S.items, S.mergeGids);
+            if (snap2.items.length) pillAdd(snap2.items);
+            showBanner("已回到第一条未读");
+          }
+        }
+        if (!bootUnreadMid) landing = "bottom";   // 找不到未读锚点：退回最新
+      }
+      if (landing === "bottom" && S.posMode === "latest" && snap.n > 0 && snap.first) {
+        armPillHold(snap.items.length, snap.first.mid);
+      } else if (landing === "bottom" && S.posMode !== "latest" && snap.items.length) {
+        pillAdd(snap.items);
       }
       bootReveal();
-      if (bootUnreadMid) S.userAwayBottom = true;
+      if (bootUnreadMid || bootRestorePos || bootLineMid) S.userAwayBottom = true;
       else scheduleMarkRead();
-      saveViewState();
+      // 等落点/恢复滚动开始后再建缓存，避免把“贴底那一瞬”的位置写进本机记录（会覆盖上次位置）
+      if (!autoReload && landing !== "line") setTimeout(() => { try { saveViewState(); } catch (e) {} }, 60);
     } catch (e) {
       if (gen !== viewGen) return;
       listEl.innerHTML = `<div class="empty-state">加载失败：${esc(e.message)}</div>`;
       bootPinEnd();
     } finally {
-      if (gen === viewGen) { hideCtxLoading(); S.loading = false; }
+      if (gen === viewGen) { hideCtxLoading(); S.loading = false; flushPendingNav(); }
     }
   }
 
@@ -5882,6 +7221,29 @@
     S.live = stateInfo || S.live;
     const badge = $("live-badge"), dot = $("live-dot"), txt = $("live-text");
     const st = S.live || {};
+    // 登录身份可能是稍后才就绪的（首屏 send.own_uid=0）：实时连接报上来后
+    // 同步到发送信息，否则自己的消息没有撤回按钮、引用自己还会显示 @TA。
+    if (st.own_uid && S.send && Number(S.send.own_uid || 0) !== Number(st.own_uid)) {
+      S.send.own_uid = Number(st.own_uid);
+      S.send.own_name = st.own_name || S.send.own_name || "";
+      // 引用条：自己引自己不需要 @；已选中的引用同步修正
+      if (CP.quote && Number(CP.quote.mid) && Number(st.own_uid)) {
+        try {
+          const m = S.items.find((x) => String(x.mid) === String(CP.quote.mid));
+          if (m && Number(m.sender_id) === Number(st.own_uid)) {
+            CP.quote.self = true; CP.quote.mention = false; refreshQuoteBar();
+          }
+        } catch (e) {}
+      }
+      // 当前视图重渲染一次，补上「撤回」按钮与本人样式（只在实时视图、非分享模式）
+      if (S.items.length && S.mode === "live" && !SHARE.on) {
+        try {
+          const anchor = captureViewAnchor();
+          renderAll(S.items);
+          restoreViewAnchor(anchor);
+        } catch (e) {}
+      }
+    }
     badge.classList.remove("on", "warn");
     if (st.cookie_warn) {
       badge.classList.add("warn");
@@ -5967,18 +7329,37 @@
     const fresh = items.filter((m) => !S.mids.has(String(m.mid)));
     if (!fresh.length) return;
     fresh.forEach((m) => S.mids.add(String(m.mid)));
-    S.items.push(...fresh);
     pinUntil = 0;   // 新消息一到就结束“初始贴底窗口”：此后视图只跟随用户，不自动上顶
     const stick = autoFollowOn() && (bootPin || (!S.userAwayBottom && nearBottom()));   // 只有确实在底部才跟读，滚到历史里不抢视线
-    appendLive(fresh, stick);
+    // 补抓结果与实时推送走同一套排序合并：重连时经常是「先收到 82 的推送、
+    // 再补回 81」，直接 append 会得到 80,82,81 的错误顺序。
+    mergeLiveItems(fresh, stick);
     if (stick) { scrollToBottom(!bootPin); scheduleMarkRead(); }
-    else pillAdd(fresh);
-    // 更新相关群的头像列表预览信息
-    fresh.forEach((m) => {
-      const g = groupById(m.gid);
-      if (g) { g.preview = previewText(m); g.last_ts = m.ts; }
-    });
+    else {
+      pillAdd(fresh);
+      const addByGid = new Map();
+      fresh.forEach((m) => {
+        if (!isUnreadMsg(m)) return;
+        const g = Number(m.gid) || 0;
+        addByGid.set(g, (addByGid.get(g) || 0) + 1);
+      });
+      addByGid.forEach((n, gid) => {
+        const gU = groupById(gid);
+        if (gU && n) setBadge(gid, (Number(gU.unread) || 0) + n);
+      });
+    }
+    // 更新相关群的头像列表预览信息：只接受「更新」的时间和顺序号，
+    // 补回的旧批次不能让侧栏预览倒退（实测列表末尾是 82，侧栏却显示旧批次末条）。
+    let newest = null;
+    fresh.forEach((m) => { if (!newest || cmpTsId(m, newest) > 0) newest = m; });
+    if (newest) {
+      const g = groupById(newest.gid);
+      if (g && (!Number(g.last_ts) || Number(newest.ts) >= Number(g.last_ts))) {
+        g.preview = previewText(newest); g.last_ts = newest.ts;
+      }
+    }
     renderGroups();
+    scheduleUnreadSync();      // 断线补齐动的可能是角标口径之外的库内消息：顺手校准
     if (!opts.silent) toast(`连接恢复，已补齐 ${fresh.length} 条消息`);
   }
 
@@ -6053,6 +7434,7 @@
     return false;
   }
   function refreshAfterSync(gid, n) {
+    if (bootPhase) return;          // 首次恢复落点还没完成：别用后台补抓的重载把它顶掉
     if (S.mode !== "live" || !n) return;
     const inView = S.merge ? S.mergeGids.includes(Number(gid))
                            : Number(gid) === Number(S.current);
@@ -6092,7 +7474,17 @@
     const g = groupById(gid);
     if (!g) return;
     g.unread = Math.max(0, Number(g.unread || 0) - Math.max(0, Number(readCount || 0)));
+    unreadBump(gid);     // 刚读过：作废在途校准，避免旧数字把角标顶回去
     renderGroups();
+    syncPill();
+  }
+  // read 事件只带 ts：只有读到该群当前最新一条时才能把角标清零。
+  // 合并视图里 doMarkRead 会对另一个群也发已读，服务端回推的 read 事件如果一律清零，
+  // 就会把“只读到中间、下面还有未读”的群整个清空（另一群因为 gid === S.current 走本地递减，反而不清）。
+  function readEventClearsBadge(g, ts) {
+    if (!g) return false;
+    const last = Number(g.last_ts) || 0;
+    return last <= 0 || Number(ts) >= last;
   }
 
   // 自动同步提示文案（partial 不能看起来像「补齐了」；抽成纯函数便于回归测试）
@@ -6120,12 +7512,28 @@
     return fresh.length;
   }
   function handleEvent(ev) {
-    if (ev.type === "hello") { setLive(ev.status); return; }
+    if (ev.type === "hello") {
+      setLive(ev.status);
+      if (ev.instance) {
+        if (S.instance && ev.instance !== S.instance) {
+          // 服务重启过：监控群/发送配置可能已经变了（旧页不能继续往已移除的群发）
+          reloadBootstrap({ soft: true }).catch(() => {});
+        } else {
+          S.instance = ev.instance;
+        }
+      }
+      return;
+    }
     if (ev.type === "status") { setLive(ev.status);
       if (ev.status && ev.status.just_connected) toast("实时通道已连接");
       return; }
     if (ev.type === "read") {
-      if (ev.gid !== S.current) setBadge(ev.gid, 0);
+      // 别的群被标已读：只有确实读到最新一条才清角标。
+      // 合并视图中另一群可能只读到视口内的一条，下面还有未读；这里不能 setBadge(0)。
+      if (ev.gid !== S.current) {
+        const g = groupById(ev.gid);
+        if (readEventClearsBadge(g, ev.ts)) setBadge(ev.gid, 0);
+      }
       return;
     }
     if (ev.type === "sync") {
@@ -6175,10 +7583,18 @@
       items.sort(cmpTsId);
       const g = groupById(gid);
       if (g && items.length) {
-        g.preview = previewText(items[items.length - 1]);
-        g.last_ts = items[items.length - 1].ts;
+        const lastNew = items[items.length - 1];
+        if (!Number(g.last_ts) || Number(lastNew.ts) >= Number(g.last_ts)) {
+          g.preview = previewText(lastNew);
+          g.last_ts = lastNew.ts;
+        }
       }
       const inView = S.merge ? S.mergeGids.includes(gid) : (gid === Number(S.current));
+      // 首屏还在加载：先暂存，等首屏响应回来按 mid 合并（否则会被覆盖/永久去重）
+      if (inView && S.loading && S.loadBuf && S.loadBuf.gen === viewGen) {
+        items.forEach((m) => { S.mids.add(String(m.mid)); S.loadBuf.items.push(m); });
+        return;
+      }
       if (inView && S.mode === "live") {
         items.forEach((m) => S.mids.add(String(m.mid)));
         pinUntil = 0;   // 新消息一到就结束“初始贴底窗口”：此后视图只跟随用户，不自动上顶
@@ -6186,12 +7602,23 @@
         // 只决定「插到哪里」；浮标/通知仍按原来的未读、跟读、通知规则走
         mergeLiveItems(items, stick);
         if (stick) { scrollToBottom(!bootPin); scheduleMarkRead(); }
-        else pillAdd(items);
+        else {
+          pillAdd(items);
+          // 角标是胶囊数字的来源，当前群也要跟着涨（否则停在历史里时胶囊纹丝不动）
+          const gU = groupById(gid);
+          const addU = items.filter((m) => isUnreadMsg(m)).length;
+          if (gU && addU) setBadge(gid, (Number(gU.unread) || 0) + addU);
+        }
         if (document.hidden && S.notif) notifyNew(items, gid);
       } else {
-        // 非当前群：消息并入该群缓存（切回时直接可见）+ 更新徽标
+        // 非当前群：消息并入该群缓存（切回时直接可见）+ 更新徽标。
+        // 只把「真正未读」（时间晚于该群水位）的条数加进角标：断线补齐推来的历史消息
+        // 时间早于水位，加进去会把角标（以及胶囊）虚增。
         cacheAppend(gid, items);
-        if (g) setBadge(gid, (g.unread || 0) + items.length);
+        if (g) {
+          const addU = items.filter((m) => isUnreadMsg(m)).length;
+          if (addU) setBadge(gid, (Number(g.unread) || 0) + addU);
+        }
         if (document.hidden && S.notif) notifyNew(items, gid);
         renderGroups();
       }
@@ -6315,6 +7742,7 @@
   // 桌面通知点击：把那条消息滚进视口并闪一下。
   // 目标不在当前视图（未加载 / 被折叠前就找不到）→ false，由调用方决定要不要加载上下文。
   function revealNotifyTarget(mid) {
+    releaseLineHold(false);                // 通知跳转优先：撤掉线居中锚
     const node = pillReveal(mid);          // 精简/防诈折叠的消息先就地展开
     if (!node) return false;
     // 黑名单里的人发的：点通知就是要看这条，直接展开（打码/隐藏都不再挡着）
@@ -6451,6 +7879,7 @@
     const gen = ++viewGen;
     const merge0 = !!S.merge;                    // 请求期间的视图范围以发起时为准
     saveViewState();
+    clearSeenRead();                             // 手动跳上下文：不把「上次看到这里」带进别人的窗口
     bootPinEnd();
     S.loading = true;
     showCtxLoading("正在加载上下文…");
@@ -6496,6 +7925,7 @@
     finally {
       hideCtxLoading();
       if (gen === viewGen) S.loading = false;   // 被用户导航抢占时不要动新的加载标志
+      flushPendingNav();                        // 跳转期间点了别的群：加载结束后再切
     }
   }
 
@@ -6985,8 +8415,11 @@
   window.__wcd.scrollLog = SCROLL_LOG;                        // DEBUG: scrollToBottom 调用记录
   window.__wcd.setFollow = (v) => { if (!!v !== !!S.follow) $("btn-follow").click(); return S.follow; };
   window.__wcd.pillRefresh = pillRefresh;                    // DEBUG: 浮标按阅读进度重算
-  window.__wcd.pillDbg = () => ({ pending: pillPending.size, cached: pillNodes.size, passes: pillPassN });  // DEBUG: 胶囊节点缓存状态
+  window.__wcd.pillDbg = () => ({ pending: pillPending.size, cached: pillNodes.size, passes: pillPassN,
+                                  count: pillCount, hold: pillHold ? pillHold.n : null,
+                                  total: pillUnreadTotal() });  // DEBUG: 胶囊节点缓存状态
   window.__wcd.pillPending = pillPending;                    // DEBUG: 待读新消息集合
+  window.__wcd.lineDbg = () => ({ hold: lineHold, guard: lineGuard, sendingRead: S.sendingRead, mode: S.mode });
   window.__wcd.pillJumpFirst = jumpToFirstUnread;            // DEBUG: 跳到第一条未读
   window.__wcd.pillOldest = pillOldest;                      // DEBUG: 当前最早的一条未读
   window.__wcd.emojiRefresh = refreshEmojiDom;               // DEBUG: 表情映射回填
@@ -7103,7 +8536,7 @@
         mm.images.forEach((u) => {
           const img = el("img", "ra-img");
           img.src = u; img.loading = "lazy"; img.alt = "[图片]";
-          img.addEventListener("click", () => showLightbox(u, null, img));
+          img.addEventListener("click", () => openImageWithLoader(u, null, img));
           g.appendChild(img);
         });
         it.appendChild(g);
@@ -7159,6 +8592,16 @@
     if (m) startQuote(m); else toast("这条消息不在当前视图里");
   });
 
+  // 悬停「同款」按钮：把这条表情原样再发一次（复用 pid，不收藏、不重新上传）
+  listEl.addEventListener("click", (e) => {
+    const sb = e.target.closest && e.target.closest(".m-sticker-btn");
+    if (!sb) return;
+    e.preventDefault(); e.stopPropagation();
+    const node = sb.closest(".msg");
+    const m = node ? msgOfNode(node) : null;
+    if (m) cpStickerSendFromMessage(m); else toast("这条消息不在当前视图里");
+  });
+
   // 悬停「撤回」按钮：撤自己发的消息（服务端按 mid 定位）。
   // 成功后先在本页乐观标记（不依赖 331 推送），推送到达时走同一套标记逻辑、幂等。
   listEl.addEventListener("click", (e) => {
@@ -7174,6 +8617,7 @@
     const gid = Number(m.gid) || Number(S.current) || 0;
     const mid = String(m.mid || "");
     if (!gid || !mid) return;
+    if (!cpCanSendNow()) return;
     const own = String((S.send || {}).own_name || "").trim();
     const peek = String(m.own_text != null ? m.own_text : (m.text || ""))
       .trim().replace(/\s+/g, " ");
@@ -7184,7 +8628,7 @@
     try {
       const d = await api("/api/recall", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gid, mid }),
+        body: JSON.stringify({ gid, mid, sess: String((S.send || {}).cred || "") }),
       });
       const who = String((d && d.recalled_by) || own);
       markRecalledData(mid, who);
@@ -7288,6 +8732,7 @@
                      selected: Number(a.selected) === 1 ? 1 : 0 }));
     const baseHit = baseArr.find((a) => a.name === name);
     const wasSelected = !!((baseHit && baseHit.selected === 1) || attMineHas(gid, mid, name));
+    if (!cpCanSendNow()) return;
     const op = { token: ++ATT_OP_SEQ, gid, mid, name, type: typ,
                  base: baseHit ? baseHit.count : 0, wasSelected, covered: false };
     let ops = ATT_OPS.get(key);
@@ -7303,7 +8748,8 @@
     try {
       await api("/api/attitude", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ gid, mid, attitude: name, type: typ }),
+        body: JSON.stringify({ gid, mid, attitude: name, type: typ,
+                               sess: String((S.send || {}).cred || "") }),
       });
     } catch (e) {
       dropOp();
@@ -7395,13 +8841,13 @@
   sc.addEventListener("scroll", recallPopOnScroll, { passive: true });
   window.addEventListener("resize", () => { if (RCL.el && !RCL.el.hidden) recallPopPlace(); });
 
-  $("date-jump").addEventListener("change", async (e) => {
-    const date = e.target.value;
+  async function jumpToDate(date) {
     if (!date || !S.current) return;
-    if (!takeOverJumpNav(true)) return;
+    if (!takeOverJumpNav(true)) { pendingNav = { date }; return; }
     clearJumpStack();                 // 用户主动跳日期：作废返回链
     viewGen++;
     saveViewState();
+    clearSeenRead();                  // 日期跳转不是当前阅读位置：不画「上次看到这里」
     S.loading = true;
     showCtxLoading("正在加载该日期…");
     const merge0 = !!S.merge;
@@ -7409,7 +8855,14 @@
       const d = await api(`/api/day?${scopeQS()}&date=${date}&limit=500`);
       S.mode = "context"; S.merge = merge0;
       if (!d.items.length) {
-        listEl.innerHTML = '<div class="empty-state">这一天没有消息</div>';
+        // 这一天没有消息：清空列表和双向分页状态，否则旧游标还会从原会话
+        // 翻出更早的记录，和「这一天没有消息」同时出现。
+        S.items = []; S.mids = new Set();
+        S.hasMore = false; S.hasMoreDown = false;
+        S.ctxRestore = false; S.mode = "context";
+        renderAll([]);
+        updateLoadTop();
+        updateLoadBottom();
         showBanner(date + " · 无消息");
         return;
       }
@@ -7422,10 +8875,52 @@
       requestAnimationFrame(() => { sc.scrollTop = 0; });
       showBanner(`${date} · 共 ${d.total} 条（从当天开始显示）`);
     } catch (err) { toast("加载失败：" + err.message); }
-    finally { hideCtxLoading(); S.loading = false; }
-  });
+    finally { hideCtxLoading(); S.loading = false; flushPendingNav(); }
+  }
+
+  $("date-jump").addEventListener("change", (e) => { jumpToDate(e.target.value); });
+
+  // 切群 / 切合并范围：右侧面板立即换成新范围的数据（不能留着上一个群的成员/统计）
+  function panelScopeChanged() {
+    if (!S.panel) return;
+    if (S.merge && (S.panel === "members" || S.panel === "stats")) {
+      closePanel();
+      toast("合并视图不支持成员/统计面板，已关闭；请进入单个群查看", 4200);
+      return;
+    }
+    if (S.panel === "members") {
+      const b = $("member-list");
+      if (b) b.innerHTML = '<div class="muted" style="padding:12px">正在加载成员…</div>';
+      loadMembers();
+    } else if (S.panel === "stats") {
+      const t = $("st-total");
+      if (t) t.textContent = "…";
+      loadStats();
+    }
+  }
 
   // ── 右侧面板 ───────────────────────────────────────────
+  // 窄屏（≤860px）：右栏参与布局（CSS 里不再绝对定位），打开时**自动折叠左栏**，
+  // 让「左栏 + 对话 + 右栏」在窄窗口里也放得下；关闭右栏后恢复用户原来的左栏状态。
+  const NARROW_MQ = window.matchMedia("(max-width: 860px)");
+  let sideAuto = false;      // 这次折叠是「窄屏 + 右栏」自动做的，不是用户点的
+  let sideManual = false;    // 用户在窄屏里主动展开过左栏（本轮不再强行折叠）
+  function syncNarrowSidebar() {
+    if (!NARROW_MQ.matches || $("panel").classList.contains("hidden")) {
+      if (sideAuto) { sideAuto = false; applySidebar(); }
+      return;
+    }
+    if (sideManual || $("app").classList.contains("side-collapsed")) return;
+    sideAuto = true;
+    $("app").classList.add("side-collapsed");
+    $("side-expand").classList.remove("hidden");
+    scheduleSticky(60);
+  }
+  if (NARROW_MQ.addEventListener) {
+    NARROW_MQ.addEventListener("change", syncNarrowSidebar);
+  } else if (NARROW_MQ.addListener) {
+    NARROW_MQ.addListener(syncNarrowSidebar);     // 旧浏览器
+  }
   function openPanel(name) {
     if (S.merge && (name === "members" || name === "stats")) {
       toast("合并模式下暂不支持成员/统计面板，请先进入单个群");
@@ -7450,11 +8945,14 @@
     if (name === "stats") loadStats();
     if (name === "profiles") pfOpenList();
     if (name === "ai") { if (aiSession) renderAiPanel(); else renderAiEmpty(); }
+    syncNarrowSidebar();
   }
   function closePanel() {
     S.panel = null;
     $("panel").classList.add("hidden");
     ["btn-search", "btn-members", "btn-stats", "btn-profiles", "btn-ai"].forEach((b) => $(b).classList.remove("active"));
+    sideManual = false;
+    syncNarrowSidebar();
   }
   $("panel-close").addEventListener("click", closePanel);
 
@@ -7535,7 +9033,9 @@
 
   function pickSender(value, label, opts) {
     $("s-sender").value = value || "";
-    $("s-sender-input").value = label || "";
+    // 「全部成员」= 不限成员：可见值和隐藏值一起清空（旧实现留下 visible="全部成员"，
+    // 回车后还会被当成昵称去查，提示「没有找到成员「全部成员」」）。
+    $("s-sender-input").value = value ? (label || "") : "";
     $("s-sender-menu").hidden = true;
     $("s-sender-menu").classList.add("hidden");
     // 选了人但没输关键词时，直接按人筛选（保持原来的交互）
@@ -7582,8 +9082,11 @@
     inp.addEventListener("keydown", (e) => {
       if (e.key === "Escape") { menu.hidden = true; inp.blur(); return; }
       if (e.key === "Enter") {
-        const first = menu.querySelector(".combo-item:not(.empty)");
-        if (first && !menu.hidden) { e.preventDefault(); pickSender(first.dataset.v, first.dataset.label); }
+        const items = [...menu.querySelectorAll(".combo-item:not(.empty)")];
+        const q = inp.value.trim();
+        // 有输入时优先选命中的成员，不能默认选中第一项「全部成员」
+        const hit = q ? items.find((it) => it.dataset.v) : items[0];
+        if (hit && !menu.hidden) { e.preventDefault(); pickSender(hit.dataset.v, hit.dataset.label); }
       }
     });
     menu.addEventListener("mousedown", (e) => {
@@ -7715,13 +9218,8 @@
     if (e.key === "Enter") { S.searchCursor = null; runSearch(false); }
   });
   $("s-exclude").addEventListener("change", () => { updateFilterBadge(); });
-  ["s-ext", "s-domain"].forEach((id) => {
-    $(id).addEventListener("change", () => {
-      updateFilterBadge();
-      S.searchCursor = null;
-      runSearch(false);
-    });
-  });
+  // 文件类型 / 链接域名 / 链接平台统一在下面（bindSearchFacets）绑定一次：
+  // 这里再绑一次会让一次 change 触发两次完全相同的首屏查询。
 
   // 快捷时间：今天 / 近 N 天 / 今年
   function fmtDateInput(d) {
@@ -7910,24 +9408,35 @@
       return;
     }
     if (append && scope !== S._searchScope) return;
+    // 翻页必须和「已提交的那次查询」用同一套条件。编辑框里的新关键词还没提交，
+    // 不能混进下一页（实测 alpha 的游标配 beta 的关键词，结果首尾两批条件不同）。
+    let cond;
+    if (append) {
+      cond = S._searchCond;
+      if (!cond) return;
+    } else {
+      cond = { q, sender, from, to, f, order: ($("s-order") && $("s-order").value) || "desc",
+               merge: !!S.merge, gids: (S.mergeGids || []).slice(), gid: Number(S.current) || 0,
+               scope };
+      S._searchCond = cond;
+    }
     S._searchBusy = true;
     S._searchScope = scope;
     const params = new URLSearchParams();
-    if (S.merge) params.set("gids", S.mergeGids.join(","));
-    else params.set("gid", S.current);
-    if (q) params.set("q", q);
-    if (sender) params.set("sender_id", sender);
-    if (from) params.set("from", new Date(from + "T00:00:00+08:00").getTime());
-    if (to) params.set("to", new Date(to + "T00:00:00+08:00").getTime() + 86400000);
-    if (f.kinds.length) params.set("kinds", f.kinds.join(","));
-    if (f.flags.length) params.set("flags", f.flags.join(","));
-    if (f.hours.length) params.set("hours", f.hours.join(","));
-    if (f.ext) params.set("ext", f.ext);
-    if (f.domain) params.set("domain", f.domain);
-    if (f.platform) params.set("platform", f.platform);
-    if (f.exclude) params.set("exclude", f.exclude);
-    const order = ($("s-order") && $("s-order").value) || "desc";
-    params.set("order", order);
+    if (cond.merge) params.set("gids", cond.gids.join(","));
+    else params.set("gid", cond.gid);
+    if (cond.q) params.set("q", cond.q);
+    if (cond.sender) params.set("sender_id", cond.sender);
+    if (cond.from) params.set("from", new Date(cond.from + "T00:00:00+08:00").getTime());
+    if (cond.to) params.set("to", new Date(cond.to + "T00:00:00+08:00").getTime() + 86400000);
+    if (cond.f.kinds.length) params.set("kinds", cond.f.kinds.join(","));
+    if (cond.f.flags.length) params.set("flags", cond.f.flags.join(","));
+    if (cond.f.hours.length) params.set("hours", cond.f.hours.join(","));
+    if (cond.f.ext) params.set("ext", cond.f.ext);
+    if (cond.f.domain) params.set("domain", cond.f.domain);
+    if (cond.f.platform) params.set("platform", cond.f.platform);
+    if (cond.f.exclude) params.set("exclude", cond.f.exclude);
+    params.set("order", cond.order);
     if (append && S.searchCursor) {
       params.set("cursor_ts", S.searchCursor.ts);
       if (S.searchCursor.id) params.set("cursor_id", S.searchCursor.id);
@@ -7944,7 +9453,7 @@
       if (!append) S._searchCount = 0;
       S._searchCount += d.items.length;
       if (!d.items.length && !append) box.innerHTML = '<div class="empty-state">没有找到匹配消息</div>';
-      d.items.forEach((m) => box.appendChild(searchResultEl(m, q)));
+      d.items.forEach((m) => box.appendChild(searchResultEl(m, cond.q)));
       const lastItem = d.items[d.items.length - 1];
       S.searchCursor = lastItem ? { ts: lastItem.ts, id: lastItem.id } : null;
       S._searchHasMore = d.items.length >= 50;
@@ -7983,6 +9492,7 @@
   // 文件类型 / 链接域名 / 链接平台：选了就自动重搜，不用再点按钮
   ["s-ext", "s-domain", "s-platform"].forEach((id) => {
     $(id).addEventListener("change", () => {
+      updateFilterBadge();
       S.searchCursor = null;
       scheduleSearch();
     });
@@ -7997,9 +9507,8 @@
   // 搜索结果里的链接卡片：复用聊天消息列表的 .m-card 结构和样式，
   // 这样公众号/微博卡片在搜索结果里也是缩略图 + 标题 + 来源的样子。
   function searchCardEl(c, senderName) {
-    const a = el("a", "m-card");
     const curl = c.url ? shareHttpsUrl(c.url) : "";
-    if (curl) { a.href = curl; a.target = "_blank"; a.rel = "noopener"; }
+    const a = cardElFor(c, curl);
     let host = "";
     try { host = curl ? new URL(curl).hostname : ""; } catch (e) {}
     const bd = cardBadge(c, host);
@@ -8017,17 +9526,34 @@
         ${c.desc ? `<div class="c-desc">${esc(c.desc)}</div>` : ""}
         ${host ? `<div class="c-url">${esc(host)}</div>` : ""}
       </div>${pic}`;
+    // 搜索结果里的微博视频卡片：同样支持就地播放
+    if (c.video && c.video.play) attachCardVideo(a, c.video, null);
     // 点卡片本身是开链接，不要顺带跳到上下文
     a.addEventListener("click", (e) => e.stopPropagation());
     // 缺标题/摘要时按聊天卡片的同一套逻辑补预览：只补首屏可见的，其余悬停时补，
     // 避免 50 条结果一次性打出 50 个联网预览请求。
-    if (!c.title || !c.desc || !c.pic) {
-      const enh = () => enhanceCard(a, c, isWb);
+    // 搜索结果里的微博卡片：brief 常常没有 truncated/has_video，可见时强制补一次预览（含视频）
+    const forceVideo = isWb && !(c.video && c.video.play);
+    if (!c.title || !c.desc || !c.pic || forceVideo) {
+      let enhDone = false;
+      const enh = () => {
+        if (enhDone) return;
+        enhDone = true;
+        enhanceCard(a, c, isWb, null, forceVideo);
+      };
       a.addEventListener("pointerenter", enh, { once: true });
-      requestAnimationFrame(() => {
-        const r = a.getBoundingClientRect();
-        if (r.top < window.innerHeight && r.bottom > 0) enh();
-      });
+      // 搜索结果在面板里，rAF 时可能还没布局完；用可见性观察，真正进入视口再补预览
+      if (window.IntersectionObserver) {
+        const io = new IntersectionObserver((ents) => {
+          if (ents.some((e) => e.isIntersecting)) { io.disconnect(); enh(); }
+        });
+        io.observe(a);
+      } else {
+        setTimeout(() => {
+          const r = a.getBoundingClientRect();
+          if (r.top < window.innerHeight && r.bottom > 0) enh();
+        }, 300);
+      }
     }
     return a;
   }
@@ -8079,8 +9605,11 @@
 
   // 成员
   async function loadMembers() {
+    const gid = Number(S.current) || 0;
     try {
-      const d = await api(`/api/members?gid=${S.current}`);
+      const d = await api(`/api/members?gid=${gid}`);
+      // 切群/进合并视图后迟到的响应不能把原群成员贴到新群面板上
+      if (S.merge || gid !== (Number(S.current) || 0)) return;
       renderMembers(d.items);
     } catch (e) { toast("加载成员失败"); }
   }
@@ -8102,8 +9631,10 @@
 
   // 统计
   async function loadStats() {
+    const gid = Number(S.current) || 0;
     try {
-      const d = await api(`/api/stats?gid=${S.current}`);
+      const d = await api(`/api/stats?gid=${gid}`);
+      if (S.merge || gid !== (Number(S.current) || 0)) return;
       $("st-total").textContent = d.total.toLocaleString();
       const maxH = Math.max(...d.hours, 1);
       $("st-hours").innerHTML = d.hours.map((c, h) =>
@@ -8463,10 +9994,14 @@
     const end = idx >= 0 ? Math.min(items.length, idx + 6) : items.length;
     const start = idx >= 0 ? Math.max(0, idx - 15) : Math.max(0, items.length - 24);
     const rows = [];
+    let excluded = 0;
     for (let i = start; i < end; i++) {
       const m = items[i];
       if (!m) continue;
       const isTarget = String(m.mid) === String(mid);
+      // 黑名单隐藏/完全不显示的消息不送进 AI 上下文（用户没点开看过）；
+      // 目标消息本身是用户主动选的，不排除。
+      if (!isTarget && (blkDropped(m) || blkIsHidden(m))) { excluded += 1; continue; }
       let t = String(isTarget ? (m.text || "") : (m.own_text || m.text || "")).trim();
       if (m.kind === "voice") t = "[语音]";
       if (!t) {
@@ -8485,6 +10020,7 @@
         group: aiGroupName(m.gid),
       });
     }
+    rows.excluded = excluded;
     return rows;
   }
 
@@ -8578,6 +10114,7 @@
     const t0 = ctx[0] && ctx[0].ts ? fullTime(ctx[0].ts) : "";
     const t1 = ctx[ctx.length - 1] && ctx[ctx.length - 1].ts ? fullTime(ctx[ctx.length - 1].ts) : "";
     $("ai-meta").innerHTML = `上下文 ${ctx.length} 条消息` +
+      (ctx.excluded ? `（已跳过 ${ctx.excluded} 条黑名单隐藏内容）` : "") +
       (t0 ? `（${esc(t0.slice(5, 16))} – ${esc(t1.slice(5, 16))}）` : "") +
       (aiSession.selection ? ` · 附选文 ${aiSession.selection.length} 字` : "");
     renderAiChatOnly();
@@ -8855,6 +10392,8 @@
   });
   $("side-expand").addEventListener("click", () => {
     localStorage.setItem("wcd.sidebar", "open");
+    // 窄屏 + 右栏打开时用户仍要左栏：尊重这次选择，本轮不再自动折叠
+    if (NARROW_MQ.matches && !$("panel").classList.contains("hidden")) sideManual = true;
     applySidebar();
   });
   $("btn-notify").addEventListener("click", async () => {
@@ -9299,6 +10838,16 @@
     const idx = blkIndexFor(Number(m.gid || 0));
     return idx.mode === "drop" && idx.set.size > 0 && idx.set.has(Number(m.sender_id));
   }
+  // 「隐藏」模式且用户没有点开的那条：内容不该进分享图 / AI 上下文。
+  function blkIsHidden(m) {
+    if (SC_STATIC || !m) return false;
+    if (m.kind === "system" || m.kind === "recall" || m.kind === "redpacket") return false;
+    const gid = Number(m.gid || 0);
+    const idx = blkIndexFor(gid);
+    if (idx.mode !== "hide" || !idx.set.size || !idx.set.has(Number(m.sender_id))) return false;
+    if (S.blkOpen.has(gid + ":" + String(m.mid)) || m._target) return false;
+    return true;
+  }
   function blkIndexFor(gid) {
     const key = String(gid);
     let it = BLK_IDX.get(key);
@@ -9629,6 +11178,9 @@
       }
     }
     if (e.key === "Escape") {
+      if (pdfViewOpen()) return;          // PDF 弹窗在捕获阶段自己处理 Esc
+      // 大图还在预加载（灯箱没开）：Esc 直接取消，别等它加载完再弹出来
+      if (lbPreCtl || lbPreOverlay) { lbPreloadCancel(); return; }
       if (lbOpen) return closeLightbox();
       pfCardHide();
       if (S.panel) closePanel();
@@ -9654,7 +11206,9 @@
       const box = el.closest(".recall-archive");                // 撤回存档圈（限于同一存档盒内）
       pool = box ? [...box.querySelectorAll(".ra-img")] : [el];
     } else {
-      pool = [...listEl.querySelectorAll(".m-image")];          // 消息图片圈
+      // 消息图片圈：实况照片也在这里；额外带上 img[data-live]，即使某天
+      // 实况缩略图的 class 改了也不会漏出灯箱序列。
+      pool = [...listEl.querySelectorAll(".m-image, img[data-live]")];
     }
     pool = pool.filter((n) => n.getClientRects().length);       // 跳过被折叠/隐藏的
     // 按消息时间排序（合并双栏的 DOM 顺序是按栏分组的，需还原为时间顺序）
@@ -9912,6 +11466,7 @@
   // 见 attachLive 里的 promote/reclaim：另建 <video> 打开同一地址仍要重新请求、
   // 重新解首帧，点开就会先黑一段。这里只负责接管/归还，播放本身不中断。
   let lbLiveCtl = null;
+  let lbLiveMode = "video";      // video | still：实况照片在灯箱里的当前呈现
   function lbLiveReclaim() {
     const c = lbLiveCtl;
     lbLiveCtl = null;
@@ -9933,9 +11488,11 @@
     if (!box || box.classList.contains("hidden") || !img) return;
     const it = lbGal.items[lbGal.idx];
     if (!it || it.live !== liveUrl) return;    // 已经翻到别的图了，不要抢
+    lbLiveMode = "still";
     img.classList.remove("hidden");
     if (it.url) { try { img.src = it.url; } catch (e) {} }
     $("lightbox-progress").classList.add("hidden");
+    lbLiveToggleUpdate();
   }
   function lbVideoStop() {
     const v = $("lightbox-video");
@@ -9945,14 +11502,101 @@
     try { v.removeAttribute("src"); } catch (e) {}
     try { v.load(); } catch (e) {}
   }
-  function showLightbox(url, liveUrl, el) {
-    lbOpenFrom = lbSnap(el);      // FLIP 起点：点击的那张缩略图（滚动/布局已定）
+
+  // ── 实况照片：灯箱内静图 / 视频切换 ─────────────────────────
+  function lbLiveItem() {
+    return lbGal.items[lbGal.idx] || null;
+  }
+  function lbLiveNode() {
+    const box = $("lightbox");
+    const promoted = box ? box.querySelector("video.lb-live") : null;
+    return promoted || $("lightbox-video") || null;
+  }
+  function lbLiveToggleUpdate() {
+    const btn = $("lb-live-toggle");
+    if (!btn) return;
+    const it = lbLiveItem();
+    const has = !!(it && it.live);
+    btn.classList.toggle("hidden", !has);
+    if (!has) return;
+    const video = lbLiveMode !== "still";
+    btn.textContent = video ? "◉ 静图" : "▶ 播放";
+    btn.title = video ? "显示静图" : "播放实况视频";
+    btn.setAttribute("aria-label", btn.title);
+    btn.setAttribute("aria-pressed", video ? "true" : "false");
+  }
+  function lbLiveShowStill() {
+    const it = lbLiveItem();
+    if (!it || !it.live) return;
+    lbLiveMode = "still";
+    const img = $("lightbox-img");
+    const v = lbLiveNode();
+    if (v) {
+      try { v.pause(); } catch (e) {}
+      if (v.id === "lightbox-video") v.classList.add("hidden");
+      else v.style.display = "none";
+    }
+    if (!img) return;
+    img.classList.remove("hidden");
+    img.style.opacity = "";
+    const ready = () => {
+      if (lbLiveMode !== "still" || lbLiveItem() !== it) return;
+      lbzSetup();
+      lbzShow(true);
+    };
+    if (it.url && img.getAttribute("src") !== it.url) {
+      img.onload = ready;
+      img.src = it.url;
+    } else if (img.complete && img.naturalWidth) {
+      ready();
+    } else {
+      img.onload = ready;
+    }
+    $("lightbox-progress").classList.add("hidden");
+    const open = $("lightbox-open");
+    if (open) open.href = it.url || it.live;
+    lbLiveToggleUpdate();
+  }
+  function lbLiveShowVideo() {
+    const it = lbLiveItem();
+    if (!it || !it.live) return;
+    lbLiveMode = "video";
+    if (lbz.long) {
+      lbz.long = false;
+      const box = $("lightbox");
+      if (box) box.classList.remove("lb-long");
+      const zi = $("lightbox-img");
+      if (zi) { zi.style.width = ""; zi.style.maxWidth = ""; }
+    }
+    const img = $("lightbox-img");
+    if (img) img.classList.add("hidden");
+    $("lightbox-progress").classList.add("hidden");
+    lbzShow(false);
+    const v = lbLiveNode();
+    if (!v || (v.id === "lightbox-video" && !v.getAttribute("src"))) {
+      lbLoad(it.url, it.live, it.el);
+      return;
+    }
+    if (v.id === "lightbox-video") {
+      v.classList.remove("hidden");
+      if (!v.getAttribute("src")) v.src = it.live;
+    } else {
+      v.style.display = "";
+    }
+    try { const p = v.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+    const open = $("lightbox-open");
+    if (open) open.href = it.live || it.url;
+    lbLiveToggleUpdate();
+  }
+  function showLightbox(url, liveUrl, el, opts) {
+    lbPreloadCancel();
+    lbOpenFrom = (opts && opts.origin) || lbSnap(el);      // FLIP 起点：优先用加载完成时的新位置
     if (el) lbBuildGallery(el);
     else { lbGal.items = [{ el: null, url, live: liveUrl || null }]; lbGal.idx = 0; }
     if (!lbGal.items.length) { lbGal.items = [{ el: el || null, url, live: liveUrl || null }]; lbGal.idx = 0; }
     lbUpdateChrome();
     const it = lbGal.items[lbGal.idx];
-    lbLoad(it.url, it.live, it.el);
+    lbLoad(it.url, it.live, it.el, opts && opts.preloaded);
   }
   // ── 灯箱大图解码缓存 ─────────────────────────────────────
   // 旧实现关灯箱时 revoke 掉 Blob URL，再点开同一张又要 fetch → 切块 → 建 Blob → 整张重新解码，
@@ -9993,7 +11637,134 @@
     }
   }
 
-  async function lbLoad(url, liveUrl, el) {
+  // ── 点开大图前：在小图上显示进度，加载完成再从当前位置弹出 ──
+  // 旧流程是先把灯箱打开、在灯箱里跑进度条，进度条结束后再 FLIP 一次；
+  // 两段动画不连贯。现在把等待放在缩略图上，完成时才打开灯箱，并在完成那一刻
+  // 重新量缩略图位置（消息可能已经滚动），从小图当前位置放大。
+  let lbPreCtl = null, lbPreToken = 0, lbPreOverlay = null;
+  function lbPreloadCancel() {
+    if (lbPreCtl) { try { lbPreCtl.abort(); } catch (e) {} lbPreCtl = null; }
+    if (lbPreOverlay) { try { lbPreOverlay.close(); } catch (e) {} lbPreOverlay = null; }
+    lbPreToken++;
+  }
+  function lbPreloadOverlay(el) {
+    const box = el && el.ownerDocument ? el.ownerDocument.createElement("div") : document.createElement("div");
+    box.className = "lb-preload";
+    box.innerHTML = '<div class="lb-preload-bar"><i></i></div><span class="lb-preload-pct">加载中…</span>';
+    document.body.appendChild(box);
+    const fill = box.querySelector("i");
+    const pct = box.querySelector(".lb-preload-pct");
+    let stopped = false, timer = 0;
+    const place = () => {
+      if (stopped) return;
+      if (!el || !el.isConnected) { box.style.display = "none"; return; }
+      const r = el.getBoundingClientRect();
+      if (!r.width || !r.height) { box.style.display = "none"; return; }
+      box.style.display = "";
+      box.style.left = r.left + "px";
+      box.style.top = r.top + "px";
+      box.style.width = r.width + "px";
+      box.style.height = r.height + "px";
+      let radius = "";
+      try { radius = getComputedStyle(el).borderRadius || ""; } catch (e) {}
+      box.style.borderRadius = radius || "8px";
+    };
+    place();
+    timer = setInterval(place, 50);
+    return {
+      update(n) {
+        if (stopped) return;
+        if (!Number.isFinite(n) || n < 0) {
+          box.classList.add("indet");
+          fill.style.width = "100%";
+          pct.textContent = "加载中…";
+        } else {
+          box.classList.remove("indet");
+          fill.style.width = Math.max(2, Math.min(100, n)) + "%";
+          pct.textContent = Math.round(n) + "%";
+        }
+      },
+      close() {
+        stopped = true;
+        if (timer) clearInterval(timer);
+        try { box.remove(); } catch (e) {}
+      },
+    };
+  }
+  async function lbFetchImage(url, onProgress, signal) {
+    const resp = await fetch(url, { signal });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    const total = parseInt(resp.headers.get("Content-Length") || "0", 10) || 0;
+    const ctype = resp.headers.get("Content-Type") || "image/jpeg";
+    if (!resp.body || !resp.body.getReader || !total) {
+      if (onProgress) onProgress(-1);
+      const blob = await resp.blob();
+      if (onProgress) onProgress(100);
+      return blob;
+    }
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let got = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      got += value.length;
+      if (onProgress) onProgress(Math.min(99, Math.round((got / total) * 100)));
+    }
+    if (onProgress) onProgress(100);
+    return new Blob(chunks, { type: ctype });
+  }
+  async function openImageWithLoader(url, liveUrl, el) {
+    // 记下点击时所属的视图：加载期间切群 / 退出上下文后，迟到的成功或失败
+    // 都不能再把原群的图弹到新群上（实测切到 333 后 111-5 的灯箱还是弹出来）。
+    const scope0 = { gen: viewGen, gid: Number(S.current) || 0, merge: !!S.merge };
+    const sameScope = () => scope0.gen === viewGen
+      && scope0.gid === (Number(S.current) || 0)
+      && scope0.merge === !!S.merge;
+    // 实况照片是视频层，直接打开；已解码缓存的图也不显示加载遮罩。
+    if (liveUrl || !url || (el && lbBlobPick(url))) {
+      lbPreloadCancel();
+      showLightbox(url, liveUrl, el);
+      return;
+    }
+    lbPreloadCancel();
+    const token = ++lbPreToken;
+    const ctl = (lbPreCtl = new AbortController());
+    const ov = (lbPreOverlay = el ? lbPreloadOverlay(el) : null);
+    try {
+      const blob = await lbFetchImage(url, (n) => {
+        if (token !== lbPreToken) return;
+        if (!el || !el.isConnected) { try { ctl.abort(); } catch (e) {} return; }
+        if (ov) ov.update(n);
+      }, ctl.signal);
+      if (token !== lbPreToken) return;
+      if (!sameScope() || (el && !el.isConnected)) {
+        // 视图已经变了：关掉遮罩，不打开灯箱
+        if (ov) ov.close();
+        if (lbPreOverlay === ov) lbPreOverlay = null;
+        if (lbPreCtl === ctl) lbPreCtl = null;
+        return;
+      }
+      const obj = URL.createObjectURL(blob);
+      lbBlobKeep(url, obj, blob.size);
+      if (ov) ov.close();
+      if (lbPreOverlay === ov) lbPreOverlay = null;
+      lbPreCtl = null;
+      // 关键：完成这一刻再取缩略图矩形，滚动/重排后仍从当前位置飞出
+      showLightbox(url, null, el, { preloaded: obj, origin: lbSnap(el) });
+    } catch (e) {
+      if (ov) ov.close();
+      if (lbPreOverlay === ov) lbPreOverlay = null;
+      if (lbPreCtl === ctl) lbPreCtl = null;
+      if (token !== lbPreToken || (e && e.name === "AbortError")) return;
+      if (!sameScope()) return;      // 切群后不再弹「加载失败」的灯箱
+      // 预取失败：退回原灯箱直载（灯箱内仍有自己的进度兜底）
+      showLightbox(url, null, el);
+    }
+  }
+
+  async function lbLoad(url, liveUrl, el, preloaded) {
     const box = $("lightbox"), img = $("lightbox-img");
     const prog = $("lightbox-progress"), pct = $("lightbox-pct"), bar = $("lightbox-bar");
     const my = ++lbToken;
@@ -10001,8 +11772,14 @@
     const ctl = (lbCtl = new AbortController());
     clearTimeout(lbCloseTimer);
     lbLiveReclaim();   // 换目标：先把上一张提升进灯箱的悬停视频收回消息列表
+    lbLiveMode = "video";   // 实况默认播视频；切到别张时重置
+    if (lbz.long) {         // 上一张是长图：实况/普通图都不能带着长图滚动模式
+      lbz.long = false;
+      box.classList.remove("lb-long");
+      img.style.width = ""; img.style.maxWidth = "";
+    }
     // 命中解码缓存：不 fetch、不重建 Blob、不重新解码；同一张连 src 都不重设（无空白帧）
-    const hitBlob = liveUrl ? "" : lbBlobPick(url);
+    const hitBlob = liveUrl ? "" : (preloaded || lbBlobPick(url));
     if (hitBlob) {
       lbObjURL = hitBlob;
       hideSticky();
@@ -10014,6 +11791,7 @@
       $("lightbox-open").href = url;
       lbShowBox();
       prog.classList.add("hidden");
+      lbLiveToggleUpdate();
       // 上一张可能是实况照片（视频层盖在图片上）：命中缓存这条早退路径也必须收掉视频、恢复图片可见
       const lvid2 = $("lightbox-video");
       if (lvid2) lvid2.classList.add("hidden");
@@ -10052,7 +11830,7 @@
       if (lvid) lvid.classList.add("hidden");   // 上一次没悬停时用过它，可能还留着可见空壳
       // 悬停里已经在播的那个 <video> 直接搬进来：同一元素、同一缓冲区，
       // 不重新请求、不重新解码，点开即续播（用户报「点开要先加载一段」）
-      if (lbLivePromote(el, liveUrl)) { lbPlayIn(); return; }
+      if (lbLivePromote(el, liveUrl)) { lbLiveToggleUpdate(); lbPlayIn(); return; }
       // 没悬停过（触摸/键盘）：退回独立播放器，从头（照片对应时刻）开始
       if (lvid) {
         lvid.classList.remove("hidden");
@@ -10062,11 +11840,13 @@
         };
         try { const p = lvid.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
       }
+      lbLiveToggleUpdate();
       return;
     }
     if (lvid) lvid.classList.add("hidden");
     lbVideoStop();
     img.classList.remove("hidden");
+    lbLiveToggleUpdate();
     // 先在加载期间透明：img 可能先于 onload 被画出来（全尺寸闪一帧），
     // 起飞前不显形；lbPlayIn 里设好 FLIP 起始 transform 后再恢复。
     img.style.opacity = "0";
@@ -10095,32 +11875,17 @@
       prog.classList.add("hidden");
     };
     try {
-      const resp = await fetch(url, { signal: ctl.signal });
-      if (!resp.ok) throw new Error("HTTP " + resp.status);
-      const total = parseInt(resp.headers.get("Content-Length") || "0", 10) || 0;
-      const ctype = resp.headers.get("Content-Type") || "image/jpeg";
-      if (!resp.body || !resp.body.getReader || !total) {
-        // 未知长度：不确定进度，整体拿完再显示
-        const blob = await resp.blob();
+      const blob = await lbFetchImage(url, (n) => {
         if (my !== lbToken) return;
-        lbObjURL = URL.createObjectURL(blob);
-        img.src = lbObjURL;
-        return;
-      }
-      const reader = resp.body.getReader();
-      const chunks = [];
-      let got = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (my !== lbToken) { try { reader.cancel(); } catch (e) {} return; }
-        if (done) break;
-        chunks.push(value);
-        got += value.length;
-        showPct(Math.min(99, Math.round((got / total) * 100)));
-      }
+        if (n < 0) {
+          prog.classList.add("indet");
+          pct.textContent = "加载中…";
+          bar.style.width = "";
+        } else {
+          showPct(n);
+        }
+      }, ctl.signal);
       if (my !== lbToken) return;
-      showPct(100);
-      const blob = new Blob(chunks, { type: ctype });
       lbObjURL = URL.createObjectURL(blob);
       lbBlobKeep(url, lbObjURL, blob.size);
       img.src = lbObjURL;
@@ -10168,9 +11933,18 @@
   // ── 灯箱进入 / 退出动画（FLIP：从消息缩略图放大，关闭再缩回原位）──
   // 只动 transform 和背景 opacity：都在合成层上跑，不触发布局/重绘循环；
   // 真正贵的原图解码本来就要做（见 lbLoad 的 Blob 缓存），与动画无关。
-  const LB_ANIM_MS = 220;
-  const LB_EASE_IN = "cubic-bezier(.2,.7,.3,1)";
-  const LB_EASE_OUT = "cubic-bezier(.4,0,.8,.4)";
+  // ── 动效参数 ────────────────────────────────────────────────
+  // 进出是一对曲线，不是同一条：进入要"看得清"，退出要"够果断"。
+  //   进入 easeOutExpo：前 1/3 时间走掉 80% 位移，后面长收尾把速度吃掉，
+  //   读起来是"长出来然后停稳"。旧值 220ms + (.2,.7,.3,1) 把 90% 位移压在
+  //   80ms 内，人眼只捕到一下"弹开"，看不到放大过程。
+  //   退出 easeInOutQuad：两端收力。旧值 (.4,0,.8,.4) 是加速曲线、末速最快，
+  //   缩到缩略图上等于硬撞一下；换成两端收力后起步不抢、落点不撞。
+  const LB_IN_MS = 300;
+  const LB_IN_EASE = "cubic-bezier(.16,1,.3,1)";     // easeOutExpo
+  const LB_OUT_MS = 240;
+  const LB_OUT_EASE = "cubic-bezier(.4,0,.2,1)";     // easeInOutQuad
+  const LB_REST = "translate3d(0px,0px,0) scale(1,1)";
   function lbReduced() {
     try { return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); }
     catch (e) { return false; }
@@ -10188,10 +11962,13 @@
     if (!w || !h) return null;
     return { w, h, cx: window.innerWidth / 2, cy: window.innerHeight / 2 };
   }
-  function lbBackdrop(on, ms, ease) {
+  function lbBackdrop(on, ms, ease, delay) {
     const b = $("lb-backdrop");
     if (!b) return;
-    b.style.transition = ms > 0 ? "opacity " + ms + "ms " + (ease || "ease") : "none";
+    const d = Math.max(0, delay || 0);
+    b.style.transition = ms > 0
+      ? "opacity " + ms + "ms " + (ease || "ease") + (d ? " " + d + "ms" : "")
+      : "none";
     b.style.opacity = on ? "1" : "0";
   }
   function lbShowBox() {
@@ -10205,83 +11982,159 @@
     b.style.transition = "none";
     b.style.opacity = "0";
     void b.offsetWidth;              // 先落一帧，后面的 opacity 才有的可过渡
-    lbBackdrop(true, 180);
+    // 压暗比图片先到位：160ms 就够了。拖到和图片一样长，前半程画面是"半透明黑"，
+    // 图片在黑幕里飞，对比度一直变，反而看不清。
+    lbBackdrop(true, 160, LB_IN_EASE);
   }
   // 从缩略图矩形飞进灯箱位置
-  function lbFlyIn(node, from, rot) {
+  // 位移按"两个中心重合"算，缩放两个轴分开算：缩略图是 object-fit:cover 裁过的，
+  // 宽高比常常和大图不同。只按宽度缩（旧做法）时第一帧就比缩略图高一截/矮一截，
+  // 眼睛读到的是"图对不上"，而不是"图从小长到大"。分开缩之后第一帧和缩略图矩形
+  // 完全重合，途中再把比例还原成大图自己的。
+  // rotate 写在 scale 左边（先缩后转）：局部 X 轴转到视觉 Y 轴上，两个轴要互换。
+  function lbFlight(node, from, rot) {
     const base = lbBaseOf(node, rot);
-    if (!base || !from) return false;
-    // 图片的“静止”transform 不是 scale(1)（基座是原图像素，静止时是 scale(fit)），
-    // 动画必须落在当前缩放状态上，否则长图/大图会先缩回 100% 再跳一下。
-    const rest = (node === lbzImg && node.style.transform)
-      ? node.style.transform : "translate3d(0px,0px,0) scale(1)";
-    const k = Math.max(0.02, Math.min(1.2, from.width / base.w));
-    const dx = (from.left + from.width / 2) - base.cx;
-    const dy = (from.top + from.height / 2) - base.cy;
+    if (!base || !from) return null;
+    const cl = (k) => Math.max(0.02, Math.min(1.6, k));
+    let kx = cl(from.width / base.w);
+    let ky = cl(from.height / base.h);
+    if (rot) { const t = kx; kx = ky; ky = t; }
+    return {
+      kx, ky,
+      dx: (from.left + from.width / 2) - base.cx,
+      dy: (from.top + from.height / 2) - base.cy,
+      rz: rot ? " rotate(90deg)" : "",
+    };
+  }
+  function lbFlightT(f) {
+    return "translate3d(" + f.dx.toFixed(2) + "px," + f.dy.toFixed(2) + "px,0)" + f.rz
+      + " scale(" + f.kx.toFixed(4) + "," + f.ky.toFixed(4) + ")";
+  }
+  // 静止态：图片的基座是原图像素，静止时不是 scale(1) 而是 scale(fit)；视频是 scale(1)。
+  // 函数顺序必须和飞行态一致（translate → rotate → scale）：顺序不同浏览器会退化成
+  // 矩阵分解插值，缩放过程中图会轻微变形。
+  function lbRestT(node, rot) {
     const rz = rot ? " rotate(90deg)" : "";
+    if (node === lbzImg) {
+      const s = (lbz.s || 1).toFixed(4);
+      return "translate3d(" + lbz.tx.toFixed(2) + "px," + lbz.ty.toFixed(2) + "px,0)" + rz
+        + " scale(" + s + "," + s + ")";
+    }
+    return "translate3d(0px,0px,0)" + rz + " scale(1,1)";
+  }
+  function lbFlyIn(node, from, rot) {
+    const f = lbFlight(node, from, rot);
+    if (!f) return false;
+    const rest = lbRestT(node, rot);
     const fid = ++lbFlightId;
     node.style.transformOrigin = "center center";
+    // 只给视频挂 will-change：图片挂上会让 Chromium 按"起飞时的小尺寸"栅格化，
+    // 一路拉伸到 fit/100% 都是那张小位图（见 style.css 里 .lb-wc 的注释）。
+    if (node !== lbzImg) node.style.willChange = "transform";
     node.style.transition = "none";
-    node.style.transform = "translate3d(" + dx.toFixed(2) + "px," + dy.toFixed(2) + "px,0) scale(" + k.toFixed(4) + ")" + rz;
-    void node.offsetWidth;
+    node.style.transform = lbFlightT(f);
+    void node.offsetWidth;                 // 先把起始帧落下去，再起飞
     requestAnimationFrame(() => {
-      node.style.transition = "transform " + LB_ANIM_MS + "ms " + LB_EASE_IN;
-      node.style.transform = rest + rz;
+      node.style.transition = "transform " + LB_IN_MS + "ms " + LB_IN_EASE;
+      node.style.transform = rest;
       let done = false;
       const end = () => {
         node.removeEventListener("transitionend", end);
         if (done || fid !== lbFlightId) return;
         done = true;
         node.style.transition = "";
+        node.style.willChange = "";
         node.style.transformOrigin = "";
         if (node === lbzImg) lbzPaint(false);   // 交回缩放逻辑的标准 transform
         else node.style.transform = "";         // 视频：交回 CSS（.rot 的 rotate 仍在）
       };
       node.addEventListener("transitionend", end);
-      setTimeout(end, LB_ANIM_MS + 120);        // 兜底：过渡被打断也要收尾
+      setTimeout(end, LB_IN_MS + 120);        // 兜底：过渡被打断也要收尾
     });
     return true;
+  }
+  // 没有可用的缩略图起点（滚走/节点被移除）时：从画面正中央淡入 + 轻微放大，
+  // 不再突然整张出现。只有预取完成时才会走这条分支。
+  function lbFadeIn(node, rot) {
+    if (!node || lbReduced()) return;
+    const rest = node === lbzImg ? lbRestT(node, false) : LB_REST;
+    const rz = rot ? " rotate(90deg)" : "";
+    try {
+      node.style.opacity = "";
+      node.animate([
+        { opacity: 0, transform: rest + rz + " scale(.97)" },
+        { opacity: 1, transform: rest + rz },
+      ], { duration: LB_IN_MS, easing: LB_IN_EASE });
+      if (node === lbzImg) setTimeout(() => { if (!lbClosing) lbzPaint(false); }, LB_IN_MS + 20);
+    } catch (e) {
+      node.style.opacity = "";
+    }
   }
   // 打开动画：用灯箱里当前的媒体节点（提升的视频 / 图片）；长图只淡背景
   function lbPlayIn() {
     const from = lbOpenFrom;
     lbOpenFrom = null;
     if (lbzImg) lbzImg.style.opacity = "";   // 加载期间先透明，起飞这一帧才显形（防全尺寸闪一帧）
-    if (!from || lbReduced()) return;
+    if (!from || lbReduced()) {
+      if (!from && !lbReduced()) {
+        const v = $("lightbox").querySelector("video.lb-live");
+        if (v) lbFadeIn(v, v.classList.contains("rot"));
+        else if (!lbz.long && !lbzImg.classList.contains("hidden") && lbzImg.naturalWidth) {
+          lbFadeIn(lbzImg, false);
+        }
+      }
+      return;
+    }
     const v = $("lightbox").querySelector("video.lb-live");
     if (v) { lbFlyIn(v, from, v.classList.contains("rot")); return; }
     if (lbz.long || lbzImg.classList.contains("hidden") || !lbzImg.naturalWidth) return;
     lbFlyIn(lbzImg, from, false);
   }
-  // 关闭动画：缩回消息里的缩略图；缩略图已滚走/不存在就只淡背景
+  // 没有落点（缩略图滚走/切群了）：别让大图凭空消失，就地淡出 + 微缩
+  function lbFadeOutNode(node, rot) {
+    if (!node || lbReduced()) return 0;
+    const rz = rot ? " rotate(90deg)" : "";
+    const rest = node.style.transform || ("translate3d(0px,0px,0)" + rz);
+    node.style.transformOrigin = "center center";
+    node.style.transition = "transform 200ms " + LB_OUT_EASE + ", opacity 200ms " + LB_OUT_EASE;
+    node.style.transform = rest + " scale(.97)";
+    node.style.opacity = "0";
+    return 200;
+  }
+  // 关闭动画：缩回消息里的缩略图；缩略图已滚走/不存在就淡出
   function lbFlyOut(done) {
     const it = lbGal.items[lbGal.idx];
     const to = it && lbSnap(it.el);
-    const v = $("lightbox").querySelector("video.lb-live");
+    const v = lbLiveMode === "still" ? null : $("lightbox").querySelector("video.lb-live");
     const node = v || (!lbz.long && !lbzImg.classList.contains("hidden") && lbzImg.naturalWidth ? lbzImg : null);
     const rot = !!v && v.classList.contains("rot");
-    const base = node && to && lbBaseOf(node, rot);
-    if (!base) { lbBackdrop(false, 150); setTimeout(done, 150); return; }
-    const k = Math.max(0.02, Math.min(1.2, to.width / base.w));
-    const dx = (to.left + to.width / 2) - base.cx;
-    const dy = (to.top + to.height / 2) - base.cy;
-    const rz = rot ? " rotate(90deg)" : "";
+    const f = node && to ? lbFlight(node, to, rot) : null;
+    if (!f) {
+      const ms = lbFadeOutNode(node, rot) || 140;
+      lbBackdrop(false, 170, LB_OUT_EASE, 60);
+      setTimeout(done, ms + 30);
+      return;
+    }
     ++lbFlightId;                  // 使进行中的进入动画收尾失效
     node.style.transformOrigin = "center center";
-    node.style.transition = "transform " + LB_ANIM_MS + "ms " + LB_EASE_OUT;
-    node.style.transform = "translate3d(" + dx.toFixed(2) + "px," + dy.toFixed(2) + "px,0) scale(" + k.toFixed(4) + ")" + rz;
-    lbBackdrop(false, LB_ANIM_MS, LB_EASE_OUT);   // 与回缩同一条曲线：图片还没小时背景别先亮
+    if (node !== lbzImg) node.style.willChange = "transform";   // 同上：图片不挂
+    node.style.transition = "transform " + LB_OUT_MS + "ms " + LB_OUT_EASE;
+    node.style.transform = lbFlightT(f);
+    // 背景晚 70ms 再变亮、在图片落地前收完：先看到图"动"，再看到房间"亮"。
+    // 反过来的话黑幕先撤，图片还在半空，像两件事各做各的。
+    lbBackdrop(false, LB_OUT_MS - 70, LB_OUT_EASE, 70);
     let fin = false;
     const end = () => {
       node.removeEventListener("transitionend", end);
       if (fin) return;
       fin = true;
       node.style.transition = "";
+      node.style.willChange = "";
       node.style.transformOrigin = "";
       done();
     };
     node.addEventListener("transitionend", end);
-    setTimeout(end, LB_ANIM_MS + 90);
+    setTimeout(end, LB_OUT_MS + 90);
   }
 
   function lbzActive() {
@@ -10345,10 +12198,12 @@
       lbzImg.classList.remove("lb-anim", "zoomed", "dragging");
       lbzImg.style.transform = "";
     } else {
-      const t = lbz.s;   // 基座就是原图像素：s 即 transform 倍率
+      const t = lbz.s.toFixed(4);   // 基座就是原图像素：s 即 transform 倍率
       lbzImg.classList.toggle("lb-anim", !!anim);
+      // 两轴分开写（scale(t,t) 而不是 scale(t)）：灯箱进出动画是从非等比缩放
+      // scale(kx,ky) 起飞/降落的，函数参数个数一致才会按 scale 插值（否则退化成矩阵分解）
       lbzImg.style.transform = "translate3d(" + lbz.tx.toFixed(2) + "px," + lbz.ty.toFixed(2)
-        + "px,0) scale(" + t.toFixed(4) + ")";
+        + "px,0) scale(" + t + "," + t + ")";
       lbzImg.classList.toggle("zoomed", lbzZoomed());
       lbzWcHold(anim ? 260 : 200);
     }
@@ -10527,6 +12382,13 @@
       lbz.long = false;
       $("lightbox").classList.remove("lb-long");
       lbzImg.style.width = ""; lbzImg.style.maxWidth = ""; lbzImg.style.maxHeight = ""; lbzImg.style.transform = ""; lbzImg.style.opacity = "";
+      // 没有落点的淡出（lbFadeOutNode）会在视频上留 opacity/transition，下次打开前清掉
+      const lvs = [$("lightbox-video"), $("lightbox").querySelector("video.lb-live")];
+      lvs.forEach((n) => {
+        if (!n) return;
+        n.style.opacity = ""; n.style.transition = "";
+        n.style.willChange = ""; n.style.transformOrigin = "";
+      });
       lbzReset(false);
       lbzShow(false);
       // 不清 <img src>、不 revokeObjectURL：同一张图再点开直接命中 LB_BLOBS（回收交给 LRU）
@@ -10536,6 +12398,8 @@
       lbObjURL = "";
       lbGal.items = []; lbGal.idx = -1;
       lbOpenFrom = null;
+      lbLiveMode = "video";
+      lbLiveToggleUpdate();
       lbClosing = false;
       lbBackdrop(false, 0);
       scheduleSticky(30);   // 关闭灯箱后恢复列表悬浮头像
@@ -10564,6 +12428,18 @@
   $("lb-prev").addEventListener("click", () => lbNav(-1));
   $("lb-next").addEventListener("click", () => lbNav(1));
   $("lb-jump").addEventListener("click", lbJumpToMsg);
+  const lbLiveToggleBtn = $("lb-live-toggle");
+  if (lbLiveToggleBtn) {
+    const toggle = (e) => {
+      if (e) { e.preventDefault(); e.stopPropagation(); }
+      if (lbLiveMode === "still") lbLiveShowVideo();
+      else lbLiveShowStill();
+    };
+    lbLiveToggleBtn.addEventListener("click", toggle);
+    lbLiveToggleBtn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") toggle(e);
+    });
+  }
 
   // ── 启动 ───────────────────────────────────────────────
   // 表情映射本地兜底：后端临时不可用/响应慢时也能立刻出图标（下一次拉取后自动更新）
@@ -10804,6 +12680,16 @@
     quote: null,            // 引用回复：{gid, mid, author, self, media, source, preview}
     favorite: null,         // 已选中、待确认发送的本地收藏（不会自动发送）
     favBusy: false,         // 正在读取待发送的收藏图片（防双击重复入队）
+    stickerBusy: false,     // 正在发送表情（防双击重复发送）
+    drafts: {},             // "凭证|gid" -> {text, quote}：按账号 + 发送目标隔离草稿
+    cred: "",               // 当前输入/草稿所属的账号凭证（/api/send/info 的 cred）
+    lastTarget: 0,          // 上一次的发送目标（用于判断何时切草稿）
+    lastCred: "",           // 上一次的账号凭证（换号时冻结旧草稿）
+    skipSaveOnce: false,    // 换号后第一次 refreshComposer 不要把空输入存回旧账号
+    identityPending: false, // 正在切换账号（换实例 hello → 重拉 bootstrap）
+    unconfirmed: null,      // {gid, text}：结果未确认的那条，重发要二次确认
+    confirmResend: false,
+    batch: [],              // 最近一批附件的逐项结果（可回看）
   };
   try { CP.gid = Number(localStorage.getItem("wcd.sendgid") || 0) || 0; } catch (e) {}
 
@@ -10826,7 +12712,15 @@
   }
   function cpVisible() {
     const box = $("composer");
-    return !!(box && !box.classList.contains("hidden"));
+    if (!box || box.classList.contains("hidden")) return false;
+    // 分享挑选模式：发送栏是被 CSS（body.pick-mode）隐藏的，元素自身类名没变。
+    // 只看类名会让拖放/粘贴/表情这些入口继续「真的发送」（实测分享时拖文件会发出去）。
+    if (document.body.classList.contains("pick-mode")) return false;
+    try {
+      const cs = getComputedStyle(box);
+      if (cs.display === "none" || cs.visibility === "hidden") return false;
+    } catch (e) {}
+    return true;
   }
   function cpKindOf(file) {
     const name = String((file && file.name) || "").toLowerCase();
@@ -11056,17 +12950,91 @@
     }
   }
 
+  // ── 草稿：按账号 + 实际发送目标群隔离 ─────────────────────
+  // 发送目标可能是单群，也可能是合并视图里选的那个群；草稿按「凭证|gid」存。
+  // 换号后旧账号的草稿留在它自己的键下（切回旧账号还能恢复），新账号看不到、
+  // 也不会被当成新账号的内容发出去——只按 gid 存会让 A 的私人草稿被 B 发出。
+  function cpDraftKey(gid, cred) {
+    const c = String(cred === undefined ? CP.cred : (cred || "")).trim();
+    return c + "|" + String(Number(gid) || 0);
+  }
+  function cpDraftSaveTo(gid, cred) {
+    const ta = $("cp-text");
+    if (!ta || !gid) return;
+    CP.drafts[cpDraftKey(gid, cred)] = {
+      text: ta.value,
+      quote: (CP.quote && Number(CP.quote.gid) === Number(gid)) ? CP.quote : null,
+    };
+  }
+  function cpDraftLoad(gid, cred) {
+    const ta = $("cp-text");
+    if (!ta) return;
+    const d = CP.drafts[cpDraftKey(gid, cred)] || null;
+    const text = d ? String(d.text || "") : "";
+    if (ta.value !== text) ta.value = text;
+    CP.quote = (d && d.quote) ? d.quote : null;
+    // 换了草稿，「待核对重发」的确认状态作废
+    CP.unconfirmed = null; CP.confirmResend = false;
+    cpResize(); cpSyncSendBtn(); refreshQuoteBar();
+  }
+  // 发送前统一身份闸门：按钮 disabled 只是提示，真正的拦截在这里。
+  // 「身份未确认」或「页面凭证与草稿所属账号不一致」时一律不发（后端还有 sess 校验兜底）。
+  function cpCanSendNow() {
+    const raw = (S.send || {}).cred;
+    const cred = String(raw == null ? "" : raw);
+    if (CP.identityPending) {
+      cpSetStatus("正在切换账号，已暂停发送…", "err");
+      return false;
+    }
+    // 旧后端/夹具可能根本没下发 cred 字段：不在这里拦，交给服务端 sess 校验兜底
+    if (raw == null) return true;
+    if (!cred) {
+      cpSetStatus("没有读到登录凭证：请先完成 setup 或重启服务", "err");
+      toast("没有读到登录凭证，暂时不能发送", 6000);
+      return false;
+    }
+    if (cred !== String(CP.cred || "")) {
+      cpSetStatus("登录账号已变更：本页已停止发送，请刷新页面确认当前身份", "err");
+      toast("登录账号已变更：本页已停止发送，请刷新页面确认当前身份", 8000);
+      return false;
+    }
+    return true;
+  }
+  function cpDraftSync() {
+    const gid = cpTargetGid();
+    if (gid) cpDraftSaveTo(gid);
+  }
+
   function refreshComposer() {
     const box = $("composer");
     if (!box) return;
     const info = S.send || {};
     const target = cpTargetGid();
-    const on = !!(info.enabled && target && S.groups.length);
+    const cred = String(info.cred || "");
+    // 切群 / 切发送目标 / 换账号：先把当前输入存回「旧目标」的旧账号，再恢复新目标的草稿。
+    // 旧实现只清理跨群引用，正文会原样带到下一个群（实测「仅给A」直接发到 B 群）；
+    // 只按 gid 做键时，换号后 A 的草稿还会原样留给 B 发出去。
+    if ((CP.lastTarget && Number(CP.lastTarget) !== Number(target))
+        || String(CP.lastCred || "") !== cred) {
+      if (!CP.skipSaveOnce && CP.lastTarget) cpDraftSaveTo(CP.lastTarget, CP.lastCred);
+      CP.skipSaveOnce = false;
+      cpDraftLoad(target, cred);
+    }
+    CP.lastTarget = target;
+    CP.lastCred = cred;
+    if (cred) CP.cred = cred;
+    const on = !!(info.enabled && target && S.groups.length && !info.identity_stale);
     box.classList.toggle("hidden", !on);
     document.body.classList.toggle("can-send", on);   // 悬停「引用」按钮只在能发送时出现
     const main = $("main");
     if (main) main.classList.toggle("has-composer", on);
-    if (!on) { CP.quote = null; refreshQuoteBar(); cpCloseEmoji(); cpCloseTargetMenu(); return; }
+    if (!on) {
+      CP.quote = null; refreshQuoteBar(); cpCloseEmoji(); cpCloseTargetMenu();
+      if (info.identity_stale) {
+        cpSetStatus("登录账号/Cookie 已变更，本页已停止发送：请刷新页面或重启服务", "err");
+      }
+      return;
+    }
     // 切群 / 换发送目标后，旧引用不再属于当前会话：直接清掉，避免发错群
     if (CP.quote && Number(CP.quote.gid) !== Number(target)) CP.quote = null;
     const sel = $("cp-target");
@@ -11155,8 +13123,18 @@
     const raw = ta.value;                 // 发出去的那一版草稿（用于判断期间有没有写新内容）
     const text = raw.trim();
     if (!text || CP.busy) return;
+    if (!cpCanSendNow()) return;
     const gid = cpTargetGid();
     if (!gid) return;
+    // 上一次结果「未确认」：同一段文字再按发送，先明确提醒核对；第二次才算确认重发。
+    if (CP.unconfirmed && Number(CP.unconfirmed.gid) === Number(gid)
+        && CP.unconfirmed.text === text && !CP.confirmResend) {
+      CP.confirmResend = true;
+      cpSetStatus("上次结果未确认：再按一次发送即重发", "err");
+      toast("上次发送结果未确认：请先到群里核对是否已经发出。确认没有发出后，再按一次 Enter / 发送键重发。", 9000);
+      return;
+    }
+    CP.confirmResend = false;
     const snap = cpViewSnap(gid);         // 发起时的视图：迟到的结果只能落回这里
     // 引用关系只传 quote_mid：正文由后端按库内全文拼装（见 backend/quoting.py）
     const quote = (CP.quote && Number(CP.quote.gid) === Number(gid)) ? CP.quote : null;
@@ -11166,6 +13144,8 @@
     cpSetStatus("发送中…", "busy");
     try {
       const payload = { gid, text };
+      // 页面所属凭证：后端据此拒绝「旧页面拿新账号发」的请求（换号后 409）
+      payload.sess = String((S.send || {}).cred || "");
       if (quote) {
         payload.quote_mid = quote.mid;
         payload.quote_mention = quote.mention !== false;   // 引用条上的「发送时 @TA」
@@ -11178,14 +13158,23 @@
       // 等待期间用户可能已经在写下一句：只清「发出去的那一版」草稿。
       // 旧实现无条件 ta.value=""，会把等待期间输入的新草稿一起清掉。
       const sameDraft = ta.value === raw;
-      if (sameDraft) ta.value = "";
+      if (sameDraft) {
+        ta.value = "";
+        CP.unconfirmed = null;
+      }
+      cpDraftSaveTo(gid);      // 草稿存档同步：发出去的那版不再恢复
       // 引用条只在「这次引用的还是它」时清掉：等待期间用户可能又点了别的消息
       if (quote && CP.quote && CP.quote.mid === quote.mid) CP.quote = null;
       cpResize(); cpSyncSendBtn(); refreshQuoteBar();
       const archivePending = !!d.archive_pending;
-      cpSetStatus(archivePending ? "已发送（本地归档待补）" : "已发送",
-                  archivePending ? "busy" : "ok");
-      if (archivePending) {
+      const notWatched = !!d.not_watched;
+      cpSetStatus(notWatched ? "已发送（该群不在监控范围，未归档）"
+                  : archivePending ? "已发送（本地归档待补）" : "已发送",
+                  (archivePending || notWatched) ? "busy" : "ok");
+      if (notWatched) {
+        toast("消息已发出，但这个群已不在监控范围（配置变更后），本地不会归档。请刷新页面确认群列表。", 8000);
+        reloadBootstrap({ soft: true }).catch(() => {});
+      } else if (archivePending) {
         toast("消息已发出，但本地归档暂时失败，稍后同步会自动补齐；请勿重复发送", 8000);
       }
       if (d.item) cpReceive([d.item], gid, snap, sameDraft);
@@ -11194,8 +13183,15 @@
     } catch (e) {
       if (e.code === "send_unconfirmed") {
         // 上游可能已经收下了：不清草稿、不自动重发，先让用户去群里核对。
+        CP.unconfirmed = { gid, text };
+        CP.confirmResend = false;
         cpSetStatus("发送结果待核对", "err");
         toast(e.message || "发送结果未确认，请到群里核对后再决定是否重发", 9000);
+      } else if (e.code === "identity_changed" || e.code === "gid_not_watched") {
+        cpSetStatus(e.message || "发送被拒绝", "err");
+        toast(e.message || "发送被拒绝：页面状态已过期，请刷新", 9000);
+        refreshComposer();
+        if (e.code === "gid_not_watched") reloadBootstrap({ soft: true }).catch(() => {});
       } else {
         cpSetStatus(e.message || "发送失败", "err");
         toast("发送失败：" + (e.message || "未知错误"), 6000);
@@ -11211,7 +13207,8 @@
       const gid = Number(job.gid) || 0;      // 目标群在入队时已固化（见 cpQueueFiles）
       if (!gid) { reject(new Error("没有可发送的目标群")); return; }
       const url = `/api/send/upload?gid=${gid}&name=${encodeURIComponent(f.name || "file")}` +
-                  `&kind=${encodeURIComponent(job.kind || "auto")}`;
+                  `&kind=${encodeURIComponent(job.kind || "auto")}` +
+                  `&sess=${encodeURIComponent(String(job.cred || CP.cred || ""))}`;
       const xhr = new XMLHttpRequest();
       xhr.open("POST", url);
       xhr.upload.onprogress = (ev) => {
@@ -11225,15 +13222,21 @@
         try { d = JSON.parse(xhr.responseText || "{}"); } catch (e) {}
         if (xhr.status >= 200 && xhr.status < 300 && d.ok) {
           const pending = !!d.archive_pending;
+          const notWatched = !!d.not_watched;
           cpSetStatus(`已发送${cpKindName(job.kind)}：${d.name || f.name}` +
-                      (pending ? "（本地归档待补）" : ""), pending ? "busy" : "ok");
-          if (pending) {
+                      (notWatched ? "（该群不在监控范围，未归档）" : pending ? "（本地归档待补）" : ""),
+                      (pending || notWatched) ? "busy" : "ok");
+          if (notWatched) {
+            toast(`${f.name} 已发出，但这个群已不在监控范围，本地不会归档；请刷新页面确认群列表`, 8000);
+          } else if (pending) {
             toast(`${f.name} 已发出，但本地归档暂时失败，稍后同步会自动补齐；请勿重复发送`, 8000);
           }
           if (d.item) cpReceive([d.item], gid, job.view);
           resolve(d);
         } else {
-          reject(new Error(d.error || `上传失败（HTTP ${xhr.status}）`));
+          const err = new Error(d.error || `上传失败（HTTP ${xhr.status}）`);
+          err.code = d.code;
+          reject(err);
         }
       };
       xhr.onerror = () => reject(new Error("网络错误，上传失败"));
@@ -11242,9 +13245,27 @@
     });
   }
 
+  // 一批附件的逐项结果：以前只显示最后一项，前面「待核对 / 失败」的项被覆盖。
+  // CP.batch 保留到下一批开始，点状态条可以重看。
+  function cpBatchReport(again) {
+    const rows = CP.batch || [];
+    if (!rows.length) return;
+    const nOk = rows.filter((r) => r.status === "ok").length;
+    const nFail = rows.filter((r) => r.status === "fail").length;
+    const nPend = rows.filter((r) => r.status === "pending").length;
+    const icon = { ok: "✓", fail: "✗", pending: "?" };
+    const txt = rows.map((r) => `${icon[r.status] || "·"} ${r.name} ` +
+      (r.status === "ok" ? "已发送" : r.status === "pending" ? "待核对" : "失败" +
+        (r.error ? "：" + r.error : ""))).join("  |  ");
+    cpSetStatus(`本批 ${rows.length} 个：${nOk} 成功 / ${nFail} 失败 / ${nPend} 待核对` +
+                (nFail || nPend ? "（点状态条重看）" : ""), (nFail || nPend) ? "err" : "ok");
+    if (nFail || nPend || again) toast(txt, again ? 9000 : 12000);
+  }
+
   async function cpPump() {
     if (CP.pumping) return;
     CP.pumping = true;
+    CP.batch = [];
     let lastJob = null, ok = 0;
     try {
       while (CP.queue.length) {
@@ -11252,11 +13273,25 @@
         // 逐项发送只用 job.gid（入队时固化）。队列是异步逐条跑的，发送过程中
         // 切群/切合并目标只影响之后的批次，不能让已在排队的附件改发到别的群。
         if (!job || !job.gid) continue;
+        const fname = String((job.file && job.file.name) || "文件");
+        // 换号后：旧账号排队的附件一律作废，绝不以新身份上传
+        if (!cpCanSendNow() || (job.cred && job.cred !== String(CP.cred || ""))) {
+          CP.batch.push({ name: fname, status: "fail", error: "登录账号已变更，未发送" });
+          continue;
+        }
         try {
           await cpUploadOne(job);
           ok++;
           lastJob = job;
+          CP.batch.push({ name: fname, status: "ok" });
         } catch (e) {
+          if (e.code === "send_unconfirmed") {
+            CP.batch.push({ name: fname, status: "pending", error: e.message });
+            cpSetStatus("发送结果待核对", "err");
+            toast(`${fname}：${e.message}`, 9000);
+            continue;
+          }
+          CP.batch.push({ name: fname, status: "fail", error: e.message });
           cpSetStatus(e.message || "发送失败", "err");
           toast("发送失败：" + (e.message || "未知错误"), 6000);
         }
@@ -11264,13 +13299,21 @@
     } finally {
       CP.pumping = false;
     }
+    if (CP.batch.length > 1 || CP.batch.some((r) => r.status !== "ok")) cpBatchReport();
     // 队列跑完是否「返回实时」也按该批次发起时的视图判断：用户已经切到别的群/别的
     // 上下文时，后台上传完成不能把他拉回来（原来只认当前的 S.mode 就会拽走）。
     if (ok && lastJob && cpViewSame(lastJob.view)) cpReturnLive(lastJob.gid, lastJob.view);
-    setTimeout(() => { if (!CP.busy && !CP.pumping) cpSetStatus(""); }, 4000);
+    setTimeout(() => { if (!CP.busy && !CP.pumping) cpSetStatus(""); }, 6000);
   }
 
   function cpQueueFiles(files, kindHint) {
+    // 统一入口守卫：发送栏不可用（分享挑选、未配置、账号已变更）时一律不入队，
+    // 拖放 / 粘贴 / 文件选择器 / 快捷键都走这里。
+    if (!cpVisible()) {
+      if (SHARE && SHARE.on) toast("分享挑选模式下不会发送任何文件；先退出分享选择再拖入", 5200);
+      else toast("当前不能发送文件（发送栏不可用）", 4200);
+      return;
+    }
     // 引用回复在平台上是纯文本（正文=引用+分隔行+发言），附件走另一条接口，
     // 两者不能同一条消息发出去：先明确拦住，别让用户以为附件带上了引用。
     if (CP.quote) {
@@ -11297,7 +13340,8 @@
         continue;
       }
       if (!f.size) { toast(`${f.name} 是空文件，已跳过`); continue; }
-      jobs.push({ file: f, kind, gid, view });
+      // 凭证也入队固化：换号后这批还没开始的附件不能以新身份上传
+      jobs.push({ file: f, kind, gid, view, cred: String(info.cred || "") });
     }
     if (!jobs.length) return;
     CP.queue.push(...jobs);
@@ -11475,11 +13519,463 @@
     }
   }
 
+  // ── 表情包库：远端 pid 表情 + 本机自定义 ──────────────────
+  // 远端条目只存 pid + 预览 URL；本机条目首次发送时自动上传换 pid，
+  // 之后同一张图就只复用它，不会重复上传。
+  CP.stickersLoaded = false;
+  CP.stickersBusy = false;
+
+  function cpStickerStatus(msg, cls) {
+    const el2 = $("cp-sticker-status");
+    if (!el2) return;
+    el2.textContent = msg || "";
+    el2.className = "cp-sticker-status" + (cls ? " " + cls : "");
+  }
+  function cpStickerRender() {
+    const grid = $("cp-sticker-grid"), empty = $("cp-sticker-empty");
+    if (!grid || !empty) return;
+    const items = S.stickers || [];
+    grid.innerHTML = items.map((it) => {
+      const sid = String(it.id || "");
+      if (!/^[0-9A-Za-z]{16,80}$/.test(sid)) return "";
+      const name = it.name || "表情";
+      const u = String(it.preview || "");
+      if (!u) return "";
+      const anim = it.animated || String(it.format || "").toUpperCase() === "GIF";
+      return `<div class="cp-sticker-item" data-sid="${sid}">` +
+        `<button type="button" class="cp-sticker-pick" data-sid="${sid}" title="${esc(name)}（点击直接发送）">` +
+        `<img src="${esc(u)}" alt="${esc(name)}" loading="lazy"></button>` +
+        (anim ? `<span class="cp-sticker-anim">动图</span>` : "") +
+        `<button type="button" class="cp-sticker-del" data-sid="${sid}" title="从表情包删除" aria-label="从表情包删除">✕</button>` +
+        `</div>`;
+    }).join("");
+    empty.classList.toggle("hidden", !!items.length);
+  }
+  async function cpStickerRefresh() {
+    const d = await api("/api/stickers");
+    S.stickers = Array.isArray(d.items) ? d.items : [];
+    CP.stickersLoaded = true;
+    cpStickerRender();
+  }
+  async function cpLoadStickers(force) {
+    if (CP.stickersBusy) return;
+    if (!force && CP.stickersLoaded) { cpStickerRender(); return; }
+    CP.stickersBusy = true;
+    cpStickerStatus("加载表情包…", "");
+    try {
+      await cpStickerRefresh();
+      cpStickerStatus("", "");
+    } catch (e) {
+      cpStickerStatus("读取表情包失败：" + (e.message || "未知错误"), "err");
+    } finally {
+      CP.stickersBusy = false;
+    }
+  }
+  function cpStickerPick(sid) {
+    const s = (S.stickers || []).find((x) => String(x.id) === String(sid));
+    if (!s) { toast("这个表情已经不存在，请刷新表情包"); return; }
+    if (CP.quote) {
+      toast("引用回复只能发送文字：先发送或取消引用，再选择表情", 5600);
+      return;
+    }
+    return cpStickerSend(s);
+  }
+  async function cpStickerSend(s) {
+    if (!s || CP.busy || CP.stickerBusy) return;
+    if (CP.quote) { toast("引用回复只能发送文字：先取消引用再发送表情"); return; }
+    const gid = cpTargetGid();
+    if (!gid) { toast("没有可发送的目标群，表情未发送"); return; }
+    if (!cpCanSendNow()) return;
+    CP.stickerBusy = true;
+    cpCloseEmoji();
+    try {
+      const d = await api("/api/send/sticker", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gid, sid: String(s.id), sess: String((S.send || {}).cred || "") }),
+      });
+      if (d && d.item) cpReceive([d.item], gid, cpViewSnap(gid), true);   // 不依赖推送也立刻上屏
+      if (d && d.not_watched) toast("表情已发出，但这个群不在监控范围，本地不会归档", 7000);
+      else if (d && d.archive_pending) toast("表情已发送；本地归档待补", 4200);
+      else toast("表情已发送", 2600);
+      // 本机表情首次发送后服务端会写回 pid / 预览地址：刷新一次列表。
+      if (!s.pid && d && d.sticker && d.sticker.pid) cpLoadStickers(true).catch(() => {});
+    } catch (e) {
+      if (e.code === "send_unconfirmed") toast(e.message, 9000);
+      else toast("表情发送失败：" + (e.message || "未知错误"), 6000);
+    } finally {
+      CP.stickerBusy = false;
+    }
+  }
+  // 悬停消息上的「同款」：直接把这条消息里的 pid 原样再发一次，不收藏、不上传。
+  async function cpStickerSendFromMessage(m) {
+    if (!m || m.mid == null || CP.busy || CP.stickerBusy) return;
+    if (CP.quote) { toast("引用回复只能发送文字：先发送或取消引用，再发同款表情", 5600); return; }
+    const gid = cpTargetGid();
+    if (!gid) { toast("没有可发送的目标群，表情未发送"); return; }
+    if (!cpCanSendNow()) return;
+    CP.stickerBusy = true;
+    try {
+      const d = await api("/api/send/sticker", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gid, mid: String(m.mid), source_gid: Number(m.gid) || 0,
+                               sess: String((S.send || {}).cred || "") }),
+      });
+      if (d && d.item) cpReceive([d.item], gid, cpViewSnap(gid), true);
+      if (d && d.archive_pending) toast("表情已发送；本地归档待补", 4200);
+      else toast("同款表情已发送", 2600);
+    } catch (e) {
+      if (e.code === "send_unconfirmed") toast(e.message, 9000);
+      else toast("发送同款表情失败：" + (e.message || "未知错误"), 6000);
+    } finally {
+      CP.stickerBusy = false;
+    }
+  }
+  async function cpStickerDelete(sid) {
+    const s = (S.stickers || []).find((x) => String(x.id) === String(sid));
+    const name = (s && s.name) || "这个表情";
+    if (!window.confirm(`从表情包删除「${name}」？删除后不能恢复。`)) return;
+    try {
+      await api("/api/stickers/" + encodeURIComponent(sid), { method: "DELETE" });
+      S.stickers = (S.stickers || []).filter((x) => String(x.id) !== String(sid));
+      cpStickerRender();
+      cpStickerStatus("已删除这个表情", "ok");
+    } catch (e) {
+      cpStickerStatus("删除失败：" + (e.message || "未知错误"), "err");
+    }
+  }
+  async function cpStickerAddFiles(files) {
+    const list = Array.from(files || []);
+    if (!list.length || CP.stickersBusy) return;
+    CP.stickersBusy = true;
+    const limit = Number((S.send || {}).max_sticker) || 10 * 1048576;
+    let added = 0, dup = 0, failed = 0, refreshErr = "";
+    try {
+      for (const f of list) {
+        if (!f.size) { failed++; cpStickerStatus(`${f.name} 是空文件，已跳过`, "err"); continue; }
+        if (f.size > limit) {
+          failed++;
+          cpStickerStatus(`${f.name} 超过 ${Math.round(limit / 1048576)}MB，已跳过`, "err");
+          continue;
+        }
+        cpStickerStatus(`正在添加 ${f.name}…`, "");
+        try {
+          const d = await api("/api/stickers/upload?name=" + encodeURIComponent(f.name || "表情"), {
+            method: "POST", body: f,
+          });
+          if (d && d.duplicate) dup++; else added++;
+        } catch (e) {
+          failed++;
+          cpStickerStatus(`添加 ${f.name} 失败：${e.message || "未知错误"}`, "err");
+        }
+      }
+      CP.stickersLoaded = false;
+      try {
+        await cpStickerRefresh();
+      } catch (e) {
+        refreshErr = e.message || "未知错误";
+      }
+      const bits = [];
+      if (added) bits.push(`已添加 ${added} 个`);
+      if (dup) bits.push(`${dup} 个已在表情包中（按内容去重）`);
+      if (failed) bits.push(`${failed} 个失败`);
+      if (refreshErr) bits.push("列表刷新失败：" + refreshErr);
+      if (bits.length) {
+        cpStickerStatus(bits.join(" · "), (failed || refreshErr) ? "err" : "ok");
+      }
+    } finally {
+      CP.stickersBusy = false;
+    }
+  }
+  async function cpStickerFromMessage(m, index, btn) {
+    if (!m || m.mid == null || btn.classList.contains("busy")) return;
+    btn.classList.add("busy");
+    btn.textContent = "…";
+    try {
+      const d = await api("/api/stickers/from-message", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mid: String(m.mid), gid: Number(m.gid) || 0, index }),
+      });
+      CP.stickersLoaded = false;
+      toast(d && d.duplicate ? "这个表情已经在「表情包」里了" : "已收藏到「表情包」", 3600);
+      btn.textContent = "★";
+      if (CP.emojiTab === "sticker") cpStickerRefresh().catch(() => {});
+    } catch (e) {
+      toast("收藏表情失败：" + (e.message || "未知错误"), 6000);
+      btn.textContent = "☆";
+    } finally {
+      btn.classList.remove("busy");
+    }
+  }
+
+  // ── 官方自定义表情收藏：与手机 App 账号级同步 ─────────────
+  // 接口没有独立的只读列表：刷新时用「加入当前第一条」换回完整列表；
+  // 删除必须把删除后的完整列表发回去覆盖（act=0）。
+  CP.officialLoaded = false;
+  CP.officialBusy = false;
+  CP.officialHidden = 0;
+  CP.officialConfigured = null;   // null=未知（还没读），false=没有会话
+  CP.officialUid = "";            // 列表所属账号：写操作要带着它，换号后拒绝过期页面
+
+  function cpOfficialStatus(msg, cls) {
+    const el2 = $("cp-official-status");
+    if (!el2) return;
+    el2.textContent = msg || "";
+    el2.className = "cp-official-status" + (cls ? " " + cls : "");
+  }
+  // 写操作带上「加载列表时的账号」：服务端换号后会返回 409，页面重新加载。
+  // 没有 uid（未配置会话）时不加参数，交给后端返回 session_missing。
+  function cpOfficialUidQS(url) {
+    const uid = String(CP.officialUid || "");
+    if (!uid) return url;
+    return url + (url.indexOf("?") >= 0 ? "&" : "?")
+      + "expect_uid=" + encodeURIComponent(uid);
+  }
+  async function cpOfficialStale() {
+    cpOfficialStatus("官方收藏账号已切换，正在重新加载列表…", "err");
+    try { await cpOfficialRefresh(); } catch (e) { /* 下次打开面板会再试 */ }
+  }
+  // 没有会话时禁用「上传」：图片会先传到微博图床，再因为缺会话失败，
+  // 用户看到的是「失败」但文件其实已经上传了。宁可先不让点。
+  function cpOfficialButtons() {
+    const add = $("cp-official-add");
+    if (!add) return;
+    const ok = CP.officialConfigured !== false;
+    add.disabled = !ok;
+    add.title = ok ? "上传本机图片/GIF 到官方收藏"
+                   : "先配置官方收藏会话（data/official_session.json）才能上传";
+  }
+  function cpOfficialRender() {
+    const grid = $("cp-official-grid"), empty = $("cp-official-empty");
+    if (!grid || !empty) return;
+    const items = S.officialStickers || [];
+    grid.innerHTML = items.map((it) => {
+      const pid = String(it.pid || it.id || "");
+      if (!/^[0-9A-Za-z]{16,80}$/.test(pid)) return "";
+      const u = String(it.preview || "");
+      if (!u) return "";
+      const anim = it.animated || String(it.format || "").toUpperCase() === "GIF";
+      return `<div class="cp-official-item" data-pid="${pid}">` +
+        `<button type="button" class="cp-official-pick" data-pid="${pid}" title="官方表情（点击直接发送）">` +
+        `<img src="${esc(u)}" alt="官方表情" loading="lazy"></button>` +
+        (anim ? `<span class="cp-official-anim">动图</span>` : "") +
+        `<button type="button" class="cp-official-del" data-pid="${pid}" title="从官方收藏删除" aria-label="从官方收藏删除">✕</button>` +
+        `</div>`;
+    }).join("");
+    // 空态提示必须和「当前能不能操作」一致：未配置时上传是禁用的，
+    // 已配置但没有本地图片时「同步」也拿不到列表（接口必须用一个已有表情换）。
+    if (CP.officialConfigured === false) {
+      empty.textContent = "未配置官方收藏会话：把手机 App 的 gsid / s / uid 写入 data/official_session.json 后重启服务，再回到这里。";
+    } else if (!items.length) {
+      empty.textContent = "还没有官方收藏：先点「＋ 上传到官方收藏」发一个表情作为同步探针，之后才能从手机 App 拉取列表。";
+    } else {
+      empty.textContent = "还没有官方收藏。上传图片/GIF，或在手机 App 里添加后点「同步」。";
+    }
+    empty.classList.toggle("hidden", !!items.length);
+  }
+  async function cpOfficialRefresh() {
+    const d = await api("/api/official-stickers");
+    S.officialStickers = Array.isArray(d.items) ? d.items : [];
+    CP.officialHidden = Number(d.hidden) || 0;
+    CP.officialConfigured = d.configured !== false;
+    CP.officialUid = d.configured === false ? "" : String(d.uid || "");
+    CP.officialLoaded = true;
+    cpOfficialRender();
+    cpOfficialButtons();
+    if (d && d.configured === false) {
+      cpOfficialStatus("未配置官方收藏会话：把 App 的 gsid/s/uid 写入 data/official_session.json 后重启", "err");
+    } else if (CP.officialHidden > 0) {
+      cpOfficialStatus(`另有 ${CP.officialHidden} 个 t.cn 表情包已保留（不在本页发送）`, "");
+    }
+  }
+  async function cpLoadOfficial(force) {
+    if (CP.officialBusy) return;
+    if (!force && CP.officialLoaded) { cpOfficialRender(); return; }
+    CP.officialBusy = true;
+    cpOfficialStatus("加载官方收藏…", "");
+    try {
+      await cpOfficialRefresh();
+      if (!CP.officialHidden) cpOfficialStatus("", "");
+    } catch (e) {
+      cpOfficialStatus("读取官方收藏失败：" + (e.message || "未知错误"), "err");
+    } finally {
+      CP.officialBusy = false;
+    }
+  }
+  function cpOfficialPick(pid) {
+    const s = (S.officialStickers || []).find((x) =>
+      String(x.pid || x.id) === String(pid));
+    if (!s) { toast("这个官方表情已经不在列表里，请同步"); return; }
+    if (CP.quote) {
+      toast("引用回复只能发送文字：先发送或取消引用，再选择表情", 5600);
+      return;
+    }
+    return cpOfficialSend(s);
+  }
+  async function cpOfficialSend(s) {
+    if (!s || CP.busy || CP.officialBusy) return;
+    if (CP.quote) { toast("引用回复只能发送文字：先取消引用再发送表情"); return; }
+    const gid = cpTargetGid();
+    if (!gid) { toast("没有可发送的目标群，表情未发送"); return; }
+    if (!cpCanSendNow()) return;
+    const pid = String(s.pid || s.id || "");
+    if (!/^[0-9A-Za-z]{16,80}$/.test(pid)) {
+      toast("这个官方表情没有有效的图片 ID"); return;
+    }
+    CP.officialBusy = true;
+    cpCloseEmoji();
+    try {
+      const d = await api("/api/send/sticker", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ gid, pid, sess: String((S.send || {}).cred || "") }),
+      });
+      if (d && d.item) cpReceive([d.item], gid, cpViewSnap(gid), true);
+      if (d && d.archive_pending) toast("官方表情已发送；本地归档待补", 4200);
+      else toast("官方表情已发送", 2600);
+    } catch (e) {
+      if (e.code === "send_unconfirmed") toast(e.message, 9000);
+      else toast("发送官方表情失败：" + (e.message || "未知错误"), 6000);
+    } finally {
+      CP.officialBusy = false;
+    }
+  }
+  async function cpOfficialDelete(pid) {
+    if (!window.confirm("从官方收藏删除这个表情？手机 App 里也会消失。\n\n"
+      + "删除期间请勿在手机上同时修改收藏：官方接口是整表替换，手机上的改动可能丢失；"
+      + "失败时也请先到 App 里核对，不要直接重复删除。")) return;
+    CP.officialBusy = true;
+    try {
+      await api(cpOfficialUidQS("/api/official-stickers/" + encodeURIComponent(pid)),
+                { method: "DELETE" });
+      S.officialStickers = (S.officialStickers || []).filter((x) =>
+        String(x.pid || x.id) !== String(pid));
+      cpOfficialRender();
+      cpOfficialStatus("已从官方收藏删除（App 同步）", "ok");
+    } catch (e) {
+      if (e && e.code === "official_session_changed") {
+        await cpOfficialStale();
+        return;
+      }
+      cpOfficialStatus("删除失败：" + (e.message || "未知错误"), "err");
+    } finally {
+      CP.officialBusy = false;
+    }
+  }
+  async function cpOfficialUpload(files) {
+    const list = Array.from(files || []);
+    if (!list.length || CP.officialBusy) return;
+    if (CP.officialConfigured === false) {
+      cpOfficialStatus("未配置官方收藏会话：把 App 的 gsid/s/uid 写入 "
+        + "data/official_session.json 后重启，再上传（现在上传会白传图床）", "err");
+      cpOfficialButtons();
+      return;
+    }
+    CP.officialBusy = true;
+    const limit = Number((S.send || {}).max_sticker) || 10 * 1048576;
+    let added = 0, failed = 0, refreshErr = "", lastErr = "";
+    try {
+      for (const f of list) {
+        if (!f.size) { failed++; cpOfficialStatus(`${f.name} 是空文件，已跳过`, "err"); continue; }
+        if (f.size > limit) {
+          failed++;
+          cpOfficialStatus(`${f.name} 超过 ${Math.round(limit / 1048576)}MB，已跳过`, "err");
+          continue;
+        }
+        cpOfficialStatus(`正在上传 ${f.name} 到官方收藏…`, "");
+        try {
+          await api(cpOfficialUidQS("/api/official-stickers/upload?name="
+            + encodeURIComponent(f.name || "表情")), {
+            method: "POST", body: f,
+          });
+          added++;
+        } catch (e) {
+          failed++;
+          const code = e && e.code;
+          const msg = (e && e.message) || "未知错误";
+          if (code === "official_session_changed") {
+            // 页面还停在旧账号：后端在传图床之前就拦下了，这里只刷新列表
+            failed--;
+            await cpOfficialStale();
+            return;
+          }
+          if (code === "official_session_missing") {
+            // 后端在上传前就拦下了：图片没有传到图床。此时不要再刷新/汇总覆盖这条提示
+            CP.officialConfigured = false;
+            cpOfficialButtons();
+            cpOfficialStatus("未配置官方收藏会话，图片没有上传。先把 App 的 gsid/s/uid "
+              + "写入 data/official_session.json 后重启", "err");
+            return;
+          }
+          // uploaded=true：图片已经在微博图床上了，只是加入收藏失败 —— 分开说清楚
+          lastErr = (e && e.uploaded)
+            ? `${f.name} 已上传到微博图床，但加入官方收藏失败：${msg}`
+            : `${f.name} 上传失败：${msg}`;
+          cpOfficialStatus(lastErr, "err");
+        }
+      }
+      try {
+        await cpOfficialRefresh();
+      } catch (e) {
+        refreshErr = e.message || "未知错误";
+      }
+      const bits = [];
+      if (added) bits.push(`已加入官方收藏 ${added} 个`);
+      if (failed) bits.push(`${failed} 个失败` + (lastErr ? `：${lastErr}` : ""));
+      if (refreshErr) bits.push("列表刷新失败：" + refreshErr);
+      if (bits.length) cpOfficialStatus(bits.join(" · "), failed ? "err" : "ok");
+    } finally {
+      CP.officialBusy = false;
+    }
+  }
+  async function cpOfficialSync() {
+    if (CP.officialBusy) return;
+    // 接口没有只读列表：「同步」必须用一条已收藏的表情去换完整列表。
+    // 用作探针的那条如果已经在手机上删掉，会被这次“加入”操作加回来 —— 明确告知，不静默执行。
+    if ((S.officialStickers || []).length && !window.confirm(
+        "「同步」需要用本地列表里的第一个表情向微博换取完整收藏列表" +
+        "（接口没有只读查询）。\n\n如果这个表情已经在手机 App 里删除，会被重新加回收藏。\n\n继续？")) {
+      return;
+    }
+    CP.officialBusy = true;
+    cpOfficialStatus("正在同步官方收藏…", "");
+    try {
+      const d = await api(cpOfficialUidQS("/api/official-stickers/refresh"),
+                          { method: "POST" });
+      S.officialStickers = Array.isArray(d.items) ? d.items : [];
+      CP.officialHidden = Number(d.hidden) || 0;
+      CP.officialConfigured = d.configured !== false;
+      CP.officialUid = d.configured === false ? "" : String(d.uid || "");
+      CP.officialLoaded = true;
+      cpOfficialRender();
+      cpOfficialButtons();
+      cpOfficialStatus(`已同步 ${S.officialStickers.length} 个官方收藏` +
+        (CP.officialHidden ? `（另有 ${CP.officialHidden} 个 t.cn 表情包保留）` : "") +
+        (d.probe ? "· 用第一个表情换取列表" : ""), "ok");
+    } catch (e) {
+      if (e.code === "official_sync_needs_item") {
+        cpOfficialStatus("本地还没有任何官方收藏可用作同步探针：先点「＋ 上传到官方收藏」发一个表情——"
+                         + "这个接口没有只读列表，必须用一个已有表情换取完整列表（手机端单独新增的收藏也一样）。", "err");
+      } else if (e.code === "official_session_missing") {
+        CP.officialConfigured = false;
+        cpOfficialButtons();
+        cpOfficialStatus("未配置官方会话：把 App 的 gsid/s/uid 写入 data/official_session.json 后重启", "err");
+      } else if (e.code === "official_session_changed") {
+        await cpOfficialStale();
+      } else {
+        cpOfficialStatus("同步失败：" + (e.message || "未知错误"), "err");
+      }
+    } finally {
+      CP.officialBusy = false;
+    }
+  }
+
   // 微博表情：与网页版相同，插入 [短语]（发送时就是普通文字）。
   // 官方接口自带 category / hot：按「热门 / 其他 / 各系列」分页签，收藏单独一页。
   function cpEmojiGroups() {
     const items = S.emojiItems || [];
-    if (!items.length) return [{ key: "hot", name: "热门" }, { key: "fav", name: "我的收藏" }];
+    if (!items.length) return [{ key: "hot", name: "热门" },
+                               { key: "sticker", name: "表情包" },
+                               { key: "official", name: "官方收藏" },
+                               { key: "fav", name: "我的收藏" }];
     const counts = new Map();
     items.forEach((x) => {
       const k = x.hot ? "hot" : (String(x.c || "").trim() || "其他");
@@ -11490,6 +13986,8 @@
     [...counts.keys()].filter((k) => k !== "hot")
       .sort((a, b) => (counts.get(b) - counts.get(a)) || a.localeCompare(b, "zh"))
       .forEach((c) => groups.push({ key: "cat:" + c, name: c }));
+    groups.push({ key: "sticker", name: "表情包" });
+    groups.push({ key: "official", name: "官方收藏" });
     groups.push({ key: "fav", name: "我的收藏" });
     return groups;
   }
@@ -11541,14 +14039,20 @@
   function cpEmojiTab(name) {
     const groups = cpBuildEmojiTabs();
     if (!groups.some((g) => g.key === name)) {
-      name = (groups.find((g) => g.key !== "fav") || groups[0] || {}).key || "hot";
+      name = (groups.find((g) => g.key !== "fav" && g.key !== "sticker")
+              || groups[0] || {}).key || "hot";
     }
     const fav = name === "fav";
+    const sticker = name === "sticker";
+    const official = name === "official";
     CP.emojiTab = name;
-    const grid = $("cp-emoji-grid"), pane = $("cp-fav-pane");
-    if (grid) grid.classList.toggle("hidden", fav);
+    const grid = $("cp-emoji-grid"), pane = $("cp-fav-pane"),
+          spane = $("cp-sticker-pane"), opane = $("cp-official-pane");
+    if (grid) grid.classList.toggle("hidden", fav || sticker || official);
     if (pane) pane.classList.toggle("hidden", !fav);
-    if (!fav) cpRenderEmojiGrid(name);
+    if (spane) spane.classList.toggle("hidden", !sticker);
+    if (opane) opane.classList.toggle("hidden", !official);
+    if (!fav && !sticker && !official) cpRenderEmojiGrid(name);
     document.querySelectorAll("#cp-emoji-panel .cp-emoji-tab").forEach((b) => {
       const on = b.dataset.emojiTab === name;
       b.classList.toggle("active", on);
@@ -11556,11 +14060,14 @@
     });
     const note = document.querySelector("#cp-emoji-panel .cp-emoji-note");
     if (note) {
-      // 「仅本机保存」只属于我的收藏；官方表情页不显示这条说明
-      note.textContent = fav ? "本地收藏 · 不与 APP 同步" : "";
-      note.classList.toggle("hidden", !fav);
+      // 「本地保存」只属于我的收藏；表情包页的说明在上方工具条里。
+      note.textContent = fav ? "本地收藏 · 不与 APP 同步"
+        : (official ? "与手机 App 同步 · 删除会同步到 App" : "");
+      note.classList.toggle("hidden", !fav && !official);
     }
     if (fav) cpLoadFavorites(false);
+    if (sticker) cpLoadStickers(false);
+    if (official) cpLoadOfficial(false);
   }
   function cpCloseEmoji() {
     const p = $("cp-emoji-panel"), b = $("cp-emoji");
@@ -11578,15 +14085,16 @@
     p.classList.remove("hidden");
     b.classList.add("active");
     b.setAttribute("aria-expanded", "true");
-    if (CP.emojiTab === "fav") {
-      cpEmojiTab("fav");
+    if (CP.emojiTab === "fav" || CP.emojiTab === "sticker" || CP.emojiTab === "official") {
+      cpEmojiTab(CP.emojiTab);
       return;
     }
     cpEmojiTab(CP.emojiTab || "hot");
     if (!S.emojiItems.length) {
-      // 表情表迟到只填充官方表情网格，不抢走用户已经切到的收藏页。
+      // 表情表迟到只填充官方表情网格，不抢走用户已经切到的收藏 / 表情包页。
       loadEmotions().then(() => {
-        if (!p.classList.contains("hidden") && CP.emojiTab !== "fav") cpEmojiTab(CP.emojiTab);
+        if (!p.classList.contains("hidden") && CP.emojiTab !== "fav"
+            && CP.emojiTab !== "sticker") cpEmojiTab(CP.emojiTab);
       }).catch(() => {});
     }
   }
@@ -11709,11 +14217,20 @@
     const ta = $("cp-text");
     const item = MN.items[i];
     if (!ta || !item) return;
+    // 候选是异步出现的：确认时重新按「当前光标」识别 @ 片段。光标已经移出
+    // 原来的位置就只关菜单、保留原文——旧实现用旧的 MN.start 配新光标，
+    // 会把中间的正文整段替换掉（实测「请查收附件」变成「@Tom 」）。
     const pos = ta.selectionStart == null ? ta.value.length : ta.selectionStart;
-    ta.setRangeText("@" + item.name + " ", MN.start, pos, "end");
+    const d = mnTokenAt(ta.value, pos);
+    // 光标移动后 @ 片段会变成「@ + 整段正文」，查询词必须和菜单打开时一致：
+    // 否则（如把光标移到行尾再按 Enter）只关菜单、保留原文，不能整段替换。
+    if (!d || d.start !== MN.start || d.q !== MN.q || pos < d.start) { mnClose(); return; }
+    const start = d.start, end = pos;
+    if (start < 0 || end > ta.value.length || start > end) { mnClose(); return; }
+    ta.setRangeText("@" + item.name + " ", start, end, "end");
     mnClose();
     ta.focus();
-    cpResize(); cpSyncSendBtn();
+    cpResize(); cpSyncSendBtn(); cpDraftSync();
   }
 
   // Ctrl/Cmd+Enter 插换行：浏览器默认不会在 textarea 里插换行。
@@ -11735,6 +14252,8 @@
     const key = e && e.key;
     const open = !!(st && st.open);
     const items = (st && st.items) || [];
+    // 长按 Enter 产生的自动重复事件不是新的用户操作：放行给浏览器但不发送。
+    if (e && e.repeat && key === "Enter") return "repeat";
     if (open) {
       if (key === "ArrowDown" || key === "ArrowUp") return "mn-move";
       if (key === "Escape") return "mn-close";
@@ -11768,7 +14287,7 @@
       CP.quote.mention = !!qat.checked;
       refreshQuoteBar();
     });
-    ta.addEventListener("input", () => { cpResize(); cpSyncSendBtn(); mnSync(); });
+    ta.addEventListener("input", () => { cpResize(); cpSyncSendBtn(); mnSync(); cpDraftSync(); });
     ta.addEventListener("keydown", (e) => {
       const act = cpKeyAction(e, { open: MN.open, items: MN.items, quote: !!CP.quote });
       if (act === "ime" || act === "pass") {
@@ -11784,6 +14303,7 @@
         return;
       }
       if (act === "mn-close") { e.preventDefault(); mnClose(); return; }
+      if (act === "repeat") { e.preventDefault(); return; }   // 长按 Enter：只算一次发送
       if (act === "mn-pick") { e.preventDefault(); mnPick(MN.active); return; }
       if (act === "mn-wait") { e.preventDefault(); return; }
       if (act === "quote-close") {
@@ -11921,6 +14441,10 @@
     }, true);
 
     $("cp-emoji").addEventListener("click", (e) => { e.stopPropagation(); cpToggleEmoji(); });
+    const cpStatusEl = $("cp-status");
+    if (cpStatusEl) cpStatusEl.addEventListener("click", () => {
+      if (CP.batch && CP.batch.length) cpBatchReport(true);
+    });
     $("cp-image").addEventListener("click", () => $("cp-image-input").click());
     $("cp-file").addEventListener("click", () => $("cp-file-input").click());
     $("cp-image-input").addEventListener("change", (e) => {
@@ -11987,6 +14511,14 @@
       if (pick && pick.dataset.fid) { cpFavPick(pick.dataset.fid); return; }
       const del = e.target.closest(".cp-fav-del");
       if (del && del.dataset.fid) { cpFavDelete(del.dataset.fid); return; }
+      const spick = e.target.closest(".cp-sticker-pick");
+      if (spick && spick.dataset.sid) { cpStickerPick(spick.dataset.sid); return; }
+      const sdel = e.target.closest(".cp-sticker-del");
+      if (sdel && sdel.dataset.sid) { cpStickerDelete(sdel.dataset.sid); return; }
+      const opick = e.target.closest(".cp-official-pick");
+      if (opick && opick.dataset.pid) { cpOfficialPick(opick.dataset.pid); return; }
+      const odel = e.target.closest(".cp-official-del");
+      if (odel && odel.dataset.pid) { cpOfficialDelete(odel.dataset.pid); return; }
       const b = e.target.closest(".cp-face");
       if (b && b.dataset.ph) cpInsert(b.dataset.ph);
     });
@@ -11996,6 +14528,20 @@
       cpFavAddFiles(e.target.files);
       e.target.value = "";
     });
+    const stickerAdd = $("cp-sticker-add"), stickerInput = $("cp-sticker-input");
+    if (stickerAdd && stickerInput) stickerAdd.addEventListener("click", () => stickerInput.click());
+    if (stickerInput) stickerInput.addEventListener("change", (e) => {
+      cpStickerAddFiles(e.target.files);
+      e.target.value = "";
+    });
+    const officialAdd = $("cp-official-add"), officialInput = $("cp-official-input");
+    if (officialAdd && officialInput) officialAdd.addEventListener("click", () => officialInput.click());
+    if (officialInput) officialInput.addEventListener("change", (e) => {
+      cpOfficialUpload(e.target.files);
+      e.target.value = "";
+    });
+    const officialSync = $("cp-official-sync");
+    if (officialSync) officialSync.addEventListener("click", () => cpOfficialSync());
     document.addEventListener("mousedown", (e) => {
       if (!cpVisible()) return;
       const p = $("cp-emoji-panel");
@@ -12096,7 +14642,13 @@
   // ── 挑选模式 ───────────────────────────────────────────────
   function shareSelectableNodes() {
     return Array.from(listEl.querySelectorAll(".msg, .msg-system"))
-      .filter((n) => n.dataset && n.dataset.mid);
+      .filter((n) => n.dataset && n.dataset.mid)
+      // 折叠 / 防诈隐藏 / 黑名单隐藏的消息默认不进分享选择：用户还没看过内容，
+      // 「全选本屏」不能把它们打进图片里（实测隐藏正文 HIDDEN_BODY 会出现在 PNG 里）。
+      .filter((n) => !n.classList.contains("compact-hidden")
+                  && !n.classList.contains("notice-hidden")
+                  && !n.classList.contains("blk-drop")
+                  && !(n.classList.contains("blk-hide") && !n.classList.contains("blk-open")));
   }
   function shareItemOf(mid) {
     return S.items.find((m) => String(m.mid) === String(mid)) || null;
@@ -12261,15 +14813,27 @@
     const names = new Set([...(ctx.nameMap ? ctx.nameMap.keys() : []), ...(extra || [])]);
     // 别截断：成员表最多几百个名字，一次 indexOf 过滤的量级可以忽略；
     // 之前 slice(0,300) 会把短名字（4 字的）挤出去，导致「花小生鱼 撤回了一条消息」漏打码
-    const list = [...names].filter((n) => n && n.length >= 2).sort((a, b) => b.length - a.length);
+    const list = [...names].filter((n) => n && String(n).trim()).map((n) => String(n).trim())
+      .sort((a, b) => b.length - a.length);
     if (!list.length) return;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
     const texts = [];
     while (walker.nextNode()) texts.push(walker.currentNode);
+    const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     texts.forEach((tn) => {
       let v = tn.nodeValue;
       let hit = false;
-      list.forEach((n) => { if (v.indexOf(n) >= 0) { v = v.split(n).join(ctx.mention(n)); hit = true; } });
+      list.forEach((n) => {
+        if (n.length >= 2) {
+          if (v.indexOf(n) >= 0) { v = v.split(n).join(ctx.mention(n)); hit = true; }
+          return;
+        }
+        // 单字昵称：只在独立出现时替换（前后不是中英文/数字），
+        // 既覆盖「柠 发了一个红包」，又不会把普通词语拆坏。
+        const re = new RegExp("(^|[^\\u4e00-\\u9fa5A-Za-z0-9])" + escRe(n) +
+                              "(?![\\u4e00-\\u9fa5A-Za-z0-9])", "g");
+        if (re.test(v)) { v = v.replace(re, (m0, pre) => pre + ctx.mention(n)); hit = true; }
+      });
       if (hit) tn.nodeValue = v;
     });
   }
@@ -12391,6 +14955,11 @@
       body.querySelectorAll(".msg").forEach((node) => {
         const m = byMid.get(String(node.dataset.mid));
         if (m) scMaskNameNode(node, m, ctx);
+        // 红包 / 撤回这类行把名字写在正文里（「柠 发了一个红包」），
+        // 只处理 .m-name 会漏掉，整行再过一遍已知人名。
+        if (m && (m.kind === "redpacket" || m.kind === "recall" || m.kind === "system")) {
+          scMaskLooseText(node, ctx, [m.sender_name, m.recall_by]);
+        }
       });
       body.querySelectorAll(".msg-system .sys-inner").forEach((node) => {
         scMaskLooseText(node, ctx, items.map((m) => m.sender_name));
@@ -12529,10 +15098,18 @@
     const items = Array.from(SHARE.sel.values())
       .sort((a, b) => (a.ts - b.ts) || (String(a.mid) < String(b.mid) ? -1 : 1));
     if (!items.length) { toast("先勾选要分享的消息"); return; }
+    // 生成是异步的（图片解码/字体/光栅化）：期间切群或退出选择后，预览不能再弹出来。
+    const scope0 = (S.merge ? "m:" + (S.mergeGids || []).join(",") : "g:" + (S.current || ""));
+    const gen0 = viewGen;
     SHARE.busy = true;
     updateShareBar();
     try {
       const res = await renderShareImage(items, $("share-mask").checked);
+      const scope1 = (S.merge ? "m:" + (S.mergeGids || []).join(",") : "g:" + (S.current || ""));
+      if (scope0 !== scope1 || gen0 !== viewGen || !SHARE.on) {
+        toast("已切换群聊/视图，分享图没有弹出；需要的话请重新生成", 5200);
+        return;
+      }
       openShareModal(res, items);
     } catch (e) {
       console.error("[share]", e);
@@ -12610,6 +15187,80 @@
 
   bindComposer();
 
+  // 重新拉一次 bootstrap（服务重启 / 监控群被别处改过）：保留当前阅读视图和草稿，
+  // 只更新群表、已读水位和发送能力。旧标签页不能继续往已移除的群发消息。
+  async function reloadBootstrap(opts) {
+    let boot;
+    try { boot = await api("/api/bootstrap"); } catch (e) { return false; }
+    if (!boot || !Array.isArray(boot.groups)) return false;
+    const prevInstance = S.instance || "";
+    S.instance = boot.instance || S.instance || "";
+    const prevGids = S.groups.map((g) => Number(g.gid)).join(",");
+    S.groups = boot.groups;
+    S.read = boot.read || S.read || {};
+    S.owners = boot.owners || S.owners || {};
+    S.admins = boot.admins || S.admins || {};
+    S.guests = boot.guests || S.guests || {};
+    S.aiConf = boot.ai || S.aiConf;
+    // 换号（凭证变了）：先把当前输入冻结到旧账号名下，再替换发送身份。
+    // 不冻结、只换 S.send 的话，下一页刷新会把 A 的私人草稿当作 B 的内容发出去。
+    const prevCred = String((S.send || {}).cred || "");
+    const nextCred = String((boot.send || {}).cred || "");
+    const accountChanged = !!(prevCred && nextCred && prevCred !== nextCred);
+    if (accountChanged) {
+      CP.identityPending = true;
+      cpDraftSaveTo(cpTargetGid(), prevCred);
+      CP.skipSaveOnce = true;
+    }
+    S.send = boot.send || S.send;
+    S.versionInfo = boot.version || S.versionInfo;
+    if (boot.live !== undefined) { S.live = boot.live; setLive(boot.live); }
+    const allGids = S.groups.map((g) => Number(g.gid));
+    S.hiddenGids = new Set([...S.hiddenGids].filter((g) => allGids.includes(g)));
+    // 合并范围跟着群表收缩；不足两个群时退出合并视图
+    S.mergeGids = (S.mergeGids || []).filter((g) => allGids.includes(Number(g)));
+    if (S.merge && S.mergeGids.length < 2) {
+      S.merge = false;
+      if (allGids.length) selectGroup(allGids[0], { reason: "config", force: true });
+    }
+    // 当前群被移除：切到第一个仍存在的群（保留草稿，不清输入）
+    if (!S.merge && S.current && !allGids.includes(Number(S.current))) {
+      if (allGids.length) selectGroup(allGids[0], { reason: "config" });
+      else { S.current = null; listEl.innerHTML = '<div class="empty-state">当前账号没有可显示的监控群了</div>'; }
+    }
+    if (accountChanged) cpResetForIdentityChange();
+    renderGroups(); updateChatHeader(); refreshComposer();
+    CP.identityPending = false;
+    if (accountChanged) {
+      cpSetStatus("登录账号已变更：上一账号的草稿已保留，本页已清空输入并停止发送", "err");
+      toast("登录账号已变更：旧账号的草稿已冻结（切回原账号可恢复），请确认当前身份后再发送", 9000);
+    } else if ((prevInstance && boot.instance && prevInstance !== boot.instance)
+        || (prevGids && prevGids !== allGids.join(","))) {
+      toast("服务已重启，监控群/发送设置已更新（未发送的草稿已保留）", 7000);
+    }
+    return true;
+  }
+
+  // 换号时清掉属于旧账号的输入、引用、待核对状态与未开始的附件队列。
+  // 草稿本身已经存进旧账号的键，不是"清空全部草稿"，切回旧账号还能恢复。
+  function cpResetForIdentityChange() {
+    const ta = $("cp-text");
+    if (ta) { ta.value = ""; }
+    CP.quote = null;
+    CP.unconfirmed = null;
+    CP.confirmResend = false;
+    CP.favorite = null;
+    if (CP.queue && CP.queue.length) {
+      CP.queue.forEach((j) => {
+        CP.batch.push({ name: String((j.file && j.file.name) || "文件"),
+                        status: "fail", error: "登录账号已变更，未发送" });
+      });
+      CP.queue.length = 0;
+    }
+    cpCloseEmoji(); cpCloseTargetMenu();
+    refreshQuoteBar(); cpResize(); cpSyncSendBtn();
+  }
+
   async function boot() {
     applyTheme(S.theme);
     refreshNotifyBtn();
@@ -12634,6 +15285,7 @@
     S.guests = boot.guests || {};
     S.aiConf = boot.ai || null;
     S.send = boot.send || null;
+    S.instance = boot.instance || "";
     S.versionInfo = boot.version || null;
     UP.data = boot.update || null;
     S.live = boot.live;
@@ -12659,6 +15311,9 @@
     renderGroups(); setLive(S.live);
     refreshComposer();
     connectWS();
+    // 兜底校准：页面一直开着不动时，后台补抓可能把「水位之后」的空洞消息补进库，
+    // 前端增量看不到；每分钟向服务端 COUNT 一次（只回数字，很便宜）
+    setInterval(() => { if (!document.hidden) scheduleUnreadSync(0); }, 60000);
     // 静默读一次更新状态（后端 24 小时节流；失败静默，不影响本地功能）
     api("/api/update/check").then((r) => { if (r) upApply(r); }).catch(() => {});
     // 空闲时预热画像列表：悬浮头像要立刻出卡片，不能让第一次 hover 去等接口往返

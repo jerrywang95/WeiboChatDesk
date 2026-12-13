@@ -50,7 +50,16 @@
         }));
       }
       if (u.indexOf("/api/messages") === 0) return Promise.resolve(jsonResp({ items: FIX.items }));
+      if (u.indexOf("/api/newer") === 0) {
+        var q = new URLSearchParams(u.split("?")[1] || "");
+        var after = Number(q.get("after_ts") || 0);
+        var lim = Number(q.get("limit") || 60);
+        var gid = Number(q.get("gid") || 0);
+        var arr = typeof FIX.newer === "function" ? FIX.newer(after, lim, gid) : (FIX.newer || []);
+        return Promise.resolve(jsonResp({ items: arr }));
+      }
       if (u.indexOf("/api/around") === 0) return Promise.resolve(jsonResp({ items: FIX.around || [] }));
+      if (u.indexOf("/api/linkpreview") === 0) return Promise.resolve(jsonResp(FIX.linkpreview || { ok: false }));
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
         return Promise.resolve(jsonResp({ items: [], dir: "", exists: false, configured: false }));
@@ -86,6 +95,28 @@
     if (SC === "ctxExitToLatest") {
       localStorage.setItem("wcd.posmode", "unread");
       localStorage.setItem("wcd.mergegids", "[111,222]");
+    }
+    localStorage.setItem("wcd.mergegids", "[111,222]");   // 所有用例固定两栏
+  } catch (e) {}
+
+  // 合并视图跨重启位置恢复：页面加载前先写好本机位置档案（key 带群集合/栏序）。
+  // 消息在用例里按固定 mid 造，锚点用第 20 条（20s）。
+  var RESUME_POS = null, RESUME_BAD = null;
+  try {
+    if (SC === "resumeMergePos" || SC === "resumeMergeSetChanged") {
+      var rp = [];
+      for (var ri = 1; ri <= 40; ri++) rp.push(msg(ri % 2 ? G1 : G2, ri, "位置 " + ri));
+      RESUME_POS = rp;
+      var anchorMid = rp[19].mid;
+      var bad = SC === "resumeMergeSetChanged";
+      localStorage.setItem("wcd.posmode", "last");
+      localStorage.setItem("wcd.posmap", JSON.stringify({
+        "merge:111,222": { mid: anchorMid, top: 0, scrollTop: 0,
+                          atBottom: false, gids: bad ? [111, 999] : [111, 222],
+                          ts: Date.now() }
+      }));
+    } else if (SC === "resumeMergeUnread") {
+      localStorage.setItem("wcd.posmode", "unread");
     }
   } catch (e) {}
 
@@ -650,6 +681,7 @@
       atBottomAfterBoot: atBottom(),
       bootFirstMid: (firstVisible() && firstVisible().n.dataset.mid) || null,
       firstUnreadMid: firstUnread.mid,
+      scH: scNode().clientHeight,
     };
     var n0 = byMid(firstUnread.mid);
     out.firstUnreadTop = n0
@@ -671,6 +703,181 @@
       out.exitLastVisible = lr.bottom <= sr.bottom + 2 && lr.bottom >= sr.top;
     } else out.exitLastVisible = false;
     return out;
+  });
+
+  // 16. 合并视图跨重启「回到上次离开的位置」：本机有位置档案时必须停回原锚点，
+  //     不能像旧实现那样因为没有合并缓存就落到底部。
+  def("resumeMergePos", async function () {
+    FIX.items = RESUME_POS;
+    FIX.bootstrap = groupsFix();
+    // 全部已读：这次只考位置恢复，别让未读落点掺和
+    FIX.bootstrap.read = { 111: BASE + 10 * 86400 * 1000, 222: BASE + 10 * 86400 * 1000 };
+    await booted();
+    await wait(500);
+    var fv = firstVisible();
+    var anchor = RESUME_POS[19];
+    var n = byMid(anchor.mid);
+    var top = n ? Math.round((n.getBoundingClientRect().top - scNode().getBoundingClientRect().top) * 10) / 10 : null;
+    return {
+      firstVisibleMid: fv && fv.n.dataset.mid,
+      anchorMid: anchor.mid,
+      anchorTop: top,
+      atBottom: atBottom(),
+      gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
+    };
+  });
+
+  // 17. 合并范围/栏序换过：旧位置档案（gids 不一致）不能套用，应正常贴底。
+  def("resumeMergeSetChanged", async function () {
+    FIX.items = RESUME_POS;
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 10 * 86400 * 1000, 222: BASE + 10 * 86400 * 1000 };
+    await booted();
+    await wait(500);
+    var fv = firstVisible();
+    return {
+      firstVisibleMid: fv && fv.n.dataset.mid,
+      anchorMid: RESUME_POS[19].mid,
+      atBottom: atBottom(),
+      gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
+    };
+  });
+
+  // 18. 合并视图「第一条未读」：一下午攒了几百条，首条未读远在首屏 80 条之外。
+  //     必须按各群已读水位找到真正的那条并载入附近，而不是从“最新一页的第一条”开始。
+  //     只有一个群有未读、另一群同时间段的消息早已读过：不能拿全范围水位误定位到已读消息。
+  def("resumeMergeUnread", async function () {
+    var old = [], latest = [];
+    for (var i = 1; i <= 60; i++) old.push(msg(i % 2 ? G1 : G2, i, "旧未读 " + i));
+    for (var j = 100; j < 120; j++) latest.push(msg(j % 2 ? G1 : G2, j, "最新 " + j));
+    FIX.items = latest;
+    FIX.around = old;
+    FIX.newer = function (afterTs, limit, gid) {
+      if (limit === 1) {                             // 按群水位找该群的首条未读
+        return old.filter(function (m) { return Number(m.gid) === gid && m.ts > afterTs; }).slice(0, 1);
+      }
+      if (afterTs < latest[0].ts) return latest;     // 后台续载到最新
+      return [];
+    };
+    FIX.bootstrap = groupsFix();
+    // 左群已读水位在最后（它同一时段的消息都已读）；右群只读到 20s，之后还有未读。
+    FIX.bootstrap.read = { 111: BASE + 10 * 86400 * 1000, 222: BASE + 20000 };
+    FIX.bootstrap.groups[0].unread = 0;
+    FIX.bootstrap.groups[1].unread = 30;
+    var anchor0 = old[21];                            // 22s，右群第一条未读；前面还有 21 条可滚
+    await booted();                                  // 上下文窗口 + 续载完成后 mode=live
+    await wait(500);
+    var fv = firstVisible();
+    var an = byMid(anchor0.mid);
+    return {
+      posMode: st().posMode,
+      mode: st().mode,
+      firstVisibleMid: fv && fv.n.dataset.mid,
+      firstUnreadMid: anchor0.mid,                   // 不是左群 1s 的已读消息
+      firstUnreadTop: an ? anchorOff(an) : null,
+      scH: scNode().clientHeight,
+      atBottom: atBottom(),
+      gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
+      msgCount: document.querySelectorAll("#msg-list .msg").length,
+    };
+  });
+
+  // 19. 「上次看到这里」临时分割线：在最后一条已读与第一条未读之间，横跨两栏、不占布局。
+  def("seenMark", async function () {
+    var items = [];
+    for (var i = 1; i <= 40; i++) items.push(msg(i % 2 ? G1 : G2, i, "看 " + i));
+    FIX.items = items;
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 15000, 222: BASE + 15000 };
+    FIX.bootstrap.groups[0].unread = 5;
+    FIX.bootstrap.groups[1].unread = 5;
+    await booted();
+    await wait(700);
+    var mark = document.querySelector(".seen-mark");
+    var boundary = items[15];                       // 16s，水位 15s 后的第一条
+    var bn = byMid(boundary.mid);
+    var lr = listNode().getBoundingClientRect();
+    var br = bn ? bn.getBoundingClientRect() : null;
+    var bnRun = bn && bn.closest(".msg-run");
+    var gr = bnRun ? bnRun.getBoundingClientRect() : null;
+    var cs = mark ? getComputedStyle(mark) : null;
+    return {
+      exists: !!mark,
+      text: mark ? mark.textContent.trim() : null,
+      inList: !!(mark && mark.parentNode === listNode()),
+      position: cs ? cs.position : null,
+      markTop: mark ? parseFloat(mark.style.top) : null,
+      boundaryTop: br ? Math.round((br.top - lr.top) * 10) / 10 : null,
+      groupTop: gr ? Math.round((gr.top - lr.top) * 10) / 10 : null,
+      boundaryMid: boundary.mid,
+    };
+  });
+
+  // 20. 全部已读：没有“上次看到这里”分割线。
+  def("seenMarkAllRead", async function () {
+    FIX.items = [];
+    for (var i = 1; i <= 20; i++) FIX.items.push(msg(i % 2 ? G1 : G2, i, "看 " + i));
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 10 * 86400 * 1000, 222: BASE + 10 * 86400 * 1000 };
+    await booted();
+    await wait(700);
+    return { exists: !!document.querySelector(".seen-mark") };
+  });
+
+  // 21. 微博卡片视频（离线 status 自带 page_info）：封面可点，点开在卡片内出 <video>，
+  //     外层是 <a target=_blank>，不能顺带打开原文。
+  def("cardVideo", async function () {
+    var cover = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='9'%3E%3C/svg%3E";
+    var v = { play: "/api/video?oid=1034:1", cover: cover, duration: 222, title: "预告片", oid: "1034:1" };
+    FIX.items = [msg(G1, 1, "http://weibo.com/1/Abc", {
+      kind: "card",
+      cards: [{ url: "https://weibo.com/1/Abc", author: "CDPROJEKTRED", desc: "正文",
+                kind: "weibo", video: v, has_video: true }],
+    })];
+    FIX.bootstrap = groupsFix();
+    await booted();
+    await wait(600);
+    var card = document.querySelector(".m-card .c-video .m-video-card");
+    var before = !!card;
+    if (card) card.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    var videoNow = !!document.querySelector(".c-video video");
+    await wait(300);
+    return {
+      exists: before,
+      video: videoNow,
+      tag: (document.querySelector(".m-card") || {}).tagName || "",
+      href: (document.querySelector(".m-card") || {}).dataset ? document.querySelector(".m-card").dataset.href : "",
+      still: !!document.querySelector("#msg-list .msg"),
+    };
+  });
+
+  // 22. 微博卡片视频（离线 status 没有 page_info，靠 /api/linkpreview 补）：
+  //     这条正是群分享的 CDPR 视频卡片的路径 —— 联网预览返回 video 后必须补上播放器。
+  def("cardVideoEnhance", async function () {
+    var cover = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='9'%3E%3C/svg%3E";
+    FIX.items = [msg(G1, 1, "http://weibo.com/1/Abc", {
+      kind: "card",
+      cards: [{ url: "https://weibo.com/1/Abc", author: "CDPROJEKTRED", desc: "正文",
+                kind: "weibo", has_video: true, truncated: false }],
+    })];
+    FIX.linkpreview = {
+      ok: true, kind: "weibo", v: 2, author: "CDPROJEKTRED", text: "正文",
+      video: { play: "/api/video?oid=1034:1", cover: cover, duration: 222,
+               title: "预告片", oid: "1034:1" },
+    };
+    FIX.bootstrap = groupsFix();
+    await booted();
+    await wait(900);
+    var card = document.querySelector(".m-card .c-video .m-video-card");
+    var before = !!card;
+    if (card) card.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    var videoNow = !!document.querySelector(".c-video video");
+    await wait(300);
+    return {
+      exists: before,
+      video: videoNow,
+      hint: (document.querySelector(".m-card") || {}).className || "",
+    };
   });
 
   // ── 运行 ─────────────────────────────────────────────────

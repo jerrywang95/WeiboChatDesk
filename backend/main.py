@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import hmac
 import json
 import logging
 import mimetypes
@@ -37,8 +38,8 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from . import (aihelper, config_store, favorites, group_settings, linkpreview,
-               profiles, quoting, readstate, send, settings, store, update,
-               version, weibo_groups)
+               official_stickers, profiles, quoting, readstate, send, settings,
+               stickers, store, update, version, videofix, weibo_groups)
 from .imaging import heic_to_jpeg, is_heif
 from weibo_im import crawler as bundled_crawler
 from .live import LiveClient
@@ -90,6 +91,19 @@ EMOJI_FACE_BASE = "https://face.t.sinajs.cn/t4/appstyle/expression/ext/normal"
 FAVORITES_ROOT = DATA_BASE / "favorites"
 FAVORITES = favorites.FavoritesStore(FAVORITES_ROOT)
 FAVORITE_MAX_BYTES = send.MAX_IMAGE
+# 表情包库：远端 pid 表情 + 本机自定义（发送时首次上传换 pid）。
+# 与图片收藏分开存：表情按 media_type=15 发送，不落图片副本，也不与 APP 表情库同步。
+STICKERS_ROOT = DATA_BASE / "stickers"
+STICKERS = stickers.StickerStore(STICKERS_ROOT)
+STICKER_MAX_BYTES = send.MAX_STICKER
+# 官方自定义表情收藏：会话与 App 账号级同步，只存 pid/预览；
+# 会话保存在 data/official_session.json（不入库、不进分享包）。
+OFFICIAL_STICKERS_ROOT = DATA_BASE / "official_stickers"
+OFFICIAL_SESSION_PATH = DATA_BASE / "official_session.json"
+OFFICIAL = official_stickers.OfficialStickerStore(OFFICIAL_STICKERS_ROOT)
+OFFICIAL_SESSION = official_stickers.SessionStore(OFFICIAL_SESSION_PATH)
+OFFICIAL_CLIENT = official_stickers.OfficialStickerClient(
+    OFFICIAL_SESSION, OFFICIAL, tls_verify=settings.tls_verify())
 
 
 def quote_cache_key(gid: int, text: str, ts: int, excl: str | None, clipped: bool,
@@ -120,8 +134,18 @@ WS_CLIENTS: set[WebSocket] = set()
 PIPELINE: Pipeline | None = None
 LIVE: LiveClient | None = None
 _STARTED_AT = int(time.time() * 1000)
+# 本次服务进程的身份：重启后变化，前端据此发现「监控群/配置已经变了」，
+# 重新拉 bootstrap 并保留草稿（旧页面不能继续向已移除的群发送）。
+INSTANCE_ID = "%d-%s" % (_STARTED_AT, hashlib.sha1(
+    ("%s:%s" % (_STARTED_AT, os.getpid())).encode("utf-8")).hexdigest()[:8])
 _LAST_CONNECTED_MS = 0   # WS 上次在线时间（判断断线时长，决定是否需要历史接口补齐）
 _WS_HOLD_UNTIL = 0.0     # 维护窗口：此前拒绝页面实时连接（见 /api/ws_kick）
+
+# 后台控制器专用：启动器把一次性 token 放进子进程环境，停止时用它请求「正常退出」。
+# 前台模式（start.bat）不会设置，接口直接 404，不暴露任何新的控制面。
+CONTROL_TOKEN = os.environ.get("WEIBOCHATDESK_CONTROL_TOKEN", "").strip()
+_UVICORN_SERVER = None   # main() 里的 uvicorn.Server；收到停止请求时置 should_exit
+_LOOPBACK_PEERS = ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost")
 
 
 # ── 事件桥 ───────────────────────────────────────────────────
@@ -365,6 +389,28 @@ async def _coverage_ticker():
             pass
 
 
+# 启动前的一次性快照：心跳、各群库内最新时间、冻结边界。
+# 必须在本进程开始写实时消息之前拍下来，否则「启动补抓」会拿刚推来的消息
+# 当成库内最新（误判成「重启太快、没有缺口」），把真正的停机缺口永久跳过。
+STARTUP_SNAP: dict = {}
+
+
+def _snapshot_startup() -> dict:
+    snap = {"at": int(time.time() * 1000), "cov": _last_coverage_ms(),
+            "freshest": {}, "boundary": {}}
+    for gid in list(CFG.get("watched_gids") or []):
+        g = int(gid)
+        try:
+            snap["freshest"][g] = int(store.latest_ts(g) or 0)
+        except Exception:
+            snap["freshest"][g] = 0
+        try:
+            snap["boundary"][g] = PIPELINE.boundary(g) if PIPELINE else None
+        except Exception:
+            snap["boundary"][g] = None
+    return snap
+
+
 def _startup_decision(gid: int, mode: str, now_ms: int, cov: int,
                       freshest: int, stale_ms: int) -> tuple[bool, str]:
     """启动时是否补抓。返回 (补不补, 原因文案)。
@@ -392,6 +438,9 @@ def _startup_decision(gid: int, mode: str, now_ms: int, cov: int,
     if PIPELINE.boundary(gid) == 0:
         return True, "库里还没有任何已归档消息（首次补抓）"
     if cov:
+        if cov > now_ms + 5000:
+            # 系统时间被往回调过：心跳「在未来」不能当成刚刚覆盖，按有缺口处理
+            return True, "上次覆盖心跳时间晚于当前时间（系统时间被调整），按有停机缺口处理"
         if now_ms - cov < stale_ms:
             return False, "工具 %d 秒前仍在实时覆盖，重启太快无缺口" % ((now_ms - cov) // 1000)
         return True, "上次覆盖在 %d 秒前，存在停机缺口" % ((now_ms - cov) // 1000)
@@ -417,12 +466,17 @@ async def _startup_catchup():
         log.info("startup catch-up 跳过（catchup_mode=off）")
         return
     now_ms = int(time.time() * 1000)
+    snap = STARTUP_SNAP or {}
     for gid in CFG["watched_gids"]:
         try:
             stale_ms = int(CFG.get("catchup_stale_seconds") or 30) * 1000
-            cov = _last_coverage_ms()
-            # 没有心跳时才需要查库内最新时间（一次 DB 查询）
-            freshest = 0 if cov else await run_in_threadpool(store.latest_ts, gid)
+            # 用启动前拍下的心跳/库内位置判断，且整轮（可能多个群顺序补抓、
+            # 耗时超过 60 秒）都用同一份快照：本进程运行期心跳写入不能反过来
+            # 把后面几个群判成「刚刚覆盖」。
+            # 没有快照（直接调用/测试）时只信任磁盘心跳，不信任「库内最新」——
+            # 那可能正是本进程刚推来的实时消息（会把真正的停机缺口判成没有缺口）。
+            cov = int(snap.get("cov") or 0) if snap else _last_coverage_ms()
+            freshest = int((snap.get("freshest") or {}).get(int(gid)) or 0)
             go, why = _startup_decision(gid, mode, now_ms, cov, freshest, stale_ms)
             if not go:
                 # 认定「重启太快、缺口可忽略」→ 一并解除冻结，避免以后
@@ -466,6 +520,14 @@ async def lifespan(app):
     threading.Thread(target=store.ensure_search_index,
                      name="search-index", daemon=True).start()
     PIPELINE = Pipeline(CFG, on_new=_on_new_messages)
+    # 启动快照必须在实时连接建立之前拍：任何一条实时推送写库之后，
+    # 「库内最新时间」就不再能代表停机前的进度（见 _snapshot_startup）。
+    global STARTUP_SNAP
+    try:
+        STARTUP_SNAP = _snapshot_startup()
+    except Exception as e:
+        log.warning("启动快照失败：%s", e)
+        STARTUP_SNAP = {}
     if CFG.get("live_enabled", True) and not DEMO:
         LIVE = LiveClient(CFG, PIPELINE, on_events=_on_live_events)
         LIVE.start()
@@ -501,6 +563,51 @@ def _int(params, key, default=None):
         return int(v)
     except (TypeError, ValueError):
         return default
+
+
+_MAX_GID = (1 << 63) - 1
+_MAX_INT64 = (1 << 63) - 1
+
+
+def _strict_int(value):
+    """严格整数解析：接受 int 与 ASCII 十进制字符串；bool / float / 小数一律视为非法。
+
+    只用 ``isdigit()`` 不够：``"²".isdigit()`` 是 True，但 ``int("²")`` 会抛 ValueError
+    （上标、全角等 Unicode 数字都这样），接口会从 400 变成 500。这里要求纯 ASCII 十进制，
+    并限制长度，避免拿超长数字串做无意义的转换。
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isascii() and s.isdigit() and len(s) <= 19:
+            return int(s)
+    return None
+
+
+def _gid_or_none(value):
+    """群号：正整数且在 SQLite 的 64 位范围内，否则 None。"""
+    g = _strict_int(value)
+    return g if g and 0 < g <= _MAX_GID else None
+
+
+def _parse_gid_list(raw):
+    """``gids=1,2`` → ([1, 2], "")；任何一段不是正整数都返回 (None, 原因)。"""
+    out: list[int] = []
+    for part in str(raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        g = _gid_or_none(part)
+        if not g:
+            return None, f"群号无效：{part[:24]}"
+        if g not in out:
+            out.append(g)
+    if not out:
+        return None, "gids 里没有有效的群号"
+    return out, ""
 
 
 def _gids_param(params):
@@ -805,6 +912,7 @@ async def api_bootstrap(request):
         "version": version.info(),
         "update": None if DEMO else update.cached(),
         "server_time": int(time.time() * 1000), "started_at": _STARTED_AT,
+        "instance": INSTANCE_ID,
     })
 
 
@@ -837,6 +945,33 @@ async def api_bymids(request):
     mids = [m.strip() for m in (p.get("mids") or "").split(",") if m.strip()]
     items = await run_in_threadpool(store.by_mids, mids) if mids else []
     return JSONResponse({"items": items})
+
+
+async def api_internal_shutdown(request):
+    """后台控制器专用：请求服务**正常退出**（跑完 lifespan / 关闭任务）。
+
+    只有 ``start-background.vbs`` 启动的后台模式才有 token（放在子进程环境里，
+    不落盘）；前台模式和普通浏览器页面拿到的是 404/403。这样 ``stop.bat`` 不必用
+    ``taskkill`` 结束进程，控制器可以等服务自己收尾。
+    """
+    if not CONTROL_TOKEN:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    token = request.headers.get("x-wcd-control") or ""
+    if not hmac.compare_digest(str(token), CONTROL_TOKEN):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    peer = ""
+    client = getattr(request, "client", None)
+    if client is not None:
+        peer = str(getattr(client, "host", "") or "")
+    if peer and peer not in _LOOPBACK_PEERS:
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    server = _UVICORN_SERVER
+    if server is None:
+        return JSONResponse({"error": "服务没有在运行", "code": "not_running"},
+                            status_code=503)
+    server.should_exit = True
+    log.info("收到后台控制器的停止请求，开始正常退出")
+    return JSONResponse({"ok": True})
 
 
 async def api_ws_kick(request):
@@ -1090,17 +1225,69 @@ async def api_senders(request):
 
 
 async def api_read(request):
+    """POST ``{"gid": 群号, "ts": 毫秒时间戳}`` → 推进该群已读水位。
+
+    参数必须严格校验：以前 ``body.get`` 直接调用，JSON 数组会让服务器 500；
+    群号写成 "abc" 之类则可能悄悄写进错误的库行。非法请求统一 400，不写库。
+    """
     try:
         body = await request.json()
     except Exception:
-        body = {}
-    gid, ts = body.get("gid"), body.get("ts")
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "请求体必须是 JSON 对象", "code": "bad_request"},
+                            status_code=400)
+    gid = _gid_or_none(body.get("gid"))
     if not gid:
-        return JSONResponse({"error": "gid required"}, status_code=400)
-    new_ts = await run_in_threadpool(readstate.mark_read, int(gid),
-                                     int(ts) if ts else None)
-    _put_event({"type": "read", "gid": int(gid), "ts": new_ts})
-    return JSONResponse({"gid": int(gid), "ts": new_ts})
+        return JSONResponse({"error": "gid 必须是正整数", "code": "bad_request"},
+                            status_code=400)
+    ts_raw = body.get("ts")
+    ts = None
+    if ts_raw not in (None, ""):
+        ts = _strict_int(ts_raw)
+        # SQLite 只存 64 位有符号整数：更大的时间戳会在绑定参数时抛 OverflowError
+        if ts is None or ts < 0 or ts > _MAX_INT64:
+            return JSONResponse({"error": "ts 必须是非负的 64 位整数", "code": "bad_request"},
+                                status_code=400)
+    new_ts = await run_in_threadpool(readstate.mark_read, gid, ts)
+    _put_event({"type": "read", "gid": gid, "ts": new_ts})
+    return JSONResponse({"gid": gid, "ts": new_ts})
+
+
+async def api_unread(request):
+    """GET /api/unread?gids=1,2（或单个 ?gid=1）
+
+    各群「本地未读」条数 + 当前已读水位。前端只在 bootstrap 拿一次未读、之后靠增量，
+    补抓补洞 / 别的标签页读过 / 推送丢帧都会让增量偏掉；这里给一个便宜的校准入口
+    （只 COUNT，不返回消息），还顺手把其它标签页推进过的水位同步过来。
+
+    单群查询必须归一成列表：以前直接把 ``?gid=`` 的整数丢给 ``store.unread_counts``，
+    在那边 `for gid in gids` 上抛 TypeError（HTTP 500）。
+    """
+    read = await run_in_threadpool(readstate.get_all)
+    params = request.query_params
+    raw_gids = params.get("gids")
+    if raw_gids is not None and str(raw_gids).strip():
+        gids, err = _parse_gid_list(raw_gids)
+        if gids is None:
+            return JSONResponse({"error": err, "code": "bad_request"}, status_code=400)
+    elif params.get("gid") not in (None, ""):
+        gid = _gid_or_none(params.get("gid"))
+        if not gid:
+            return JSONResponse({"error": "gid 必须是正整数", "code": "bad_request"},
+                                status_code=400)
+        gids = [gid]
+    else:
+        gids = list(read.keys())
+    if not gids:
+        return JSONResponse({"counts": {}, "read": {}},
+                            headers={"Cache-Control": "no-store"})
+    counts = await run_in_threadpool(store.unread_counts, gids, read)
+    return JSONResponse(
+        {"counts": {str(g): n for g, n in counts.items()},
+         "read": {str(g): t for g, t in read.items()}},
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 async def api_sync(request):
@@ -1361,6 +1548,61 @@ async def api_group_settings(request):
     return _gs_json(payload)
 
 
+def _persist_group_info(raw, gids) -> int:
+    """网页里保存监控群时，把已核实的群资料一并写库。
+
+    只写 gid/群名的话，重载配置后首屏只有数字、成员数 0、无头像；
+    向导（scripts/first_setup.py）一直是写完整资料的，这里保持一致。
+    """
+    try:
+        from weibo_im import db as wim_db
+    except Exception:
+        return 0
+    keep = set()
+    for g in gids or []:
+        try:
+            keep.add(int(g))
+        except (TypeError, ValueError):
+            pass
+    rows = []
+    for g in raw or []:
+        if not isinstance(g, dict):
+            continue
+        try:
+            gid = int(g.get("id") or g.get("gid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if gid not in keep:
+            continue
+        rows.append({
+            "gid": gid, "name": g.get("name") or str(gid),
+            "avatar": g.get("avatar") or "",
+            "round_avatar": g.get("round_avatar") or "",
+            "member_count": g.get("member_count") or 0,
+            "max_member": g.get("max_member") or 0,
+            "owner_id": g.get("owner_id") or 0,
+            "admins": None,
+            "summary": g.get("summary") or "",
+            "group_type": g.get("group_type") or 0,
+            "super_group_type": g.get("super_group_type") or 0,
+            "status": g.get("status") or 0,
+            "validate_type": g.get("validate_type") or 0,
+            "raw_json": json.dumps(g, ensure_ascii=False),
+        })
+    if not rows:
+        return 0
+    try:
+        n = int(wim_db.save_groups(rows) or 0)
+    except Exception as e:
+        log.debug("群资料入库失败：%s", e)
+        return 0
+    try:
+        store.invalidate_group_names()
+    except Exception:
+        pass
+    return n
+
+
 async def api_group_settings_save(request):
     """POST /api/groups/settings {gids:[...], base_revision:"..."}
 
@@ -1428,6 +1670,8 @@ async def api_group_settings_save(request):
     # 进程内 CFG / 群列表 / Pipeline / 实时连接一律不动：只有重启后新配置才生效。
     current = [int(g) for g in CFG["watched_gids"]]
     pending = list(res.get("pending") or gids)
+    # 新勾选的群：群名/头像/成员数写进本地库，重启后首屏不再只剩群号。
+    await run_in_threadpool(_persist_group_info, raw, pending)
     names = await run_in_threadpool(_gs_names)
     for g in joined:
         names[int(g["gid"])] = g["name"]
@@ -1444,17 +1688,148 @@ async def api_group_settings_save(request):
 
 
 
-def _send_info() -> dict:
+def _cred_hash(cookie: str | None = None) -> str:
+    """当前登录凭证指纹。
+
+    发送校验与真正的发送请求共用这一份快照：页面拿到的 token 就是它，
+    后端每次写操作都重新算一遍并与请求里的 sess 比对。
+    """
+    if cookie is None:
+        try:
+            cookie, _src = settings.read_cookie()
+        except Exception:
+            cookie = ""
+    return hashlib.sha256((cookie or "").encode("utf-8")).hexdigest()[:16] if cookie else ""
+
+
+def _live_cred() -> str:
+    st = LIVE.snapshot() if LIVE else {}
+    return str((st or {}).get("cred") or "")
+
+
+# 本进程第一次写操作用到的凭证指纹：此后磁盘 cookie 变了就说明配置被换过，
+# 在实时连接重新识别之前一律不允许继续发送（页面/脚本都一样）。
+_BOOT_CRED: str | None = None
+
+
+def _boot_cred(cookie: str | None = None) -> str:
+    """进程启动后的第一个凭证指纹（基线）。``cookie`` 传入本次请求的快照，避免多读一次。"""
+    global _BOOT_CRED
+    if _BOOT_CRED is None:
+        _BOOT_CRED = _cred_hash(cookie)
+    return _BOOT_CRED
+
+
+def _cred_mismatch(cookie: str | None = None) -> bool:
+    """实时连接持有的凭证是否已不等于磁盘上的当前凭证（换号 / 换 cookie）。"""
+    st = LIVE.snapshot() if LIVE else {}
+    live_uid = int((st or {}).get("own_uid") or 0)
+    live_cred = _live_cred()
+    cred = _cred_hash(cookie)
+    return bool(live_uid and cred and live_cred and live_cred != cred)
+
+
+def _cookie_snapshot() -> str:
+    """读一次 cookie。写操作里**只准读这一处**：校验和发送必须用同一份快照。"""
+    try:
+        cookie, _src = settings.read_cookie()
+    except Exception:
+        cookie = ""
+    return cookie or ""
+
+
+def _check_cred(sent, request=None, cookie: str | None = None) -> JSONResponse | None:
+    """写操作前核对页面所属凭证。
+
+    旧页面（登录 A 时打开）在配置向导把账号换成 B 之后，不能继续用 B 的
+    cookie 发消息：token 不匹配一律 409，由前端提示刷新。
+
+    ``cookie`` 传入本次请求已读取的凭证快照；不传才现场读（只给非写路径用）。
+    分成两次读会有「校验 A、实际用 B 发」的窗口。
+
+    只约束「浏览器页面」发起的请求（带 Origin）。命令行/脚本/测试没有 Origin，
+    仍受 _cred_mismatch（实时连接和磁盘 cookie 不一致）保护。
+    """
+    cur = _cred_hash(cookie)
+    if not cur:
+        return None          # 没有 cookie：交给发送逻辑报「cookie 已过期」
+    if request is not None and not (request.headers.get("origin") or ""):
+        return None
+    sent = str(sent or "").strip()
+    if not sent:
+        return JSONResponse({"error": "页面与当前登录凭证不同步，请刷新页面后再发送",
+                             "code": "identity_changed"}, status_code=409)
+    if not hmac.compare_digest(sent, cur):
+        return JSONResponse({"error": "登录账号或 Cookie 已经变更：页面已停止发送，"
+                                       "请刷新页面确认当前身份后再发",
+                             "code": "identity_changed"}, status_code=409)
+    return None
+
+
+def _not_watched(gid) -> bool:
+    """目标群是否已不在监控范围（配置变更后）。监控范围 = 归档范围，不是权限。"""
+    try:
+        return bool(gid) and not DEMO and int(gid) not in [int(g) for g in CFG["watched_gids"]]
+    except (TypeError, ValueError):
+        return False
+
+
+def _write_guard(request, gid: int = 0, cookie: str | None = None) -> JSONResponse | None:
+    """所有写操作（发送/附件/表情/撤回/表态）共用的前置校验。
+
+    ``cookie`` 为本次请求的凭证快照（见 :func:`_write_identity`）；不传才现场读。
+    """
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not CFG.get("send_enabled", True):
+        return JSONResponse({"error": "当前配置下发送功能已关闭", "code": "disabled"},
+                            status_code=403)
+    if _cred_mismatch(cookie):
+        return JSONResponse({"error": "登录账号已变更（实时连接仍是旧账号），请重启服务后再发送",
+                             "code": "identity_changed"}, status_code=409)
+    boot = _boot_cred(cookie)
+    cur = _cred_hash(cookie)
+    if boot and cur and not hmac.compare_digest(boot, cur):
+        return JSONResponse({"error": "登录账号或 Cookie 已在本进程运行期间变更："
+                                       "请刷新页面并确认当前身份后再发送",
+                             "code": "identity_changed"}, status_code=409)
+    return None
+
+
+def _write_identity(request, gid: int = 0, sess=None) -> tuple[str, JSONResponse | None]:
+    """写操作的统一身份入口：**读一次** cookie，做完所有校验，返回快照。
+
+    校验和真正的上游请求共用这一份 ``cookie``，中途换号只会得到 409，
+    不会出现「校验 A、实际用 B 发」。
+    """
+    cookie = _cookie_snapshot()
+    bad = _write_guard(request, gid, cookie)
+    if bad:
+        return "", bad
+    bad = _check_cred(sess, request, cookie)
+    if bad:
+        return "", bad
+    return cookie, None
+
+
+def _send_info(cookie: str | None = None) -> dict:
     """发送能力（前端据此显示/隐藏输入框、给出上限提示）。"""
     st = LIVE.snapshot() if LIVE else {}
+    cred = _cred_hash(cookie)
+    stale = _cred_mismatch(cookie)
     return {
         "enabled": bool(CFG.get("send_enabled", True)) and bool(CFG["watched_gids"]),
-        "own_uid": int(st.get("own_uid") or 0) if st else 0,
-        "own_name": (st.get("own_name") or "") if st else "",
+        # 身份用实时连接自己的凭证核过才算数；不一致时宁可不展示「我」，
+        # 也不要出现「显示 A、实际用 B 发」。
+        "own_uid": 0 if stale else int((st or {}).get("own_uid") or 0),
+        "own_name": "" if stale else ((st or {}).get("own_name") or ""),
+        "cred": cred,
+        "identity_stale": stale,
         "max_image": send.MAX_IMAGE,
         "max_file": send.MAX_FILE,
         "max_video": send.MAX_VIDEO,
         "max_video_secs": send.MAX_VIDEO_SECS,
+        "max_sticker": send.MAX_STICKER,
     }
 
 
@@ -1554,6 +1929,9 @@ async def api_send_text(request):
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "请求体必须是 JSON 对象", "code": "bad_body"},
+                            status_code=400)
     try:
         gid = int(body.get("gid") or 0)
     except Exception:
@@ -1561,6 +1939,10 @@ async def api_send_text(request):
     text = str(body.get("text") or "")
     if not gid:
         return JSONResponse({"error": "gid required"}, status_code=400)
+    # 身份校验与真正发送共用同一份 cookie 快照：期间再换号也不会串号。
+    cred_cookie, bad = _write_identity(request, gid, body.get("sess"))
+    if bad:
+        return bad
     # 引用回复：前端只传被引用消息的 mid，正文由服务端按平台格式拼装
     # （「原文」+ 分隔行 + @作者 发言，嵌套引用天然成立）。以库内全文为准，
     # 不信任前端可能被截断/改写的文本。
@@ -1593,13 +1975,13 @@ async def api_send_text(request):
             return JSONResponse({"error": str(e), "code": "quote_unsupported"},
                                 status_code=400)
     try:
-        raw = await run_in_threadpool(send.send_group_text, gid, text)
+        raw = await run_in_threadpool(send.send_group_text, gid, text, cred_cookie)
     except Exception as e:
         return _send_error(e)
     item, arch = _remember_sent(raw, gid)
     # 入库成功时 Pipeline 的 on_new 已经统一广播过；重复回推走 INSERT OR IGNORE，
     # 这里不再补发 _fetch_new，避免同一条消息被广播两次。
-    return JSONResponse(_sent_payload(raw, item, arch))
+    return JSONResponse(_sent_payload(raw, item, arch, not_watched=_not_watched(gid)))
 
 
 async def api_send_upload(request):
@@ -1619,6 +2001,9 @@ async def api_send_upload(request):
         gid = 0
     if not gid:
         return JSONResponse({"error": "gid required"}, status_code=400)
+    cred_cookie, bad = _write_identity(request, gid, request.query_params.get("sess"))
+    if bad:
+        return bad
     name = (request.query_params.get("name") or "file").strip()
     name = re.sub(r"""[\\/:*?"<>|
 \n]""", "_", name).strip()[:180] or "file"
@@ -1648,7 +2033,7 @@ async def api_send_upload(request):
         os.replace(tmp_path, upload_path)
         try:
             raw, meta = await run_in_threadpool(
-                send.send_group_media, gid, upload_path, kind, None, name)
+                send.send_group_media, gid, upload_path, kind, cred_cookie, name)
         finally:
             shutil.rmtree(jobdir, ignore_errors=True)
     except Exception as e:
@@ -1660,7 +2045,23 @@ async def api_send_upload(request):
 
     item, arch = _remember_sent(raw, gid)
     return JSONResponse(_sent_payload(raw, item, arch, kind=meta.get("kind"),
-                                      name=meta.get("name"), size=meta.get("size")))
+                                      name=meta.get("name"), size=meta.get("size"),
+                                      not_watched=_not_watched(gid)))
+
+
+async def _json_body(request) -> dict | None:
+    """请求体必须是 JSON 对象。
+
+    非对象（数组/字符串/null）以前会让 body.get 抛 AttributeError → 500；
+    统一在这里挡成 400，且不会触达上游。
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return None
+    return body
 
 
 async def api_send_info(request):
@@ -1699,6 +2100,9 @@ async def api_recall(request):
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "请求体必须是 JSON 对象", "code": "bad_body"},
+                            status_code=400)
     try:
         gid = int(body.get("gid") or 0)
     except Exception:
@@ -1708,19 +2112,22 @@ async def api_recall(request):
         return JSONResponse({"error": "gid required"}, status_code=400)
     if not mid.isdigit():
         return JSONResponse({"error": "消息 ID 不合法", "code": "bad_mid"}, status_code=400)
+    cookie, bad = _write_identity(request, gid, body.get("sess"))
+    if bad:
+        return bad
     # 只能撤回自己发的消息：本地有这条就核对作者（没有的群交给微博判定）
     try:
         rows = store.fetch_by_mids(gid, [mid])
     except Exception as e:
         log.debug("recall lookup mid=%s: %s", mid, e)
         rows = []
-    info = _send_info() or {}
+    info = _send_info(cookie) or {}
     own_uid = int(info.get("own_uid") or 0)
     if rows and own_uid and int(rows[0].get("sender_id") or 0) != own_uid:
         return JSONResponse({"error": "只能撤回自己发的消息", "code": "not_owner"},
                             status_code=403)
     try:
-        data = await run_in_threadpool(send.recall_group_message, gid, mid)
+        data = await run_in_threadpool(send.recall_group_message, gid, mid, cookie)
     except Exception as e:
         return _recall_error(e)
     note = ((data.get("info") or {}) if isinstance(data.get("info"), dict) else {}).get("recall_text") or ""
@@ -1757,6 +2164,9 @@ async def api_attitude(request):
         body = await request.json()
     except Exception:
         body = {}
+    if not isinstance(body, dict):
+        return JSONResponse({"error": "请求体必须是 JSON 对象", "code": "bad_body"},
+                            status_code=400)
     try:
         gid = int(body.get("gid") or 0)
     except Exception:
@@ -1773,8 +2183,12 @@ async def api_attitude(request):
         return JSONResponse({"error": "消息 ID 不合法", "code": "bad_mid"}, status_code=400)
     if not attitude:
         return JSONResponse({"error": "表态表情不能为空", "code": "bad_attitude"}, status_code=400)
+    cookie, bad = _write_identity(request, gid, body.get("sess"))
+    if bad:
+        return bad
     try:
-        data = await run_in_threadpool(send.send_group_attitude, gid, mid, attitude, typ)
+        data = await run_in_threadpool(send.send_group_attitude, gid, mid, attitude, typ,
+                                       cookie)
     except Exception as e:
         return _attitude_error(e)
     return JSONResponse({"ok": True, "gid": gid, "mid": mid,
@@ -2329,6 +2743,70 @@ def _video_cache_key(u: str) -> str:
     return hashlib.sha1(u.encode("utf-8")).hexdigest()
 
 
+def _is_live_video_url(u: str) -> bool:
+    """实况照片的视频（iPhone live photo）走 msget；普通视频走 weibocdn。"""
+    try:
+        p = urlparse(u)
+    except Exception:
+        return False
+    return (_host_match(p.hostname or "", ("upload.api.weibo.com",))
+            and p.path.rstrip("/").endswith("/mss/msget"))
+
+
+_LIVE_VIDEO_LOCK = threading.Lock()
+
+
+def _ensure_live_video(u: str, f: Path) -> bool:
+    """下载实况视频并把旋转烘进像素，落到缓存 ``f``；失败返回 False。
+
+    iPhone 的是 HEVC + tkhd 旋转矩阵（像素横着存、显示要转 90°）。Chromium 会转画面
+    但 ``video.videoWidth`` 仍报编码尺寸，前端的宽高比启发式于是又转一次 → 顺时针多转
+    90°。这里统一转正，缓存里只留无矩阵的 H.264，前端和任何浏览器都不用再猜。
+    """
+    with _LIVE_VIDEO_LOCK:
+        if f.is_file() and f.stat().st_size > 0:
+            if videofix.rotation_of(f) == 0:
+                return True
+            if videofix.normalize(f, f):          # 旧缓存（带矩阵）：就地修正
+                return True
+            return False
+        sub = f.parent
+        sub.mkdir(parents=True, exist_ok=True)
+        raw = sub / (f.stem + ".src")
+        r = None
+        try:
+            r, _ctype = _proxy_open(u, None)
+            if getattr(r, "status_code", 0) != 200:
+                return False
+            with open(raw, "wb") as fh:
+                for chunk in r.iter_content(65536):
+                    fh.write(chunk)
+        except Exception as e:
+            log.debug("live video fetch %s: %s", u[:120], e)
+            raw.unlink(missing_ok=True)
+            return False
+        finally:
+            try:
+                if r is not None:
+                    r.close()
+            except Exception:
+                pass
+        try:
+            if not raw.is_file() or raw.stat().st_size <= 0:
+                return False
+            if videofix.rotation_of(raw) == 0:
+                os.replace(raw, f)
+            elif videofix.normalize(raw, f):
+                raw.unlink(missing_ok=True)
+            else:
+                os.replace(raw, f)      # 没有 ffmpeg：保持原样，前端还有 CSS 兜底
+        except Exception as e:
+            log.debug("live video normalize %s: %s", u[:120], e)
+            raw.unlink(missing_ok=True)
+            return False
+        return f.is_file() and f.stat().st_size > 0
+
+
 async def api_video(request):
     """视频流式代理（weibo msget / 视频 CDN mp4）。
 
@@ -2366,6 +2844,14 @@ async def api_video(request):
     key = _video_cache_key(u)
     sub = VIDEO_CACHE / key[:2]
     f = sub / (key + ".mp4")
+    if _is_live_video_url(u):
+        # 实况照片：先把旋转烘进像素再出（否则 Chromium 会转一次、前端 CSS 再转一次）
+        if await run_in_threadpool(_ensure_live_video, u, f):
+            return FileResponse(f, media_type="video/mp4",
+                                headers={"Cache-Control": "max-age=86400",
+                                         "X-Video-Cache": "live",
+                                         "Accept-Ranges": "bytes"})
+        # 下载/转码失败：退回下面的流式代理，至少能播
     if f.is_file() and f.stat().st_size > 0:
         return FileResponse(f, media_type="video/mp4",
                             headers={"Cache-Control": "max-age=86400",
@@ -2585,7 +3071,9 @@ async def api_linkpreview(request):
                 stale_yt = (cached.get("kind") != "youtube"
                             and (linkpreview.is_youtube_url(u)
                                  or linkpreview.is_youtube_url(str(cached.get("url") or ""))))
-                if not stale_yt:
+                # v2 起微博预览带视频 page_info；旧缓存没有 video，按新解析器重抓一次
+                stale_wb = cached.get("kind") == "weibo" and cached.get("v", 0) < 2
+                if not stale_yt and not stale_wb:
                     return JSONResponse(cached)
         except Exception:
             pass
@@ -3118,6 +3606,515 @@ async def api_favorites_delete(request):
     return JSONResponse({"ok": True, "deleted": item.get("id")})
 
 
+# ── 表情包（media_type=15，receive → collect → send）──────────
+
+
+def _sticker_error(e: Exception):
+    if isinstance(e, stickers.NotFound):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=404)
+    if isinstance(e, stickers.TooLarge):
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=413)
+    if isinstance(e, stickers.StickerError):
+        status = 500 if isinstance(e, stickers.StoreError) else 400
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=status)
+    log.exception("sticker failed")
+    return JSONResponse({"error": f"表情操作失败：{type(e).__name__}: {e}"},
+                        status_code=500)
+
+
+def _size_pair(value) -> tuple[int, int]:
+    m = re.match(r"^\s*(\d+)\s*[*x×]\s*(\d+)\s*$", str(value or ""))
+    return (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+def _sticker_row_info(row: dict, index: int = 0) -> dict:
+    """从库内原始行提取表情 pid + 预览地址（只认 media_type=9/15）。
+
+    富化后的消息只有代理 URL，pid 在原始 ``pic_infos`` / ``url_objects`` 里。
+    返回的字段直接喂 ``STICKERS.add_remote``。
+    """
+    mtype = int(row.get("media_type") or 0)
+    sender = str(row.get("sender_name") or "")
+    if mtype == 15:
+        pics = []
+        try:
+            pics = json.loads(row.get("pic_infos") or "[]")
+        except Exception:
+            pics = []
+        pics = [p for p in pics if isinstance(p, dict)]
+        pid = thumb = bmiddle = original = ""
+        width = height = frames = 0
+        if pics:
+            p = pics[min(max(0, index), len(pics) - 1)]
+            pid = str(p.get("pid") or "").strip()
+            thumb = str(p.get("thumbnail_pic") or "")
+            bmiddle = str(p.get("bmiddle_pic") or "")
+            original = str(p.get("original_pic") or "")
+            width, height = _size_pair(p.get("thumbnail_size"))
+        if not pid:
+            # 老报文 / 精简推送没有 pic_infos 时，从 raw_json 的 pids 兜底。
+            try:
+                raw = json.loads(row.get("raw_json") or "{}")
+                info = raw.get("info") if isinstance(raw.get("info"), dict) else raw
+                pids = info.get("pids") or []
+                if pids:
+                    pid = str(pids[0] or "").strip()
+            except Exception:
+                pass
+        if not stickers._valid_pid(pid):
+            raise stickers.InvalidSticker("这个动画表情没有有效的图片 ID")
+        fmt = "GIF" if (original or thumb).lower().endswith(".gif") else "JPEG"
+        ext = ".gif" if fmt == "GIF" else ".jpg"
+        base = "https://wx1.sinaimg.cn"
+        return {
+            "pid": pid,
+            "preview_url": thumb or f"{base}/orj100/{pid}{ext}",
+            "original_url": original or f"{base}/large/{pid}{ext}",
+            "width": width, "height": height, "frames": frames,
+            "fmt": fmt,
+            "name": f"{sender} 的表情" if sender else "动画表情",
+            "sender_name": sender,
+            "source_gid": int(row.get("gid") or 0),
+            "source_mid": str(row.get("mid") or ""),
+        }
+
+    if mtype == 9:
+        pids: list[str] = []
+        try:
+            for o in json.loads(row.get("url_objects") or "[]") or []:
+                if not isinstance(o, dict):
+                    continue
+                obj = o.get("object")
+                obj = obj if isinstance(obj, dict) else {}
+                inner = obj.get("object")
+                inner = inner if isinstance(inner, dict) else {}
+                for p in (inner.get("pic_ids") or obj.get("pic_ids") or []):
+                    p = str(p or "").strip()
+                    if p:
+                        pids.append(p)
+        except Exception:
+            pids = []
+        if not pids:
+            raise stickers.InvalidSticker("这个表情包没有可用的图片 ID")
+        pid = pids[min(max(0, index), len(pids) - 1)]
+        base = "https://wx1.sinaimg.cn"
+        return {
+            "pid": pid,
+            "preview_url": f"{base}/orj100/{pid}.gif",
+            "original_url": f"{base}/large/{pid}.gif",
+            "width": 0, "height": 0, "frames": 1,
+            "fmt": "GIF",
+            "name": f"{sender} 的表情" if sender else "表情包",
+            "sender_name": sender,
+            "source_gid": int(row.get("gid") or 0),
+            "source_mid": str(row.get("mid") or ""),
+        }
+
+    raise stickers.InvalidSticker(
+        "这条消息不是表情（只有动画表情和 t.cn 表情包可以收藏）")
+
+
+def _sticker_row_lookup(gid: int, mid: str, index: int) -> dict:
+    rows = store.raw_by_mids(gid, [mid])
+    row = next((r for r in rows
+                if str(r.get("mid") or "") == mid and int(r.get("gid") or 0) == gid),
+               None)
+    if row is None:
+        raise stickers.NotFound("这条消息不在本地归档里，无法读取表情")
+    if int(row.get("msg_type") or 321) in (331, 344):
+        raise stickers.InvalidSticker("这条消息已撤回，不能收藏或复用")
+    return _sticker_row_info(row, index)
+
+
+async def api_stickers_list(request):
+    try:
+        items = await run_in_threadpool(STICKERS.list_items)
+    except Exception as e:
+        log.warning("stickers list: %s", e)
+        return JSONResponse({"error": "读取表情包失败", "code": "store_error"},
+                            status_code=500)
+    return JSONResponse({"items": items})
+
+
+# ── 官方自定义表情收藏（与 App 账号级同步）────────────────────
+
+
+def _official_error(e: Exception) -> JSONResponse:
+    if isinstance(e, official_stickers.OfficialError):
+        status = int(getattr(e, "status", 400) or 400)
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=status)
+    log.exception("official sticker failed")
+    return JSONResponse({"error": f"官方收藏操作失败：{type(e).__name__}: {e}"},
+                        status_code=500)
+
+
+def _official_demo() -> JSONResponse:
+    return JSONResponse({"error": "演示模式不访问外部网络", "code": "demo"},
+                        status_code=403)
+
+
+def _official_write_guard(request):
+    """官方收藏写接口的统一入口：会话必须存在，且页面必须带上列表所属账号。
+
+    返回 ``(session, expect_uid, error_response)``。升级前打开的旧页面没有 uid，
+    一律 409 要求重新加载 —— 否则它会按「当前会话」把写操作发到新账号上。
+    """
+    session = OFFICIAL_SESSION.load()
+    if not session:
+        return None, "", _official_error(official_stickers.SessionMissing(
+            "还没有配置官方收藏会话：把微博 App 的 gsid/s/uid 写入 "
+            "data/official_session.json 后重启"))
+    expect = request.query_params.get("expect_uid")
+    try:
+        official_stickers.check_session_uid(session, expect, required=True)
+    except official_stickers.OfficialError as e:
+        return None, "", _official_error(e)
+    return session, str(expect or "").strip(), None
+
+
+async def api_official_stickers_list(request):
+    """本地缓存的官方收藏；没有会话时返回空列表 + configured=false。
+
+    列表、隐藏数量和账号信息来自**同一次**会话读取（``snapshot``），
+    避免「列表是 A 账号的、configured 是 B 账号的」这种自相矛盾的结果。
+    """
+    try:
+        payload = await run_in_threadpool(OFFICIAL_CLIENT.snapshot)
+    except official_stickers.OfficialError as e:
+        return _official_error(e)
+    except Exception as e:
+        log.warning("official stickers list: %s", e)
+        return JSONResponse({"error": "读取官方收藏失败", "code": "official_store_error"},
+                            status_code=500)
+    return JSONResponse(payload)
+
+
+async def api_official_session(request):
+    """保存移动端会话（gsid/s/uid）；只写本地，不回显凭证。"""
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if DEMO:
+        return _official_demo()
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        OFFICIAL_SESSION.save(
+            uid=str(body.get("uid") or ""),
+            gsid=str(body.get("gsid") or ""),
+            s=str(body.get("s") or ""),
+            ua=str(body.get("ua") or ""))
+    except official_stickers.OfficialError as e:
+        return _official_error(e)
+    except Exception as e:
+        return _official_error(e)
+    payload = {"ok": True}
+    payload.update(OFFICIAL_SESSION.public())
+    return JSONResponse(payload)
+
+
+async def api_official_refresh(request):
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if DEMO:
+        return _official_demo()
+    _session, expect, err = _official_write_guard(request)
+    if err is not None:
+        return err
+    try:
+        res = await run_in_threadpool(OFFICIAL_CLIENT.refresh, expect)
+        snap = await run_in_threadpool(OFFICIAL_CLIENT.snapshot)
+    except Exception as e:
+        return _official_error(e)
+    payload = {"ok": True, "items": res.get("items") or [],
+               # 刷新是「用一项换列表」：把探针告诉前端，便于提示被加回的风险
+               "probe": res.get("probe")}
+    payload.update(snap)
+    return JSONResponse(payload)
+
+
+async def api_official_add(request):
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if DEMO:
+        return _official_demo()
+    _session, expect, err = _official_write_guard(request)
+    if err is not None:
+        return err
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        item = await run_in_threadpool(
+            OFFICIAL_CLIENT.add, str(body.get("pid") or "").strip(), None, expect)
+    except Exception as e:
+        return _official_error(e)
+    return JSONResponse({"ok": True, "item": item})
+
+
+async def api_official_upload(request):
+    """上传本机图片/GIF 到官方收藏：先走 picupload 换 pid，再 act=1 加入。
+
+    顺序很重要：先把官方收藏会话校验并固定下来，再读请求体、再传图床。
+    否则会话没配好时，图片已经被传到微博图床，用户只看到「失败」。
+    """
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if DEMO:
+        return _official_demo()
+    session, expect, err = _official_write_guard(request)
+    if err is not None:
+        # 会话缺失 / 页面缺少或对不上账号：连图床都不要传
+        return err
+    # 图床上传也只用一份 cookie 快照：上传途中换号不会把图片传到另一个账号
+    cookie = _cookie_snapshot()
+    buf = bytearray()
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > STICKER_MAX_BYTES:
+                return JSONResponse(
+                    {"error": f"表情不能超过 {STICKER_MAX_BYTES // (1024 * 1024)}MB",
+                     "code": "too_large"}, status_code=413)
+        if not buf:
+            return JSONResponse({"error": "空文件，没有可上传的内容",
+                                 "code": "invalid_item"}, status_code=400)
+        try:
+            CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return _official_error(official_stickers.StoreError(
+                f"缓存目录不可写：{e}"))
+        fd, tmp = tempfile.mkstemp(prefix="wcd-official-", suffix=".bin",
+                                   dir=str(CACHE_DIR))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(bytes(buf))
+            try:
+                up = await run_in_threadpool(send.upload_sticker_pid, tmp, cookie)
+            except Exception as e:
+                if isinstance(e, (send.SendError, send.CookieExpiredError,
+                                  send.UnsupportedFile)):
+                    return _send_error(e)
+                raise
+            # 图片已经在图床上了：后面失败必须告诉用户「已经上传」，不能只说失败
+            try:
+                item = await run_in_threadpool(OFFICIAL_CLIENT.add, up["pid"], session,
+                                               expect)
+            except Exception as e:
+                if isinstance(e, official_stickers.OfficialError):
+                    status = int(getattr(e, "status", 400) or 400)
+                    return JSONResponse(
+                        {"error": str(e), "code": e.code,
+                         "uploaded": True, "pid": up.get("pid", "")},
+                        status_code=status)
+                raise
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    except Exception as e:
+        return _official_error(e)
+    return JSONResponse({"ok": True, "item": item})
+
+
+async def api_official_delete(request):
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if DEMO:
+        return _official_demo()
+    _session, expect, err = _official_write_guard(request)
+    if err is not None:
+        return err
+    try:
+        await run_in_threadpool(
+            OFFICIAL_CLIENT.delete, request.path_params.get("pid"), expect)
+    except Exception as e:
+        return _official_error(e)
+    return JSONResponse({"ok": True, "deleted": request.path_params.get("pid")})
+
+
+async def api_stickers_upload(request):
+    """添加本机图片/GIF 到表情包（裸字节；首次发送时再上传换 pid）。"""
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    name = (request.query_params.get("name") or "表情").strip()
+    buf = bytearray()
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            buf.extend(chunk)
+            if len(buf) > STICKER_MAX_BYTES:
+                raise stickers.TooLarge(
+                    f"表情不能超过 {STICKER_MAX_BYTES // (1024 * 1024)}MB")
+        item, dup = await run_in_threadpool(
+            STICKERS.add_bytes, bytes(buf), name, "upload")
+    except Exception as e:
+        return _sticker_error(e)
+    return JSONResponse({"ok": True, "item": item, "duplicate": bool(dup)})
+
+
+async def api_stickers_from_message(request):
+    """从当前显示的表情消息收藏：只传 gid/mid/index，服务端回库取 pid。"""
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    mid = str(body.get("mid") or "").strip()
+    if not mid or len(mid) > 80:
+        return JSONResponse({"error": "mid required"}, status_code=400)
+    gid = _favorite_message_gid(body.get("gid"))
+    if not gid:
+        return JSONResponse({"error": "gid required", "code": "gid_required"},
+                            status_code=400)
+    if gid not in CFG["watched_gids"]:
+        return JSONResponse({"error": "这个群不在本地监控列表，不能收藏",
+                             "code": "gid_not_watched"}, status_code=403)
+    try:
+        idx = int(body.get("index") or 0)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "index 无效"}, status_code=400)
+    if idx < 0:
+        return JSONResponse({"error": "index 无效"}, status_code=400)
+    try:
+        info = await run_in_threadpool(_sticker_row_lookup, gid, mid, idx)
+        item, dup = await run_in_threadpool(
+            STICKERS.add_remote, **info)
+    except Exception as e:
+        return _sticker_error(e)
+    return JSONResponse({"ok": True, "item": item, "duplicate": bool(dup)})
+
+
+async def api_stickers_delete(request):
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        item = await run_in_threadpool(
+            STICKERS.delete, request.path_params.get("sid"))
+    except Exception as e:
+        return _sticker_error(e)
+    return JSONResponse({"ok": True, "deleted": item.get("id")})
+
+
+async def _sticker_raw(request):
+    try:
+        item, path = await run_in_threadpool(
+            STICKERS.resolve, request.path_params.get("sid"))
+    except stickers.NotFound:
+        return Response(status_code=404)
+    except stickers.StickerError as e:
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=500)
+    if not path:
+        return Response(status_code=404)
+    return FileResponse(
+        path, media_type=stickers.mime_for(item),
+        headers={"X-Content-Type-Options": "nosniff",
+                 "Cache-Control": "no-store", "Pragma": "no-cache"})
+
+
+async def api_send_sticker(request):
+    """发送表情包：sid（表情库条目）或 mid+source_gid（直接复用别人的表情）。"""
+    if not _send_origin_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    if not CFG.get("send_enabled", True):
+        return JSONResponse({"error": "当前配置下发送功能已关闭", "code": "disabled"},
+                            status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        gid = int(body.get("gid") or 0)
+    except (TypeError, ValueError):
+        gid = 0
+    if not gid:
+        return JSONResponse({"error": "gid required"}, status_code=400)
+
+    cred_cookie, bad = _write_identity(request, gid, body.get("sess"))
+    if bad:
+        return bad
+
+    sid = str(body.get("sid") or "").strip()
+    mid = str(body.get("mid") or "").strip()
+    pid_in = str(body.get("pid") or "").strip()
+    try:
+        index = int(body.get("index") or 0)
+    except (TypeError, ValueError):
+        index = 0
+    if index < 0:
+        index = 0
+    try:
+        src_gid = int(body.get("source_gid") or 0)
+    except (TypeError, ValueError):
+        src_gid = 0
+
+    pid = ""
+    sticker = None
+    try:
+        if sid:
+            sticker, path = await run_in_threadpool(STICKERS.resolve, sid)
+            pid = str(sticker.get("pid") or "")
+            if not pid:
+                if not path:
+                    return JSONResponse({"error": "这个表情还没有可发送的图片",
+                                         "code": "sticker_empty"}, status_code=400)
+                if DEMO:
+                    return JSONResponse({"error": "演示模式不访问外部网络；不能上传表情",
+                                         "code": "demo"}, status_code=403)
+                up = await run_in_threadpool(send.upload_sticker_pid, str(path), cred_cookie)
+                sticker, _dup = await run_in_threadpool(
+                    STICKERS.set_remote, sid,
+                    pid=up["pid"], preview_url=up.get("thumbnail") or "",
+                    original_url=up.get("original") or "",
+                    width=up.get("width") or 0, height=up.get("height") or 0,
+                    frames=up.get("frames") or 0)
+                pid = str(up.get("pid") or "")
+        elif mid:
+            if not src_gid:
+                return JSONResponse({"error": "source_gid required",
+                                     "code": "gid_required"}, status_code=400)
+            info = await run_in_threadpool(_sticker_row_lookup, src_gid, mid, index)
+            pid = str(info.get("pid") or "")
+            sticker = {k: info.get(k) for k in ("pid", "name", "sender_name")}
+        elif pid_in:
+            # 官方收藏里的表情只有 pid：直接按 pid 发送，不下载、不入本地库。
+            if not stickers._valid_pid(pid_in):
+                return JSONResponse({"error": "这个表情没有有效的图片 ID",
+                                     "code": "sticker_empty"}, status_code=400)
+            pid = pid_in
+            sticker = {"pid": pid, "name": "官方表情", "sender_name": ""}
+        else:
+            return JSONResponse({"error": "sid / mid / pid required"}, status_code=400)
+
+        if not pid:
+            return JSONResponse({"error": "这个表情没有可发送的图片 ID",
+                                 "code": "sticker_empty"}, status_code=400)
+        raw = await run_in_threadpool(send.send_group_sticker, gid, pid, cred_cookie)
+    except stickers.StickerError as e:
+        return _sticker_error(e)
+    except Exception as e:
+        return _send_error(e)
+
+    item, arch = _remember_sent(raw, gid)
+    return JSONResponse(_sent_payload(raw, item, arch, sticker=sticker,
+                                      not_watched=_not_watched(gid)))
+
+
 # ── WebSocket ────────────────────────────────────────────────
 
 
@@ -3137,6 +4134,7 @@ async def ws_endpoint(ws: WebSocket):
             "type": "hello",
             "status": LIVE.snapshot() if LIVE else None,
             "server_time": int(time.time() * 1000),
+            "instance": INSTANCE_ID,
         }, ensure_ascii=False))
         while True:
             msg = await ws.receive_text()
@@ -3170,6 +4168,7 @@ routes = [
     Route("/api/profile", api_profile),
     Route("/api/senders", api_senders),
     Route("/api/read", api_read, methods=["POST"]),
+    Route("/api/unread", api_unread),
     Route("/api/sync", api_sync, methods=["POST"]),
     Route("/api/groups/settings", api_group_settings, methods=["GET"]),
     Route("/api/groups/settings", api_group_settings_save, methods=["POST"]),
@@ -3191,6 +4190,8 @@ routes = [
     Route("/api/rtvideo", api_rtvideo),
     Route("/api/bymids", api_bymids),
     Route("/api/ws_kick", api_ws_kick, methods=["POST"]),
+    # 后台控制器的正常退出通道（只有后台模式带 token，否则 404）
+    Route("/api/internal/shutdown", api_internal_shutdown, methods=["POST"]),
     Route("/api/quote_resolve", api_quote_resolve, methods=["POST"]),
     Route("/api/emotions", api_emotions),
     Route("/api/favorites", api_favorites_list),
@@ -3198,6 +4199,18 @@ routes = [
     Route("/api/favorites/from-message", api_favorites_from_message, methods=["POST"]),
     Route("/api/favorites/{fid}/raw", _favorite_raw),
     Route("/api/favorites/{fid}", api_favorites_delete, methods=["DELETE"]),
+    Route("/api/stickers", api_stickers_list),
+    Route("/api/stickers/upload", api_stickers_upload, methods=["POST"]),
+    Route("/api/stickers/from-message", api_stickers_from_message, methods=["POST"]),
+    Route("/api/stickers/{sid}/raw", _sticker_raw),
+    Route("/api/stickers/{sid}", api_stickers_delete, methods=["DELETE"]),
+    Route("/api/official-stickers", api_official_stickers_list),
+    Route("/api/official-stickers/session", api_official_session, methods=["POST"]),
+    Route("/api/official-stickers/refresh", api_official_refresh, methods=["POST"]),
+    Route("/api/official-stickers/add", api_official_add, methods=["POST"]),
+    Route("/api/official-stickers/upload", api_official_upload, methods=["POST"]),
+    Route("/api/official-stickers/{pid}", api_official_delete, methods=["DELETE"]),
+    Route("/api/send/sticker", api_send_sticker, methods=["POST"]),
     Route("/api/explain", api_explain, methods=["POST"]),
     Route("/api/media", api_media_by_fid),
     Route("/api/files/open", api_files_open, methods=["POST"]),
@@ -3368,6 +4381,9 @@ def main():
 
     config = uvicorn.Config(app, host=host, port=port, log_level="info")
     server = uvicorn.Server(config)
+    # 后台控制器的正常退出通道要用到它（/api/internal/shutdown 置 should_exit）
+    global _UVICORN_SERVER
+    _UVICORN_SERVER = server
     browser_thread = None
     if CFG.get("open_browser", True):
         browser_thread = _open_browser_when_started(server, url)

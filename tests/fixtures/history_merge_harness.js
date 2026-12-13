@@ -44,6 +44,7 @@
 
   // ── 假后端 ───────────────────────────────────────────────
   var FIX = { items: [], bootstrap: null };
+  var READS = [];                 // /api/read 调用记录（断言「滚动会推进已读水位」）
   function jsonResp(obj) {
     var copy = obj == null ? obj : JSON.parse(JSON.stringify(obj));
     return { ok: true, status: 200, json: function () { return Promise.resolve(copy); } };
@@ -60,6 +61,12 @@
       }
       if (u.indexOf("/api/messages") === 0) return Promise.resolve(jsonResp({ items: FIX.items }));
       if (u.indexOf("/api/newer") === 0) return Promise.resolve(jsonResp({ items: [] }));
+      if (u.indexOf("/api/read") === 0) {
+        var body = {};
+        try { body = JSON.parse((opts || {}).body || "{}"); } catch (e) {}
+        READS.push(body);
+        return Promise.resolve(jsonResp({ gid: Number(body.gid) || 0, ts: Number(body.ts) || 0 }));
+      }
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
         return Promise.resolve(jsonResp({ items: [], dir: "", exists: false, configured: false }));
@@ -105,6 +112,18 @@
     // 阅读位置=最新：首屏贴底落位，不触发「跳到第一条未读」的 1.4s 锚定循环
     // （那套循环会把目标消息钉在固定视口位置，测试里要的可控视口会被它抢走）
     localStorage.setItem("wcd.posmode", "latest");
+    if (SC === "readOnScroll") {
+      // 落点=第一条未读（线居中）：进来停在历史里、不会一进来就贴底把未读读光，
+      // 这样才测得出「在历史里往下翻」有没有推进水位
+      localStorage.setItem("wcd.posmode", "unread");
+      localStorage.setItem("wcd.gid", String(G1));
+    }
+    if (SC === "pillMatchesBadge") {
+      // 合并视图 + 阅读位置=最新（会 arm 一枚「本次 N 条新消息」导航胶囊）
+      localStorage.setItem("wcd.gid", "merge");
+      localStorage.setItem("wcd.mergegids", "[" + G1 + "," + G2 + "]");
+      localStorage.setItem("wcd.posmode", "latest");
+    }
     if (SC === "mergeRemind") {
       // 合并视图 + 打开桌面通知；阅读位置回到默认（浮标按「未读条数」显隐）
       localStorage.setItem("wcd.gid", "merge");
@@ -386,6 +405,36 @@
   // 5. 合并视图提醒：A 群刚到的消息要插在 B 群最新消息之前（不是尾部追加），
   //    但它是真·新消息 —— 关自动跟读 + 没进视口要进浮标，浏览器在后台要弹桌面通知。
   //    「插到哪里」与「要不要提醒」必须分开：插入位置不能当来源判据。
+  // 7. 胶囊数字 = 侧栏角标（同一个本地未读总数），哪怕未读大都没加载进窗口
+  def("pillMatchesBadge", async function () {
+    var items = [], s;
+    for (s = 0; s <= 19; s++) items.push(mkMsg(s, "第 " + s + " 条消息，撑一点高度。"));
+    FIX.items = items;
+    // 官方/水位口径都是本地：水位设在这批消息之前 → 它们都算未读；
+    // 角标来自 bootstrap 的 unread（整群 COUNT，跟窗口装了多少条无关）
+    var b = groupsFix();
+    // 水位设在这批消息之后：窗口内没有未读（不会被登录后的自动标记已读改掉），
+    // 角标只能来自 bootstrap 的 unread —— 正好验证「胶囊 = 角标」
+    b.read = { 111: BASE + 99999, 222: BASE + 99999 };
+    b.groups[0].unread = 5;
+    b.groups[1].unread = 23;
+    FIX.bootstrap = b;
+    await booted();
+    await uiSettled();
+    var pn = document.getElementById("new-pill-n");
+    var pill = document.getElementById("new-pill");
+    var merged = document.querySelector(".merged-item .g-badge");
+    var groupBadges = [].slice.call(document.querySelectorAll(".group-item:not(.merged-item) .g-badge"))
+                        .map(function (n) { return n.textContent; });
+    var out = {
+      pill: pn ? pn.textContent : null,
+      pillHidden: pill ? pill.classList.contains("hidden") : null,
+      mergedBadge: merged ? merged.textContent : null,
+      groupBadges: groupBadges,
+    };
+    return out;
+  });
+
   def("mergeRemind", async function () {
     var aItems = [], bItems = [], s;
     for (s = 0; s <= 19; s++) aItems.push(mkMsg(s, "A 群第 " + s + " 条消息，撑一点高度。"));
@@ -443,6 +492,78 @@
     out.countAfter = listNode().querySelectorAll(".msg").length;
     out.empty = !!emptyState();
     return out;
+  });
+
+  // 6. 单群「上次看到这里」：已读水位处画临时分割线，文案居中，不参与消息流高度
+  // 8. 边界正好是「当天第一条」：线不能被日期分隔条穿过/压住（日期条当天花板）
+  def("seenMarkDay", async function () {
+    var items = [], s;
+    for (s = 0; s < 40; s++) items.push(mkMsg(-86400 + s, "昨天第 " + s + " 条消息，撑一点高度。"));
+    for (s = 0; s < 40; s++) items.push(mkMsg(s, "今天第 " + s + " 条消息，撑一点高度。"));
+    FIX.items = items;
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE - 1000, 222: 0 };   // 水位落在今天第一条之前
+    FIX.bootstrap.groups[0].unread = 40;
+    await booted();
+    await wait(800);
+    var mark = listNode().querySelector(".seen-mark");
+    var lr = listNode().getBoundingClientRect();
+    var seps = [].slice.call(listNode().querySelectorAll(".day-sep")).map(function (n) {
+      var r = n.getBoundingClientRect();
+      return { top: Math.round((r.top - lr.top) * 10) / 10, bottom: Math.round((r.bottom - lr.top) * 10) / 10 };
+    });
+    return { exists: !!mark, markTop: mark ? parseFloat(mark.style.top) : null, seps: seps };
+  });
+
+  // 9. 停在历史里往下翻，也要推进已读水位（否则「以下是新消息」的线不跟着走，
+  //    关掉重开又回到原处）。这里只模拟一次滚轮 + 300px 下滚，断言发出 /api/read 且 ts 前进。
+  def("readOnScroll", async function () {
+    FIX.items = buildMsgs(0, 59);
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 10000, 222: 0 };
+    FIX.bootstrap.groups[0].unread = 49;
+    READS.length = 0;
+    await booted();
+    await uiSettled();
+    var sc = scNode();
+    var before = Number((st().read || {})[111]) || 0;
+    var readsBefore = READS.length;
+    sc.dispatchEvent(new WheelEvent("wheel", { deltaY: 320, bubbles: true }));
+    sc.scrollTop = sc.scrollTop + 320;
+    await wait(1400);                       // 700ms 防抖 + 一次提交
+    return {
+      before: before,
+      readsBefore: readsBefore,
+      reads: READS.slice(readsBefore),
+      after: Number((st().read || {})[111]) || 0,
+      scrollTop: sc.scrollTop,
+      line: window.__wcd.lineDbg ? window.__wcd.lineDbg() : null,
+      mode: st().mode,
+    };
+  });
+
+  def("seenMarkSingle", async function () {
+    FIX.items = buildMsgs(0, 59);
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 30000, 222: 0 };
+    FIX.bootstrap.groups[0].unread = 29;
+    await booted();
+    await wait(700);
+    var mark = listNode().querySelector(".seen-mark");
+    var boundary = FIX.items[31];                  // 31s，水位 30s 后的第一条
+    var bn = listNode().querySelector('.msg[data-mid="' + boundary.mid + '"]');
+    var lr = listNode().getBoundingClientRect();
+    var br = bn ? bn.getBoundingClientRect() : null;
+    var cs = mark ? getComputedStyle(mark) : null;
+    return {
+      exists: !!mark,
+      text: mark ? mark.textContent.trim() : null,
+      position: cs ? cs.position : null,
+      markTop: mark ? parseFloat(mark.style.top) : null,
+      boundaryTop: br ? Math.round((br.top - lr.top) * 10) / 10 : null,
+      boundaryMid: boundary.mid,
+      msgCount: listNode().querySelectorAll(".msg").length,
+    };
   });
 
   // ── 运行 ─────────────────────────────────────────────────

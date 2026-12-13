@@ -194,7 +194,7 @@ class UpgradeSuccessTest(unittest.TestCase):
         tree = sorted(mr.REQUIRED)
         with mock.patch.object(mr, "_git", _fake_git(tree)), \
                 mock.patch.object(mr, "OUT_DIR", Path(self.tmp.name)):
-            zip_path = mr.build("HEAD", "0.3.0")
+            zip_path = mr.build("HEAD", "0.3.0", verify=False)
         out = Path(self.tmp.name) / "unzipped"
         with zipfile.ZipFile(zip_path) as z:
             z.extractall(out)

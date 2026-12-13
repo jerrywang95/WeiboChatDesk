@@ -176,11 +176,13 @@ def _weibo_ajax(bid: str, headers: dict) -> dict:
                 large = "https://wx1.sinaimg.cn/large/%s.jpg" % pid
             if thumb or large:
                 pics.append({"thumb": thumb or large, "large": large or thumb})
+    from .store import weibo_page_video      # 懒导入：避免循环依赖
     return {
-        "ok": True, "kind": "weibo",
+        "ok": True, "kind": "weibo", "v": 2,
         "author": str(user.get("screen_name") or ""),
         "text": _clean_html(raw),
         "pics": pics,
+        "video": weibo_page_video(d.get("page_info")),
         "created": str(d.get("created_at") or ""),
         "truncated": 'class="expand"' in raw or bool(d.get("isLongText")) and "..." in raw,
     }

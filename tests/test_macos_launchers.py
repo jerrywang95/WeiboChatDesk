@@ -144,7 +144,7 @@ class MacReleaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(mr, "OUT_DIR", Path(tmp)), \
                 mock.patch.object(mr, "_git", _fake_git(sorted(mr.REQUIRED), contents)):
-            with zipfile.ZipFile(mr.build()) as archive:
+            with zipfile.ZipFile(mr.build(verify=False)) as archive:
                 for name in names:
                     entry = mr.ZIP_ROOT + "/" + name
                     self.assertEqual(archive.read(entry), contents[name])

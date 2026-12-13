@@ -81,8 +81,7 @@ def _clip(s, n: int) -> str:
 
 def _context_block(payload: dict) -> str:
     ctx = payload.get("context") if isinstance(payload.get("context"), list) else []
-    lines = []
-    total = 0
+    entries: list[tuple[bool, str]] = []
     for m in ctx[:48]:
         if not isinstance(m, dict):
             continue
@@ -93,13 +92,18 @@ def _context_block(payload: dict) -> str:
         sender = _clip(m.get("sender") or "?", 24)
         group = _clip(m.get("group"), 20)
         prefix = f"[{group}] " if group else ""
-        line = f"{mark}{prefix}{sender}：{text}"
-        total += len(line)
-        if total > 11000:            # 上下文总量硬上限，超了从最新往回保留
-            lines = []
-            total = len(line)
-        lines.append(line)
-    return "【群聊上下文】（◆ 为需要解读的消息，按时间先后排列）\n" + "\n".join(lines)
+        entries.append((bool(m.get("mark")), f"{mark}{prefix}{sender}：{text}"))
+    # 超长时从「最早的普通消息」开始丢，但 ◆ 标记的目标消息和最新消息必须保留。
+    # 旧实现一旦超限就 lines=[] 全部清空，长上下文里目标消息直接消失。
+    total = sum(len(line) + 1 for _mk, line in entries)
+    limit = 11000
+    kept: list[str] = []
+    for mk, line in entries:
+        if total > limit and not mk:
+            total -= len(line) + 1
+            continue
+        kept.append(line)
+    return "【群聊上下文】（◆ 为需要解读的消息，按时间先后排列）\n" + "\n".join(kept)
 
 
 def _first_question(payload: dict) -> str:
@@ -120,13 +124,15 @@ def build_messages(payload: dict, search_block: str = "") -> list[dict]:
     search_block：联网检索到的参考资料块（可选），拼进首条用户消息。
     """
     msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
-    turns = payload.get("turns") if isinstance(payload.get("turns"), list) else []
+    turns = payload.get("turns")
+    turns = turns if isinstance(turns, list) else []
     cmark = _context_block(payload)
     first = True
     sent = 0
-    for t in turns[:10]:
-        if not isinstance(t, dict):
-            continue
+    turns = [t for t in turns if isinstance(t, dict)]
+    # 取「最近」十轮：旧实现 turns[:10] 在超过 10 轮后把最新一轮（也就是这次
+    # 真正要问的问题）丢掉，第 11 问根本没有送进模型。
+    for t in turns[-10:]:
         q = _clip(t.get("q"), 1500)
         if not q and not first:
             continue

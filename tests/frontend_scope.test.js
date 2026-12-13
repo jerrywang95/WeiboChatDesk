@@ -94,6 +94,8 @@ function makeCtx(opts) {
       current: 111, mode: "live", merge: false, items: [], mids: new Set(),
       read: {}, sendingRead: false, userAwayBottom: false,
     }, opts.S || {}),
+    // 未读校准的「本地变更版本」（app.js 里的 const unreadRev）：每个 ctx 独立一份
+    unreadRev: new Map(),
     viewGen: 0,                       // 与 app.js 的视图代次同义（迟到响应据此丢弃）
     jumpEpoch: 0,
     pillPending: new Set(),           // 待看新消息（readPositionsByGid 要跳过它们）
@@ -108,10 +110,20 @@ function makeCtx(opts) {
     updateLoadTop: () => {},
     updateLoadBottom: () => {},
     appendItems: (items) => base.appended.push.apply(base.appended, items),
+    mergeLiveItems: (items) => {
+      const list = (items || []).filter(Boolean);
+      base.S.items = (base.S.items || []).concat(list);
+      base.appended.push.apply(base.appended, list);
+    },
+    cmpTsId: (a, b) => ((a && a.ts ? a.ts : 0) - (b && b.ts ? b.ts : 0))
+      || (String(a && a.mid) < String(b && b.mid) ? -1 : 1),
     renderAll: () => { base.rendered = (base.rendered || 0) + 1; },
     nearBottom: () => false,
     pillNode: (mid) => base.nodes[String(mid)] || null,
     setBadge: (gid, n) => base.badges.push([gid, n]),
+    syncPill: () => {},                // 胶囊数字走角标（这些用例不关心显示）
+    scheduleUnreadSync: () => {},      // 未读校准走接口，这些用例不联网
+    isUnreadMsg: () => true,           // 默认按未读处理；需要精确判定的用例自己注入
     autoFollowOn: () => false, bootPin: false, pinUntil: 1,
     msgOfNode: (node) => (base.S.items || []).find((m) => String(m.mid) === String(node && node.dataset.mid)) || null,
     windowResyncing: false,
@@ -133,6 +145,8 @@ function makeCtx(opts) {
     },
   };
   const ctx = vm.createContext(base);
+  // unreadBump / unreadRevOf 是角标版本管理的小工具，几乎所有角标用例都会用到
+  ["unreadBump", "unreadRevOf"].forEach((n) => vm.runInContext(extract(n), ctx));
   (opts.fns || []).forEach((n) => vm.runInContext(extract(n), ctx));
   return base;
 }
@@ -153,7 +167,10 @@ function makeComposerCtx(opts) {
       merge: false, mergeGids: [111, 222], current: 111, mode: "live",
       loading: false, items: [], mids: new Set(), groupCache: {}, send: { enabled: true },
     }, opts.S || {}),
-    CP: { enabled: true, gid: 0, busy: false, pumping: false, queue: [], quote: null },
+    CP: { enabled: true, gid: 0, busy: false, pumping: false, queue: [], quote: null,
+          drafts: {}, cred: "cred-A", lastTarget: 0, lastCred: "cred-A",
+          skipSaveOnce: false, identityPending: false,
+          unconfirmed: null, confirmResend: false, batch: [] },
     viewGen: opts.viewGen == null ? 1 : opts.viewGen,
     readGen: opts.readGen == null ? 0 : opts.readGen,
     sc: { scrollTop: 0, scrollHeight: 1000, clientHeight: 600,
@@ -188,6 +205,13 @@ function makeComposerCtx(opts) {
     cpPump: () => { base.pumpCalls += 1; },
     cpUploadOne: (job) => new Promise((resolve, reject) => base.uploads.push({ job, resolve, reject })),
     cpReturnLive: (gid) => base.returnLive.push([Number(gid) || 0]),
+    // 新增的跨函数依赖：草稿隔离、分享模式可见性、批次结果汇总
+    cpVisible: () => opts.visible !== false,
+    // 发送闸门：默认放行；要测真实逻辑时把它列进 fns（会把桩覆盖掉）
+    cpCanSendNow: () => opts.canSend !== false,
+    cpDraftSaveTo: (gid) => { if (opts.drafts) opts.drafts[String(gid)] = base.els["cp-text"] && base.els["cp-text"].value; },
+    cpDraftSync: () => {},
+    cpBatchReport: () => {},
     selectGroup: (gid, o) => { base.selectCalls.push([Number(gid), o || {}]); },
     selectMerge: (o) => { base.mergeCalls.push(o || {}); },
     console,
@@ -722,6 +746,26 @@ test("cpReceive：发起视图已过期时数据仍上屏但不自动贴底", ()
   assert.strictEqual(c.scrollCalls, 0);
 });
 
+test("附件最终发送超时：提示核对，不报确定失败、不重发", async () => {
+  const c = makeComposerCtx({ fns: ["cpUploadOne", "cpPump"] });
+  let calls = 0;
+  c.XMLHttpRequest = class {
+    constructor() { this.upload = {}; }
+    open() {}
+    send() {
+      calls++;
+      this.status = 502;
+      this.responseText = JSON.stringify({ code: "send_unconfirmed", error: "请核对聊天记录" });
+      this.onload();
+    }
+  };
+  c.CP.queue.push({ gid: 111, file: { name: "A.txt" }, kind: "file" });
+  await c.cpPump();
+  assert.strictEqual(calls, 1);
+  assert.ok(c.toasts.some(t => t.includes("A.txt") && t.includes("核对聊天记录")));
+  assert.ok(!c.toasts.some(t => t.includes("发送失败")));
+});
+
 test("cpPump：附件失败不转向别群，后续仍发原目标", async () => {
   const c = makeComposerCtx({ fns: ["cpKindOf", "cpTargetGid", "cpViewSnap", "cpQueueFiles", "cpPump", "cpViewSame"] });
   c.cpQueueFiles([{ name: "A.txt", size: 10 }, { name: "B.txt", size: 10 }], "file");
@@ -791,14 +835,20 @@ test("loadOlder：同群正常追加", async () => {
   assert.strictEqual(c.S.items.length, 2);
 });
 
-test("readPositionsByGid：停在底部也不把浮标里的新消息算已读", async () => {
+test("readPositionsByGid：只有下边框完整进过视口的消息才算已读", async () => {
   const c = makeCtx({ fns: ["readPositionsByGid"] });
-  const a = item(111, 100), b = item(111, 200);   // b 是"视口下方"的新消息
-  c.S.items = [a, b];
-  c.nearBottom = () => true;                     // 旧逻辑会直接 forEach 全算已读
-  c.pillPending.add(String(b.mid));
+  const a = item(111, 100), b = item(111, 200), d = item(111, 300);
+  c.S.items = [a, b, d];
+  c.nearBottom = () => true;                     // 底部特判已经去掉，这里故意打开证明不影响
+  // a 完整露出；b 只在底部露出上半截（bottom 超出视口 600）；d 有 700px 高、比一屏还高
+  const rects = new Map([
+    [a.mid, { top: 100, bottom: 220 }],
+    [b.mid, { top: 240, bottom: 720 }],
+    [d.mid, { top: -200, bottom: 640 }],
+  ]);
+  c.pillNode = (mid) => ({ getBoundingClientRect: () => rects.get(String(mid)) });
   const pos = c.readPositionsByGid();
-  assert.strictEqual(pos.get(111), a.ts, "待看的新消息不能推进已读水位");
+  assert.strictEqual(pos.get(111), a.ts, "只有完整露出的那条能推进水位（b、d 都还被切着）");
 });
 
 test("doMarkRead：已读结果按发起请求时的群写回", async () => {
@@ -808,6 +858,8 @@ test("doMarkRead：已读结果按发起请求时的群写回", async () => {
   c.S.items = [a, b];
   c.S.mids = new Set([a.mid, b.mid].map(String));
   c.nearBottom = () => true;
+  const rects = new Map([[a.mid, { top: 100, bottom: 220 }], [b.mid, { top: 240, bottom: 520 }]]);
+  c.pillNode = (mid) => ({ getBoundingClientRect: () => rects.get(String(mid)) });
   let release;
   c.answers.push(new Promise((r) => { release = r; }));
   const running = c.doMarkRead();
@@ -830,9 +882,10 @@ test("doMarkRead：合并视图停在上方时按各群实际浏览位置推进"
   c.S.items = [a1, a2, a3, b1, b2];
   c.S.mids = new Set(c.S.items.map((m) => String(m.mid)));
   c.nearBottom = () => false;            // 用户停在上方（视口下沿 600）
-  const tops = new Map([[a1.mid, 10], [a2.mid, 100], [a3.mid, 700],
-                        [b1.mid, 50], [b2.mid, 900]]);
-  c.pillNode = (mid) => ({ getBoundingClientRect: () => ({ top: tops.get(String(mid)) }) });
+  // 下边框完整进视口才算：a3(700)、b2(900) 还在视口下方，只有 a2(200)/b1(150) 算看过
+  const bottoms = new Map([[a1.mid, 60], [a2.mid, 200], [a3.mid, 700],
+                           [b1.mid, 150], [b2.mid, 900]]);
+  c.pillNode = (mid) => ({ getBoundingClientRect: () => ({ top: 0, bottom: bottoms.get(String(mid)) }) });
   c.answers.push({ ts: 20 }, { ts: 100 });
   await c.doMarkRead();
   const byGid = {};
@@ -1027,6 +1080,18 @@ test("applyUnreadRead：按真正读过的条数递减，不清零", async () =>
   assert.strictEqual(g.unread, 0, "减到 0 为止");
 });
 
+test("read 事件只在读到该群最新一条时清角标", async () => {
+  const c = makeCtx({ fns: ["readEventClearsBadge"] });
+  const g = { gid: 111, unread: 7, last_ts: 1000 };
+  assert.strictEqual(c.readEventClearsBadge(g, 999), false,
+    "只读到中间、下面还有未读时不能清零");
+  assert.strictEqual(c.readEventClearsBadge(g, 1000), true,
+    "读到当前最新一条才清零");
+  assert.strictEqual(c.readEventClearsBadge(null, 1000), false);
+  assert.strictEqual(c.readEventClearsBadge({ gid: 111, unread: 7 }, 0), true,
+    "没有 last_ts 的空群按已清处理");
+});
+
 test("doMarkRead：2 条只读了第 1 条 → 徽标剩 1（不能清零）", async () => {
   const c = makeCtx({ fns: ["readPositionsByGid", "doMarkRead", "applyUnreadRead"] });
   const a = item(111, 100), b = item(111, 200);
@@ -1036,7 +1101,8 @@ test("doMarkRead：2 条只读了第 1 条 → 徽标剩 1（不能清零）", a
   c.S.read = { 111: 0 };
   c.nearBottom = () => false;
   c.pillNode = (mid) => ({
-    getBoundingClientRect: () => ({ top: String(mid) === String(a.mid) ? 10 : 700 }),
+    // 第一条完整露出（bottom 200），第二条被视口下沿切着（bottom 700 > 600）
+    getBoundingClientRect: () => ({ top: 0, bottom: String(mid) === String(a.mid) ? 200 : 700 }),
   });
   const g = { gid: 111, unread: 2 };
   c.groupById = (gid) => (Number(gid) === 111 ? g : null);
@@ -1346,6 +1412,7 @@ function makeMergeCtx() {
     scheduleMgSettle: (ms) => base.settleMs.push(ms || 0),
     mgObserveAll: () => {},
     scheduleSticky: () => {},
+    scheduleSeenMark: () => {},
     renderMergeCols: () => { base.renderCalls += 1; },
     msgOfNode: (node) => base.S.items.find((m) => String(m.mid) === String(node.dataset.mid)) || null,
     mgLastUserInput: 0,
@@ -1489,10 +1556,14 @@ test("fileViewable：PDF/HTML 走新标签打开，zip/epub 直接下载", () =>
 test("fileClickAction：本地文件点击打开，在线文件另存为，可内联类型走新标签", () => {
   const ctx = vm.createContext({});
   vm.runInContext(extract("fileOpenUnsafe"), ctx);
+  vm.runInContext(extract("isPdfName"), ctx);
   vm.runInContext(extract("fileClickAction"), ctx);
   assert.strictEqual(ctx.fileClickAction({ url: "/media/files/a.epub", local: true, name: "a.epub" }, false), "open");
   assert.strictEqual(ctx.fileClickAction({ url: "/api/proxy?u=x", local: false, name: "b.zip" }, false), "save");
-  assert.strictEqual(ctx.fileClickAction({ url: "/media/files/a.pdf", local: true, name: "a.pdf" }, true), "tab");
+  // 已落盘的 PDF 不再进浏览器（IDM 连 fetch 都截），交给系统默认程序打开
+  assert.strictEqual(ctx.fileClickAction({ url: "/media/files/a.pdf", local: true, name: "a.pdf" }, true), "open");
+  // 未落盘的 PDF 只能走应用内预览
+  assert.strictEqual(ctx.fileClickAction({ url: "/api/proxy?u=x", local: false, name: "a.pdf" }, true), "tab");
   assert.strictEqual(ctx.fileClickAction({ url: "", local: true, name: "a.epub" }, false), "");
   assert.strictEqual(ctx.fileClickAction(null, false), "");
   // 群聊里的可执行文件不直接运行，改为另存
@@ -1506,6 +1577,7 @@ test("fileClickHint：本地文件不再提示下载，在线文件提示另存�
   const ctx = vm.createContext({});
   vm.runInContext(extract("fileOpenUnsafe"), ctx);
   vm.runInContext(extract("fileClickAction"), ctx);
+  vm.runInContext(extract("isPdfName"), ctx);
   vm.runInContext(extract("fileClickHint"), ctx);
   assert.strictEqual(ctx.fileClickHint({ url: "/media/files/a.epub", local: true, name: "a.epub" }, false, true),
                      "本地文件 · 点击打开");
@@ -1513,8 +1585,11 @@ test("fileClickHint：本地文件不再提示下载，在线文件提示另存�
                      "在线获取 · 点击另存为");
   assert.strictEqual(ctx.fileClickHint({ url: "/api/proxy?u=x", local: false, name: "b.zip" }, false, false),
                      "在线获取 · 点击下载");
+  // PDF 提示语跟真实动作对齐：本地 → 本机程序打开；在线 → 应用内预览
   assert.strictEqual(ctx.fileClickHint({ url: "/media/files/a.pdf", local: true, name: "a.pdf" }, true, true),
-                     "本地文件 · 点击在浏览器中打开");
+                     "本地文件 · 用本机程序打开");
+  assert.strictEqual(ctx.fileClickHint({ url: "/api/proxy?u=x", local: false, name: "第3期.PDF" }, true, true),
+                     "在线获取 · 点击预览");
   assert.strictEqual(ctx.fileClickHint({ url: "", local: false }, false, true), "文件尚未保存到本地");
   assert.strictEqual(ctx.fileClickHint({ url: "/media/files/a.exe", local: true, name: "a.exe" }, false, true),
                      "本地文件 · 点击另存为");
@@ -1574,11 +1649,11 @@ test("posLanding：三种切群落点（默认回上次位置）", () => {
   // last（默认）
   assert.strictEqual(ctx.posLanding("last", false, true, true), "bottom");    // 离开时在底部 → 最新
   assert.strictEqual(ctx.posLanding("last", true, false, true), "restore");   // 历史中段 → 原位置
-  assert.strictEqual(ctx.posLanding("last", true, false, false), "unread");   // 没有位置记录 → 第一条未读
+  assert.strictEqual(ctx.posLanding("last", true, false, false), "bottom");   // 没有位置记录 → 最新（不看线）
   assert.strictEqual(ctx.posLanding("last", false, false, false), "bottom");
   // unread
-  assert.strictEqual(ctx.posLanding("unread", true, false, true), "unread");
-  assert.strictEqual(ctx.posLanding("unread", false, false, true), "restore");
+  assert.strictEqual(ctx.posLanding("unread", true, false, true), "line");    // 有未读 → 线居中
+  assert.strictEqual(ctx.posLanding("unread", false, false, true), "bottom"); // 没未读 → 最新
   assert.strictEqual(ctx.posLanding("unread", false, true, true), "bottom");
   // latest
   assert.strictEqual(ctx.posLanding("latest", true, false, true), "bottom");
@@ -1599,6 +1674,50 @@ test("unreadSnapshot：按已读水位算未读，角标更大时以角标为准
   assert.strictEqual(snap.items.length, 2);
   assert.strictEqual(snap.first.mid, "b");
   assert.strictEqual(snap.n, 5, "角标 5 > 窗口内 2，取大值");
+});
+
+test("unreadSince：胶囊只收晚于本地已读水位的消息（补抓的历史不算）", () => {
+  const ctx = vm.createContext({});
+  vm.runInContext(extract("unreadSince"), ctx);
+  const read = { 111: 1000, 222: 5000 };
+  assert.strictEqual(ctx.unreadSince({ gid: 111, ts: 1001 }, read), true);
+  assert.strictEqual(ctx.unreadSince({ gid: 111, ts: 1000 }, read), false, "正好等于水位：已经读过了");
+  assert.strictEqual(ctx.unreadSince({ gid: 222, ts: 900 }, read), false, "重连补抓回来的历史消息不该计入");
+  assert.strictEqual(ctx.unreadSince({ gid: 333, ts: 1 }, read), true, "没有水位的群：都算未读");
+  assert.strictEqual(ctx.unreadSince({ ts: 6000 }, read, 222), true, "缺 gid 时按当前群判");
+  assert.strictEqual(ctx.unreadSince({ ts: 10 }, read, 222), false);
+  assert.strictEqual(ctx.unreadSince(null, read), false);
+});
+
+test("syncUnread：向服务端重新 COUNT 校准角标，并同步别处推进的已读水位", async () => {
+  const c = makeCtx({ fns: ["syncUnread"] });
+  const g1 = { gid: 111, unread: 20 }, g2 = { gid: 222, unread: 3 };
+  c.S.merge = true; c.S.mergeGids = [111, 222]; c.S.mode = "live"; c.S.current = 111;
+  c.S.read = { 111: 500 };
+  c.groupById = (gid) => (Number(gid) === 111 ? g1 : (Number(gid) === 222 ? g2 : null));
+  c.answers.push({ counts: { "111": 7, "222": 0 }, read: { "111": 900, "222": 0 } });
+  await c.syncUnread();
+  assert.strictEqual(c.requests[0].url.indexOf("/api/unread?gids=111,222"), 0,
+    `校准请求地址不对：${c.requests[0].url}`);
+  assert.strictEqual(g1.unread, 7, "角标要按服务端 COUNT 校准");
+  assert.strictEqual(g2.unread, 0);
+  assert.strictEqual(c.S.read[111], 900, "别的窗口推进过的水位要同步过来");
+});
+
+test("syncUnread：迟到的校准响应作废（只认最后一次）", async () => {
+  const c = makeCtx({ fns: ["syncUnread"] });
+  const g = { gid: 111, unread: 5 };
+  c.S.merge = false; c.S.current = 111; c.S.mode = "live"; c.S.read = {};
+  c.groupById = (gid) => (Number(gid) === 111 ? g : null);
+  let release;
+  c.answers.push(new Promise((r) => { release = r; }));
+  c.answers.push({ counts: { "111": 9 }, read: {} });
+  const first = c.syncUnread();
+  await c.syncUnread();
+  assert.strictEqual(g.unread, 9);
+  release({ counts: { "111": 999 }, read: {} });
+  await first;
+  assert.strictEqual(g.unread, 9, "先发后到的响应不能把数字改回去");
 });
 
 test("readPosMode：默认 last，非法值回落 last", () => {
@@ -2163,7 +2282,7 @@ test("@ 联想连续按键：Ctrl+Enter 换行后旧候选关闭，紧接着 Ent
     { open: MN.open, items: MN.items }), "send", "下一次 Enter 应走发送，而不是选旧候选");
 });
 
-test("表情分类：热门 / 其他 / 系列 / 收藏，且旧数据无 c 时归到其他", () => {
+test("表情分类：热门 / 其他 / 系列 / 表情包 / 官方收藏 / 收藏，且旧数据无 c 时归到其他", () => {
   const c = makeCtx({ fns: ["cpEmojiGroups", "cpEmojiItems"] });
   c.S.emojiItems = [
     { p: "[热门1]", u: "u1", c: "", hot: true },
@@ -2175,12 +2294,117 @@ test("表情分类：热门 / 其他 / 系列 / 收藏，且旧数据无 c 时�
   ];
   // vm 里生成的数组跨 realm，deepStrictEqual 会因原型不同失败；统一拼字符串比较。
   const groups = Array.from(c.cpEmojiGroups(), (g) => g.key).join("|");
-  assert.strictEqual(groups, "hot|cat:复仇者联盟|cat:其他|cat:小黄人|fav");
+  assert.strictEqual(groups, "hot|cat:复仇者联盟|cat:其他|cat:小黄人|sticker|official|fav");
+  const empty = makeCtx({ fns: ["cpEmojiGroups"] });
+  empty.S.emojiItems = [];
+  assert.strictEqual(Array.from(empty.cpEmojiGroups(), (g) => g.key).join("|"),
+    "hot|sticker|official|fav", "表情表还没加载时也要有表情包 / 官方收藏页");
   assert.strictEqual(Array.from(c.cpEmojiItems("hot"), (x) => x.p).join("|"), "[热门1]");
   assert.strictEqual(Array.from(c.cpEmojiItems("cat:其他"), (x) => x.p).join("|"), "[旧数据]|[其他1]");
   assert.strictEqual(Array.from(c.cpEmojiItems("cat:复仇者联盟"), (x) => x.p).join("|"), "[复仇1]|[复仇2]");
   assert.strictEqual(Array.from(c.cpEmojiItems("cat:小黄人"), (x) => x.p).join("|"), "[小黄人1]");
   assert.strictEqual(c.cpEmojiItems("all").length, 6);
+});
+
+test("@提及识别：顿号 / 紧贴汉字 / 句末标点都能识别（分享打码不漏）", () => {
+  const ctx = vm.createContext({
+    S: { emoji: {} }, LINK_PLAT: new Map(),
+    linkKey: () => "", linkBadgeOf: () => null, shareHttpsUrl: (s) => s,
+    esc: (s) => String(s == null ? "" : s), console,
+  });
+  vm.runInContext(extract("richText"), ctx);
+  const out = ctx.richText("谢谢，@小红 新年好、@小蓝 谢谢。紧贴@小明", { mention: (n) => "群友" + n });
+  assert.ok(out.includes("@群友小红"), "普通提及");
+  assert.ok(out.includes("@群友小蓝"), "顿号后的 @ 必须识别");
+  assert.ok(out.includes("@群友小明"), "紧贴汉字的 @ 必须识别");
+  assert.ok(!/@小蓝/.test(out), "不能残留原昵称");
+});
+
+test("打码：单字昵称在系统行里也要替换（红包「柠 发了一个红包」）", () => {
+  const text = { nodeValue: "柠 发了一个红包" };
+  let done = 0;
+  const ctx = vm.createContext({
+    document: { createTreeWalker: () => ({ currentNode: text, nextNode: () => (done++ ? null : text) }) },
+    NodeFilter: { SHOW_TEXT: 4 }, console,
+  });
+  vm.runInContext(extract("scMaskLooseText"), ctx);
+  ctx.scMaskLooseText({}, { nameMap: new Map([["柠", "42"]]), mention: () => "群友7" }, []);
+  assert.strictEqual(text.nodeValue, "群友7 发了一个红包");
+});
+
+test("cpVisible：分享挑选模式（pick-mode）下发送栏不可用", () => {
+  const box = { classList: { contains: () => false } };
+  let pick = false;
+  const ctx = vm.createContext({
+    $: () => box,
+    document: { body: { classList: { contains: (c) => c === "pick-mode" && pick } } },
+    getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+  });
+  vm.runInContext(extract("cpVisible"), ctx);
+  assert.strictEqual(ctx.cpVisible(), true);
+  pick = true;
+  assert.strictEqual(ctx.cpVisible(), false, "分享挑选时必须判定为不可发送");
+});
+
+test("分享挑选：折叠 / 防诈 / 黑名单隐藏的消息默认不进「全选本屏」", () => {
+  const mk = (mid, cls) => ({ dataset: { mid }, classList: { contains: (c) => cls.includes(c) } });
+  const nodes = [mk("1", []), mk("2", ["compact-hidden"]), mk("3", ["notice-hidden"]),
+                 mk("4", ["blk-hide"]), mk("5", ["blk-hide", "blk-open"])];
+  const ctx = vm.createContext({ listEl: { querySelectorAll: () => nodes } });
+  vm.runInContext(extract("shareSelectableNodes"), ctx);
+  assert.strictEqual(ctx.shareSelectableNodes().map((n) => n.dataset.mid).join(","), "1,5");
+});
+
+test("草稿：按群保存 / 恢复正文与引用，切回来能接着写", () => {
+  const c = makeComposerCtx({ fns: ["cpDraftKey", "cpDraftSaveTo", "cpDraftLoad"] });
+  const ta = c.$("cp-text");
+  ta.value = "仅给A";
+  c.CP.quote = { gid: 111, mid: "9" };
+  c.cpDraftSaveTo(111);
+  ta.value = ""; c.CP.quote = null;
+  c.cpDraftLoad(111);
+  assert.strictEqual(ta.value, "仅给A", "切回原群要恢复草稿");
+  assert.strictEqual(c.CP.quote.mid, "9", "引用条也要恢复");
+  c.cpDraftLoad(222);
+  assert.strictEqual(ta.value, "", "另一个群不能带别人的草稿");
+  assert.strictEqual(c.CP.quote, null);
+});
+
+test("草稿：同一群换账号互不可见（A 的草稿不会被 B 继承）", () => {
+  const c = makeComposerCtx({ fns: ["cpDraftKey", "cpDraftSaveTo", "cpDraftLoad"] });
+  const ta = c.$("cp-text");
+  ta.value = "A的私人草稿";
+  c.CP.cred = "cred-A";
+  c.cpDraftSaveTo(111);
+  c.CP.cred = "cred-B";                 // 服务换号重启：页面凭证变了
+  c.cpDraftLoad(111);
+  assert.strictEqual(ta.value, "", "换号后 B 不能看到 A 的草稿");
+  assert.strictEqual(c.CP.quote, null);
+  c.CP.cred = "cred-A";                 // 切回 A
+  c.cpDraftLoad(111);
+  assert.strictEqual(ta.value, "A的私人草稿", "切回原账号要恢复草稿");
+});
+
+test("发送闸门：身份未知 / 凭证不一致 / 切换中一律拒绝发送", () => {
+  const c = makeComposerCtx({ fns: ["cpCanSendNow"] });
+  c.S.send = { cred: "A" };
+  c.CP.cred = "A";
+  assert.strictEqual(c.cpCanSendNow(), true);
+  c.CP.cred = "B";
+  assert.strictEqual(c.cpCanSendNow(), false, "凭证不一致必须拒绝");
+  c.CP.cred = "A";
+  c.CP.identityPending = true;
+  assert.strictEqual(c.cpCanSendNow(), false, "正在切换账号必须拒绝");
+  c.CP.identityPending = false;
+  c.S.send = { cred: "" };
+  assert.strictEqual(c.cpCanSendNow(), false, "没有凭证必须拒绝");
+});
+
+test("发送键：长按 Enter 的自动重复不产生第二次发送", () => {
+  const c = makeComposerCtx({ fns: ["cpKeyAction"] });
+  assert.strictEqual(c.cpKeyAction({ key: "Enter", repeat: true }, {}), "repeat");
+  assert.strictEqual(c.cpKeyAction({ key: "Enter" }, {}), "send");
+  assert.strictEqual(c.cpKeyAction({ key: "Enter", isComposing: true }, {}), "ime");
 });
 
 (async () => {

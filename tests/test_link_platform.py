@@ -96,6 +96,60 @@ class LinkPlatformTest(unittest.TestCase):
         )
         self.assertEqual(m["cards"][0]["platform"], "weibo")
 
+    def test_weibo_card_includes_page_video(self):
+        """群分享的 status 若带 page_info，卡片必须有可播视频（封面/时长/oid）。"""
+        pi = {
+            "object_type": "video", "object_id": "1034:5374853092671503",
+            "big_pic_info": {"pic_middle": {"url": "https://wx3.sinaimg.cn/or360/cover.jpg"}},
+            "media_info": {
+                "duration": 222, "video_orientation": "horizontal",
+                "h5_url": "https://video.weibo.com/show?fid=1034:5374853092671503",
+                "video_title": "《巫师 4》预告片",
+            },
+        }
+        m = self.enrich(
+            media_type=14,
+            text="",
+            url_objects=uo({"url_ori": "http://t.cn/A6abc",
+                            "info": {"url_long": "https://weibo.com/1870503497/RvpIbAbaC"},
+                            "status": {"mid": "1000000000000001",
+                                       "user": {"id": 1, "screen_name": "CDPROJEKTRED"},
+                                       "text": "正文", "page_info": pi}}),
+        )
+        card = m["cards"][0]
+        self.assertTrue(card["has_video"])
+        self.assertEqual(card["video"]["oid"], "1034:5374853092671503")
+        self.assertEqual(card["video"]["play"], "/api/video?oid=1034:5374853092671503")
+        self.assertEqual(card["video"]["duration"], 222)
+        self.assertEqual(card["video"]["cover"], "https://wx3.sinaimg.cn/or360/cover.jpg")
+        self.assertEqual(card["video"]["title"], "《巫师 4》预告片")
+
+    def test_weibo_ajax_preview_has_video(self):
+        """联网预览：page_info 视频要进 preview.video（前端据此补可播卡片）。"""
+        from unittest import mock
+        from backend import linkpreview
+
+        class Resp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "text": "正文", "user": {"screen_name": "CDPROJEKTRED"},
+                    "created_at": "Fri Dec 11 09:25:50 +0800 2026",
+                    "page_info": {
+                        "object_type": "video", "object_id": "1034:5374853092671503",
+                        "media_info": {"duration": 222,
+                                       "h5_url": "https://video.weibo.com/show?fid=1034:5374853092671503"},
+                    },
+                }
+
+        with mock.patch.object(linkpreview.requests, "get", return_value=Resp()):
+            d = linkpreview._weibo_ajax("RvpIbAbaC", {})
+        self.assertEqual(d["v"], 2)
+        self.assertEqual(d["video"]["oid"], "1034:5374853092671503")
+        self.assertEqual(d["video"]["play"], "/api/video?oid=1034:5374853092671503")
+        self.assertEqual(d["video"]["duration"], 222)
+
 
 if __name__ == "__main__":
     unittest.main()

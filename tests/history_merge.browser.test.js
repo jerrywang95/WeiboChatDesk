@@ -135,7 +135,7 @@ function near(label, got, want, tol) {
   const port = srv.address().port;
   const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcd-hm-"));
   const R = {};
-  const names = ["firstFill", "liveBetween", "readingHistory", "midGap", "allHidden", "mergeRemind"];
+  const names = ["firstFill", "liveBetween", "readingHistory", "midGap", "allHidden", "mergeRemind", "seenMarkSingle", "seenMarkDay", "pillMatchesBadge", "readOnScroll"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -247,7 +247,31 @@ function near(label, got, want, tol) {
         `B 群最新一条压到了新消息上面：${JSON.stringify([d.freshRect, d.bNewestRect])}`);
       assert.strictEqual(d.empty, false, "空状态还在");
     });
-    check("mergeRemind: 关跟读 + 不在视口 + 浏览器在后台时，浮标与桌面通知照常触发", () => {
+    check("readOnScroll: 停在历史里往下翻也推进已读水位（线才会跟着走）", () => {
+    const d = R.readOnScroll; assert(d, "用例未跑");
+    assert(d.reads.length >= 1, "往下翻之后没有发出 /api/read（水位不动，重开会回到原处）");
+    const top = Math.max(...d.reads.map(r => Number(r.ts) || 0));
+    assert(top > d.before, `提交的水位 ${top} 没有超过进视图时的 ${d.before}`);
+    assert.strictEqual(d.after, top, `本地水位没跟上：${d.after} != ${top}`);
+  });
+
+  check("seenMarkDay: 边界是当天第一条时，线不横穿日期分隔条", () => {
+    const d = R.seenMarkDay; assert(d, "用例未跑");
+    assert.strictEqual(d.exists, true, "没有画出「上次看到这里」");
+    assert(d.seps.length >= 2, `日期分隔条数量不对：${JSON.stringify(d.seps)}`);
+    const hit = d.seps.filter(sep => d.markTop > sep.top - 2 && d.markTop < sep.bottom - 1);
+    assert.strictEqual(hit.length, 0,
+      `线压在日期条上：线 ${d.markTop} / 日期条 ${JSON.stringify(hit)}`);
+  });
+
+  check("pillMatchesBadge: 胶囊数字 = 侧栏角标总数（本地未读，与加载窗口无关）", () => {
+    const d = R.pillMatchesBadge; assert(d, "用例未跑");
+    assert.strictEqual(d.pillHidden, false, "有未读时胶囊不该隐藏");
+    assert.strictEqual(d.mergedBadge, "28", `合并角标 ${d.mergedBadge} != 28`);
+    assert.strictEqual(d.pill, "28", `胶囊 ${d.pill} 跟角标 ${d.mergedBadge} 不一致`);
+  });
+
+  check("mergeRemind: 关跟读 + 不在视口 + 浏览器在后台时，浮标与桌面通知照常触发", () => {
       const d = R.mergeRemind; assert(d, "用例未跑");
       assert.strictEqual(d.follow, false, "自动跟读应当是关的（夹具前提）");
       assert.strictEqual(d.notif, true, "桌面通知应当打开（夹具前提）");
@@ -279,6 +303,19 @@ function near(label, got, want, tol) {
       assert.strictEqual(d.msgAfterSync, 0, "sync 后被隐藏的消息被渲染了");
       assert.strictEqual(d.emptyAfterSync, true, "sync 后空状态不该消失");
       assert.strictEqual(d.kindAfterSync, "blk", `sync 后提示类型 ${d.kindAfterSync} != blk`);
+    });
+
+    // ── 断言：单群「上次看到这里」临时分割线 ───────────────
+    check("seenMarkSingle: 单群已读水位处画线，且不占消息流高度", () => {
+      const d = R.seenMarkSingle; assert(d, "用例未跑");
+      assert.strictEqual(d.exists, true, "单群没有出现「上次看到这里」分割线");
+      assert.strictEqual(d.text, "以下是新消息", `分割线文案不对：${d.text}`);
+      assert.strictEqual(d.position, "absolute", `分割线参与消息流布局了（position=${d.position}）`);
+      assert(d.markTop != null && d.boundaryTop != null,
+        `缺少定位数据：mark=${d.markTop}, boundary=${d.boundaryTop}`);
+      assert(Math.abs(d.markTop - (d.boundaryTop - 20)) <= 3,
+        `分割线没有贴在第一条未读上方（mark=${d.markTop}, boundary=${d.boundaryTop}, mid=${d.boundaryMid}）`);
+      assert.strictEqual(d.msgCount, 60, `分割线不该影响消息渲染数量（${d.msgCount} != 60）`);
     });
 
   } finally {

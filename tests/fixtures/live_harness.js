@@ -19,6 +19,39 @@
 
   // ── 假后端 ───────────────────────────────────────────────
   var FIX = { items: [], bootstrap: null, favorites: [], favoriteCalls: [] };
+  var SLOW_URL = "";                       // 预加载进度用例的“大图”地址
+  var SLOW_GIF = (function () {
+    var bin = atob("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7");
+    var out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  })();
+  function slowFetch() {
+    var step = 0;
+    return Promise.resolve({
+      ok: true, status: 200,
+      headers: { get: function (k) {
+        if (k.toLowerCase() === "content-length") return String(SLOW_GIF.length);
+        if (k.toLowerCase() === "content-type") return "image/gif";
+        return null;
+      } },
+      body: { getReader: function () { return { read: function () {
+        return new Promise(function (res) {
+          setTimeout(function () {
+            if (step === 0) {
+              step = 1;
+              res({ done: false, value: SLOW_GIF.slice(0, 20) });
+            } else if (step === 1) {
+              step = 2;
+              res({ done: false, value: SLOW_GIF.slice(20) });
+            } else {
+              res({ done: true });
+            }
+          }, 140);
+        });
+      } }; } },
+    });
+  }
   function jsonResp(obj) {
     var copy = obj == null ? obj : JSON.parse(JSON.stringify(obj));
     return { ok: true, status: 200, json: function () { return Promise.resolve(copy); } };
@@ -26,11 +59,12 @@
   var realFetch = window.fetch ? window.fetch.bind(window) : null;
   window.fetch = function (url, opts) {
     var u = String(url);
+    if (SLOW_URL && u === SLOW_URL) return slowFetch();
     if (u.indexOf("/api/") === 0) {
       if (u.indexOf("/api/bootstrap") === 0) {
         return Promise.resolve(jsonResp(FIX.bootstrap || {
           groups: [], read: {}, owners: {}, ai: null,
-          send: { enabled: false }, live: { connected: false, state: "idle" },
+          send: { enabled: false, cred: "testcred" }, live: { connected: false, state: "idle" },
         }));
       }
       if (u.indexOf("/api/messages") === 0) return Promise.resolve(jsonResp({ items: FIX.items }));
@@ -173,11 +207,20 @@
       text: text, own_text: text, media_type: 0, kind: "normal",
     };
   }
+  function imageMsg(gid, sec, w, h) {
+    _mid += 1;
+    return {
+      id: 8000 + _mid, mid: gid + "-img-" + _mid, gid: gid, ts: BASE + sec * 1000,
+      sender_id: gid === G1 ? 11 : 22, sender_name: gid === G1 ? "甲" : "乙",
+      text: "", own_text: "", media_type: 1, kind: "image",
+      images: [imgURI(w, h)],
+    };
+  }
   function groupsFix() {
     return { groups: [
       { gid: G1, name: "左群", preview: "", last_ts: BASE, unread: 0, total: 0, member_count: 0 },
       { gid: G2, name: "右群", preview: "", last_ts: BASE, unread: 0, total: 0, member_count: 0 },
-    ], read: {}, owners: {}, ai: null, send: { enabled: false }, live: { connected: false, state: "idle" } };
+    ], read: {}, owners: {}, ai: null, send: { enabled: false, cred: "testcred" }, live: { connected: false, state: "idle" } };
   }
   async function booted() {
     for (var i = 0; i < 200; i++) {
@@ -433,7 +476,7 @@
 
   // 8. 带发送栏时的图片收藏入口：点一下直接发送（不再有预览/确认条）。
   def("favoritePicker", async function () {
-    FIX.bootstrap.send = { enabled: true, own_uid: 11, max_image: 25 * 1048576 };
+    FIX.bootstrap.send = { enabled: true, own_uid: 11, cred: "testcred", max_image: 25 * 1048576 };
     var msg = liveMsg(G1, 1, 1200, 600);
     msg.media_type = 1;
     FIX.items = [msg, plainMsg(G2, 2, "文字")];
@@ -532,6 +575,91 @@
     out.srcSetsFinal = vid ? (vid.__srcSets || 0) : -1;
     leave(img);
     await wait(100);
+    return out;
+  });
+
+  // 10. 灯箱序列：普通图片 + 实况照片 + 普通图片，左右翻页要按时间串联；
+  //     翻到实况时默认播视频，翻走要收掉视频、恢复图片。
+  def("galleryLive", async function () {
+    FIX.items = [imageMsg(G1, 1, 900, 600), liveMsg(G2, 2, 1200, 600),
+                 imageMsg(G1, 3, 800, 800)];
+    VIDMETA.w = 1200; VIDMETA.h = 600;
+    await booted();
+    setCols(520, 340);
+    await wait(300);
+    var first = document.querySelector('.mg-col[data-gid="' + G1 + '"] img.m-image');
+    await imgReady(first);
+    var out = {};
+    first.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await wait(700);
+    var lb = document.getElementById("lightbox");
+    var lvid = document.getElementById("lightbox-video");
+    out.open = !lb.classList.contains("hidden");
+    out.firstCount = (document.getElementById("lb-count") || {}).textContent || "";
+    out.firstVideoHidden = lvid.classList.contains("hidden");
+    document.getElementById("lb-next").click();
+    await wait(700);
+    out.secondCount = (document.getElementById("lb-count") || {}).textContent || "";
+    out.secondVideoShown = !lvid.classList.contains("hidden");
+    out.secondImageHidden = document.getElementById("lightbox-img").classList.contains("hidden");
+    out.secondVideoSrc = lvid.getAttribute("src") || "";
+    var toggle = document.getElementById("lb-live-toggle");
+    out.liveToggleVisible = !!toggle && !toggle.classList.contains("hidden");
+    if (toggle) {
+      toggle.click();
+      await wait(350);
+      out.afterStillVideoHidden = lvid.classList.contains("hidden");
+      out.afterStillImageHidden = document.getElementById("lightbox-img").classList.contains("hidden");
+      toggle.click();
+      await wait(350);
+      out.afterVideoVideoShown = !lvid.classList.contains("hidden");
+      out.afterVideoImageHidden = document.getElementById("lightbox-img").classList.contains("hidden");
+    }
+    document.getElementById("lb-next").click();
+    await wait(700);
+    out.thirdCount = (document.getElementById("lb-count") || {}).textContent || "";
+    out.thirdVideoHidden = lvid.classList.contains("hidden");
+    out.thirdImageHidden = document.getElementById("lightbox-img").classList.contains("hidden");
+    document.getElementById("lightbox-close").click();
+    await wait(500);
+    out.closed = lb.classList.contains("hidden");
+    return out;
+  });
+
+  // 11. 点开大图先在小图上跑进度；加载完成才打开灯箱，并从小图当前位置弹出。
+  def("preloadOverlay", async function () {
+    SLOW_URL = imgURI(1200, 800);
+    var msg = imageMsg(G1, 1, 1200, 800);
+    msg.images = [SLOW_URL];
+    FIX.items = [msg];
+    await booted();
+    setCols(520, 340);
+    await wait(300);
+    var img = document.querySelector('.mg-col[data-gid="' + G1 + '"] img.m-image');
+    await imgReady(img);
+    var out = { before: rect(img) };
+    img.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await wait(180);
+    var pre = document.querySelector(".lb-preload");
+    out.preOpen = !!pre;
+    out.prePct = pre ? (pre.querySelector(".lb-preload-pct") || {}).textContent || "" : "";
+    out.lightboxClosed = document.getElementById("lightbox").classList.contains("hidden");
+    // 加载期间消息位置变化：遮罩跟随小图；完成后起点也要用新位置
+    img.style.marginTop = "40px";
+    await wait(220);
+    out.moved = rect(img);
+    out.preRect = pre ? rect(pre) : null;
+    await wait(700);
+    var lb = document.getElementById("lightbox");
+    out.open = !lb.classList.contains("hidden");
+    out.preGone = !document.querySelector(".lb-preload");
+    out.progressHidden = document.getElementById("lightbox-progress").classList.contains("hidden");
+    var limg = document.getElementById("lightbox-img");
+    out.imgShown = !limg.classList.contains("hidden") && limg.naturalWidth > 0;
+    out.imgSrcIsBlob = String(limg.src || "").indexOf("blob:") === 0;
+    document.getElementById("lightbox-close").click();
+    await wait(500);
+    out.closed = lb.classList.contains("hidden");
     return out;
   });
 

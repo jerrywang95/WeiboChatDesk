@@ -162,6 +162,7 @@ function makeSwitchCtx() {
       return d.promise;
     },
     navLog() {}, takeOverJumpNav: () => true, clearJumpStack() {},
+    captureSeenRead() {},
     searchCancel() {}, saveViewState() {}, restoreCancel() {}, hidePill() {},
     bootPinEnd() {}, hideBanner() {}, updateChatHeader() {}, renderGroups() {},
     updateLoadBottom() {}, renderAll() {}, updateLoadTop() {}, scrollToBottom() {},
@@ -176,6 +177,11 @@ function makeSwitchCtx() {
     startCtxCatchUp() {}, stopCtxCatchUp() {}, pillAddAfterAnchor() {},
     groupById: () => null,
     toast: (m) => toasts.push(m), esc: (s) => String(s == null ? "" : s),
+    // 切群现在会刷新右侧面板 / 暂存加载期推送 / 记录被忽略的后续点击
+    panelScopeChanged() {},
+    takeLoadBuf: (items) => (Array.isArray(items) ? items.slice() : []),
+    flushPendingNav() {},
+    pendingNav: null,
   });
   vm.runInContext("var viewGen = 0; var pillPending = new Set(); var bootUnreadMid = null;"
     + " var bootRestorePos = null; var bootPillAfterMid = null;"

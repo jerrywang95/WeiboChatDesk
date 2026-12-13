@@ -39,13 +39,20 @@ SOURCE = "209678993"
 VIDEO_UPLOAD_URL = "https://up.video.weibocdn.com/2/multimedia/upload.json"
 
 MEDIA_TEXT, MEDIA_IMAGE, MEDIA_FILE, MEDIA_VIDEO = 0, 1, 5, 10
-MEDIA_NAMES = {MEDIA_IMAGE: "图片", MEDIA_FILE: "文件", MEDIA_VIDEO: "视频"}
+MEDIA_STICKER = 15                       # 动画表情 / 表情包（App 的 media_type=15）
+MEDIA_NAMES = {MEDIA_IMAGE: "图片", MEDIA_FILE: "文件", MEDIA_VIDEO: "视频",
+               MEDIA_STICKER: "表情"}
 
 # 网页版自己的上限：图片 25MB、文件 100MB、视频 100MB / 5 分钟
 MAX_IMAGE = 25 * 1024 * 1024
 MAX_FILE = 100 * 1024 * 1024
 MAX_VIDEO = 100 * 1024 * 1024
 MAX_VIDEO_SECS = 300
+# 表情包走图床 picupload（不是 fileplatform），单图 10MB 足够；实测 2.5MB GIF 正常。
+MAX_STICKER = 10 * 1024 * 1024
+STICKER_CONTENT = "[动画表情]"
+STICKER_UPLOAD = "https://picupload.service.weibo.com/interface/pic_upload.php"
+_PID_RE = re.compile(r"^[0-9A-Za-z]{16,80}$")
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 VIDEO_EXTS = {".mp4", ".m4v", ".mov"}
@@ -74,7 +81,7 @@ class UnsupportedFile(SendError):
 
 
 class SendUnconfirmed(SendError):
-    """上游没有明确拒绝、但也没给消息 ID：结果未知，不能让界面当成功。"""
+    """最终发送超时或未返回消息 ID，需核对是否已送达。"""
 
     code = "send_unconfirmed"
 
@@ -122,13 +129,24 @@ def _session(cookie: str | None = None) -> requests.Session:
     return s
 
 
-def _json_or_error(resp: requests.Response, what: str) -> dict:
+def _json_or_error(resp: requests.Response, what: str, final_send: bool = False) -> dict:
     try:
         data = resp.json()
     except Exception:
+        # 最终发送（send_message 等）已经到达上游：HTTP 200 但响应体被截断/不是 JSON
+        # 时，消息可能已经发出去了。这种情况不能报「发送失败」诱导用户重发，
+        # 必须落到「结果待核对」。明确的上游错误（4xx/5xx）仍按失败处理。
+        if final_send and resp.status_code < 400:
+            raise SendUnconfirmed(
+                f"{what}结果未确认：微博返回了无法解析的响应（HTTP {resp.status_code}）。"
+                "请到群里核对是否已发出，确认没发出再重发。",
+                detail=(resp.text or "")[:300])
         raise SendError(f"{what}失败：微博返回了非 JSON 响应（HTTP {resp.status_code}）",
                         detail=(resp.text or "")[:300])
     if not isinstance(data, dict):
+        if final_send:
+            raise SendUnconfirmed(f"{what}结果未确认：返回格式异常，消息可能已发出。请到群里核对。",
+                                 detail=str(data)[:300])
         raise SendError(f"{what}失败：返回格式异常")
     if data.get("error_code") == 21301:
         raise CookieExpiredError("微博 cookie 已过期（error_code=21301）：请重新运行 setup.bat（Windows）或 setup.command（macOS）更新 Cookie；"
@@ -185,14 +203,24 @@ def _verify_sent(data: dict, what: str = "发送消息") -> dict:
 
 
 def _post(sess: requests.Session, url: str, data: dict, *, what: str,
-          timeout: int = 30, params: dict | None = None) -> dict:
+          timeout: int = 30, params: dict | None = None, final_send: bool = False) -> dict:
     try:
         r = sess.post(url, data=data, params=params, timeout=timeout)
     except requests.Timeout:
+        if final_send:
+            raise SendUnconfirmed(
+                f"{what}超时，消息可能已发出。请先核对聊天记录，确认未发出后再重发。")
         raise SendError(f"{what}超时，请重试")
     except requests.RequestException as e:
+        # 写请求已经发出、读响应时连接断开（ChunkedEncodingError / ConnectionError /
+        # SSLError 等）：上游可能已经收下，不能报「失败」。只有连接还没建立就失败的
+        # 情况才确定没发出去——那类异常（ConnectTimeout）由 Timeout 分支处理。
+        if final_send and not isinstance(e, requests.ConnectTimeout):
+            raise SendUnconfirmed(
+                f"{what}结果未确认：{type(e).__name__}。请到群里核对是否已发出，"
+                "确认没发出再重发。", detail=str(e)[:200])
         raise SendError(f"{what}失败：{type(e).__name__}", detail=str(e)[:200])
-    return _json_or_error(r, what)
+    return _json_or_error(r, what, final_send=final_send)
 
 
 # ── 文件处理 ────────────────────────────────────────────────
@@ -426,7 +454,7 @@ def _send_group(sess: requests.Session, gid: int, payload: dict) -> dict:
     data = dict(payload)
     data.update({"id": str(gid), "source": SOURCE, "t": str(int(time.time() * 1000))})
     resp = _post(sess, f"{API}/webim/groupchat/send_message.json", data,
-                 what="发送消息", timeout=25)
+                 what="发送消息", timeout=25, final_send=True)
     # 文字、图片/文件、视频的最终发送都走这里：必须确认上游真的收下了
     return _verify_sent(resp, "发送消息")
 
@@ -683,6 +711,160 @@ def send_group_media(gid: int, path: str, kind: str = "auto",
         return _enrich_resp(resp, fid=fid, media_type=mtype), meta
 
 
+# ── 表情包 / 动画表情（media_type=15）──────────────────────────
+#
+# 协议（2026-12 实测，见 docs/SEND-PROTOCOL.md §2.5）：
+#   1. 本地图/GIF 走图床 picupload 拿 pid（不用 fileplatform 的 fid）；
+#   2. send_message.json 带 media_type=15 + pids + content=[动画表情]；
+#   3. 消息落成 App 的动画表情 minicard，图片仍由微博 CDN 提供。
+# 群里已有的表情只要 raw 里有 pid，可直接 send_group_sticker()，不用重新上传。
+
+
+def _prepare_sticker(path: str, workdir: str) -> tuple[str, str, str, int, int, int]:
+    """校验并准备表情图，返回 (可用路径, MIME, 扩展名, 宽, 高, 帧数)。
+
+    * GIF / PNG / JPEG 原样上传，不重新编码（GIF 动画不受影响）；
+    * WebP / BMP / TIFF 等网页版不认的格式，动态转 GIF、静态转 PNG；
+    * 校验像素/帧数，避免解压炸弹。
+    """
+    path = str(path)
+    if not os.path.isfile(path):
+        raise SendError("文件不存在")
+    size = os.path.getsize(path)
+    if size > MAX_STICKER:
+        raise UnsupportedFile(
+            f"表情不能超过 {MAX_STICKER // (1024 * 1024)}MB（这个 {size / 1048576:.1f}MB）")
+    try:
+        from PIL import Image
+    except Exception as e:
+        raise SendError(f"缺少图片解码组件 Pillow：{e}")
+    try:
+        with Image.open(path) as im:
+            fmt = str(im.format or "").upper()
+            w, h = int(im.size[0]), int(im.size[1])
+            frames = max(1, int(getattr(im, "n_frames", 1) or 1))
+            if w <= 0 or h <= 0:
+                raise UnsupportedFile("图片尺寸无效")
+            if w * h > 40_000_000:
+                raise UnsupportedFile(f"图片像素过大（{w}×{h}）")
+            if frames > 500:
+                raise UnsupportedFile(f"动图帧数过多（{frames} 帧）")
+            if fmt == "GIF":
+                return path, "image/gif", ".gif", w, h, frames
+            if fmt == "PNG":
+                return path, "image/png", ".png", w, h, frames
+            if fmt == "JPEG":
+                return path, "image/jpeg", ".jpg", w, h, frames
+            # 其他格式：动图转 GIF，静图转 PNG（保留透明通道）。
+            if frames > 1:
+                out = os.path.join(workdir, "sticker.gif")
+                im.save(out, "GIF", save_all=True)
+                return out, "image/gif", ".gif", w, h, frames
+            out = os.path.join(workdir, "sticker.png")
+            im.convert("RGBA").save(out, "PNG")
+            return out, "image/png", ".png", w, h, 1
+    except SendError:
+        raise
+    except Exception as e:
+        raise UnsupportedFile(f"图片无法解码（文件可能损坏）：{e}")
+
+
+def _sticker_remote_urls(pid: str, fmt: str) -> tuple[str, str, str]:
+    """由 pid 推预览/中图/原图地址（上传接口不返回 URL）。"""
+    ext = ".gif" if str(fmt or "").upper() == "GIF" else ".jpg"
+    base = f"https://wx1.sinaimg.cn"
+    return (f"{base}/orj100/{pid}{ext}",
+            f"{base}/bmiddle/{pid}{ext}",
+            f"{base}/large/{pid}{ext}")
+
+
+def upload_sticker_pid(path: str, cookie: str | None = None) -> dict:
+    """把本机图片/GIF 上传到微博图床，返回可发送的 pid 与元信息。
+
+    接口是网页版发微博用的 ``picupload.service.weibo.com``（不是 webim 的
+    fileplatform）：multipart 字段 ``pic1``，响应 ``code=A20001``，图片 id 在
+    ``data.pics.pic_1.pid``。GIF 按原字节上传，动图保留。
+    """
+    sess = _session(cookie)
+    with tempfile.TemporaryDirectory(prefix="wcd-sticker-") as wd:
+        out, mime, ext, w, h, frames = _prepare_sticker(path, wd)
+        data = Path(out).read_bytes()
+        if len(data) > MAX_STICKER:
+            raise UnsupportedFile(
+                f"表情不能超过 {MAX_STICKER // (1024 * 1024)}MB")
+        cb = ("http://weibo.com/aj/static/upimgback.html?_wv=5"
+              "&callback=STK_ijax_%d" % int(time.time() * 1000))
+        params = {
+            "mime": mime, "data": "base64", "url": "0", "markpos": "1",
+            "logo": "", "nick": "0", "marks": "1", "app": "miniblog", "cb": cb,
+        }
+        try:
+            r = sess.post(
+                STICKER_UPLOAD, params=params,
+                files={"pic1": (f"sticker{ext}", data, mime)},
+                headers={"Referer": "https://weibo.com/",
+                         "Origin": "https://weibo.com"},
+                timeout=60)
+        except requests.Timeout:
+            raise SendError("上传表情超时，请重试")
+        except requests.RequestException as e:
+            raise SendError(f"上传表情失败：{type(e).__name__}", detail=str(e)[:200])
+        text = r.text or ""
+        # 响应前面会带一段 HTML（document.domain 脚本），从第一个 JSON 对象开始解析。
+        idx = text.find('{"code"')
+        if idx < 0:
+            idx = text.find("{")
+        try:
+            doc, _end = json.JSONDecoder().raw_decode(text[idx:]) if idx >= 0 else ({}, 0)
+        except Exception:
+            raise SendError(
+                f"上传表情失败：微博返回了非 JSON 响应（HTTP {r.status_code}）",
+                detail=text[:300])
+        if not isinstance(doc, dict):
+            raise SendError("上传表情失败：返回格式异常", detail=text[:300])
+        if doc.get("code") != "A20001":
+            raise SendError(
+                f"上传表情失败：{doc.get('message') or doc.get('code') or '未知错误'}",
+                detail=text[:300])
+        pics = (doc.get("data") or {}).get("pics") or {}
+        best = None
+        if isinstance(pics, dict):
+            for v in pics.values():
+                if isinstance(v, dict) and v.get("ret") == 1 and v.get("pid"):
+                    best = v
+                    break
+        if not best:
+            raise SendError("上传表情失败：微博没有返回图片 ID", detail=text[:300])
+        pid = str(best.get("pid") or "").strip()
+        if not _PID_RE.fullmatch(pid):
+            raise SendError("上传表情失败：返回的图片 ID 无效", detail=text[:300])
+        w = int(best.get("width") or w)
+        h = int(best.get("height") or h)
+        thumb, bmiddle, original = _sticker_remote_urls(
+            pid, "GIF" if ext == ".gif" else "JPEG")
+        log.info("sticker uploaded pid=%s %sx%s frames=%s", pid, w, h, frames)
+        return {"pid": pid, "format": "GIF" if ext == ".gif" else "JPEG",
+                "width": w, "height": h, "frames": frames,
+                "thumbnail": thumb, "bmiddle": bmiddle, "original": original}
+
+
+def send_group_sticker(gid: int, pid: str, cookie: str | None = None) -> dict:
+    """按动画表情（media_type=15）发送一个已在微博上的 pid。"""
+    pid = str(pid or "").strip()
+    if not _PID_RE.fullmatch(pid):
+        raise SendError("表情图片 ID 无效")
+    sess = _session(cookie)
+    return _send_group(sess, gid, {
+        "content": STICKER_CONTENT,
+        "pids": pid,
+        "return_detail": "1",
+        "media_type": str(MEDIA_STICKER),
+        "annotations": json.dumps(
+            {"webchat": 1, "gif_source": 1, "gif_type": 3},
+            separators=(",", ":")),
+    })
+
+
 def send_dm_text(uid: int, text: str, cookie: str | None = None) -> dict:
     text = (text or "").strip()
     if not text:
@@ -692,7 +874,7 @@ def send_dm_text(uid: int, text: str, cookie: str | None = None) -> dict:
         "text": text, "uid": str(uid), "is_encoded": "0", "decodetime": "1",
         "extensions": json.dumps({}, separators=(",", ":")),
         "source": SOURCE, "t": str(int(time.time() * 1000)),
-    }, what="发送私信", timeout=25)
+    }, what="发送私信", timeout=25, final_send=True)
     return _verify_sent(resp, "发送私信")
 
 
@@ -720,7 +902,7 @@ def send_dm_media(uid: int, path: str, kind: str = "auto",
                 "media_type": str(MEDIA_VIDEO),
                 "extensions": json.dumps(ext, separators=(",", ":")),
                 "source": SOURCE, "t": str(int(time.time() * 1000)),
-            }, what="发送私信视频", timeout=25)
+            }, what="发送私信视频", timeout=25, final_send=True)
             resp = _verify_sent(resp, "发送私信视频")
             return _enrich_resp(resp, fid=fid, media_type=MEDIA_VIDEO), meta
         fid = _upload_attachment(sess, uid, False, path, name=display)
@@ -731,7 +913,7 @@ def send_dm_media(uid: int, path: str, kind: str = "auto",
             "media_type": str(mtype),
             "extensions": json.dumps({}, separators=(",", ":")),
             "source": SOURCE, "t": str(int(time.time() * 1000)),
-        }, what="发送私信", timeout=25)
+        }, what="发送私信", timeout=25, final_send=True)
         resp = _verify_sent(resp, "发送私信")
         return _enrich_resp(resp, fid=fid, media_type=mtype), meta
 

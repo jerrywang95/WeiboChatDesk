@@ -125,6 +125,8 @@ function makeSendSandbox(atts, name, type) {
       if (!set.size) S.attMine.delete(k);
     },
     api: () => new Promise((resolve, reject) => { pending.push({ resolve, reject }); }),
+    // 发送闸门是纯 UI 守卫；这里测表态链路本身，默认放行
+    cpCanSendNow: () => true,
   };
   vm.createContext(sandbox);
   for (const fn of ["attKey", "attitudeFor", "attMineHas", "rememberAttitude", "attPushReflects",
