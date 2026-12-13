@@ -130,6 +130,19 @@ def pid_alive(pid: int) -> bool:
         return False
 
 
+def _mac_ps(pid: int, field: str) -> str:
+    """macOS 无 /proc。固定语言和时区，保证开始时间在不同进程间可比较。"""
+    try:
+        result = subprocess.run(
+            ["/bin/ps", "-ww", "-p", str(pid), "-o", field + "="],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            capture_output=True, text=True, errors="replace", timeout=5,
+        )
+        return result.stdout.strip() if result.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def proc_token(pid: int) -> str:
     """进程创建时间：同一 PID 复用时一定不同；拿不到时返回空串。"""
     pid = int(pid or 0)
@@ -153,6 +166,8 @@ def proc_token(pid: int) -> str:
             return ""
         finally:
             _close(handle)
+    if sys.platform == "darwin":
+        return _mac_ps(pid, "lstart")
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
         # 第 22 个字段是 starttime；进程名可能带空格，从最后一个 ')' 之后开始数
@@ -168,6 +183,8 @@ def image_name(pid: int) -> str:
         return ""
     if os.name == "nt":
         return _tasklist_image(pid)
+    if sys.platform == "darwin":
+        return Path(_mac_ps(pid, "comm")).name.lower()
     try:
         return Path(f"/proc/{pid}/comm").read_text(encoding="utf-8").strip().lower()
     except Exception:
