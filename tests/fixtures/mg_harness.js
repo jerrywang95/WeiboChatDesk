@@ -64,6 +64,13 @@
         return delay(jsonResp({ items: arr }));
       }
       if (u.indexOf("/api/around") === 0) return delay(jsonResp({ items: FIX.around || [] }));
+      if (u.indexOf("/api/read") === 0) {
+        var rb = {};
+        try { rb = JSON.parse((opts && opts.body) || "{}"); } catch (e) {}
+        FIX.readCalls = FIX.readCalls || [];
+        FIX.readCalls.push({ gid: Number(rb.gid) || 0, ts: Number(rb.ts) || 0 });
+        return Promise.resolve(jsonResp({ gid: Number(rb.gid) || 0, ts: Number(rb.ts) || 0 }));
+      }
       if (u.indexOf("/api/linkpreview") === 0) return Promise.resolve(jsonResp(FIX.linkpreview || { ok: false }));
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
@@ -923,7 +930,62 @@
     };
   });
 
-  // 22. 微博卡片视频（离线 status 没有 page_info，靠 /api/linkpreview 补）：
+  // 21. 卡在 context 模式且已到最底：必须回到 live 并提交已读，否则角标永远显示未读
+  def("ctxBottomUnread", async function () {
+    var items = [];
+    for (var i = 1; i <= 80; i++) items.push(msg(i % 2 ? G1 : G2, i, "m" + i));
+    FIX.items = items;
+    FIX.newer = function (afterTs, limit) {
+      if (limit === 1) return items.filter(function (m) { return m.ts > afterTs; }).slice(0, 1);
+      return [];                                  // 没有更晚的消息：hasMoreDown 收敛为 false
+    };
+    FIX.around = items.slice(20, 60);
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE, 222: BASE + 20000 };
+    FIX.bootstrap.groups[1].unread = 1;
+    FIX.readCalls = [];
+    await booted();
+    // 真实故障形态：用户从「首条未读」进入，续载收敛后视图停在 context（不是 restore）
+    var S = st();
+    S.mode = "context"; S.ctxRestore = false; S.hasMoreDown = false;
+    var sc = scNode();
+    sc.scrollTop = sc.scrollHeight;
+    sc.dispatchEvent(new Event("scroll"));
+    await wait(1400);
+    return {
+      mode: st().mode,
+      calls: (FIX.readCalls || []).slice(-3),
+      lastTs: items[items.length - 1].ts,
+      atBottom: atBottom(),
+    };
+  });
+
+  // 22. 已经在底部（差 120px、最后一条被切掉一截）：整屏算读过，水位要推到最新
+  def("nearBottomReadTail", async function () {
+    var items = [];
+    for (var i = 1; i <= 40; i++) items.push(msg(i % 2 ? G1 : G2, i, "尾部 " + i));
+    FIX.items = items;
+    FIX.newer = function () { return []; };
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE, 222: BASE + 30000 };
+    FIX.bootstrap.groups[1].unread = 10;
+    FIX.readCalls = [];
+    await booted();
+    var S = st();
+    var sc = scNode();
+    sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 120);
+    sc.dispatchEvent(new Event("scroll"));
+    await wait(1400);
+    var last = S.items[S.items.length - 1];
+    return {
+      calls: (FIX.readCalls || []).slice(-3),
+      lastTs: last.ts,
+      gap: Math.round(sc.scrollHeight - sc.scrollTop - sc.clientHeight),
+      read222: Number(S.read[222]) || 0,
+    };
+  });
+
+  // 23. 微博卡片视频（离线 status 没有 page_info，靠 /api/linkpreview 补）：
   //     这条正是群分享的 CDPR 视频卡片的路径 —— 联网预览返回 video 后必须补上播放器。
   def("cardVideoEnhance", async function () {
     var cover = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='9'%3E%3C/svg%3E";

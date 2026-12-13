@@ -4365,6 +4365,20 @@
   // 自动跟读总开关：关闭时（默认）新消息只计入「N 条新消息」胶囊，绝不改动滚动位置；
   // 首屏加载（bootPin）期间例外——列表此时是隐藏的，内容高度也还没稳定，必须继续贴底。
   function autoFollowOn() { return S.follow || bootPin; }
+  // 上下文视图已经翻到最新（没有更晚的消息）→ 回到实时模式。
+  // 触底时如果不做这一步，markRead 会一直被 "mode !== live" 挡住：
+  // 用户明明滑到了最新，侧栏/胶囊却一直显示未读。
+  function exitCtxToLive() {
+    if (S.mode !== "context" || S.hasMoreDown) return false;
+    S.ctxRestore = false;
+    S.mode = "live";
+    S.userAwayBottom = false;        // 当前就在底部，恢复跟读判断的基准
+    hideBanner();
+    updateLoadBottom();
+    scheduleMarkRead();
+    return true;
+  }
+
   const SCROLL_LOG = [];              // DEBUG: 最近 200 次 scrollToBottom 调用（含调用栈），排查“不该滚时滚了”
   function scrollToBottom(smooth, force) {
     if (force && !bootPin) releaseLineHold(true);   // 明确要求回到底部：撤销线居中锚；首屏加载中的贴底不算用户意图
@@ -5254,6 +5268,9 @@
       hideBanner();
       updateLoadBottom();
       scheduleMarkRead();
+    } else if (S.mode === "context" && !S.hasMoreDown && nearBottom()) {
+      // 最后一页可能为空，不会再触发 scroll。以请求结束时的位置为准。
+      exitCtxToLive();
     }
     // append 后不会再触发滚动事件：仍贴在底部且还有后续时主动续拉（ctxRestore 由后台循环负责）
     if (!S.ctxRestore && S.mode === "context" && S.hasMoreDown && nearBottom()) setTimeout(loadNewer, 30);
@@ -5272,7 +5289,11 @@
       // 不再无脑清空：按“顶边是否已进入视口”逐条判定（关掉跟读时，末尾几条可能还没真正翻到）
       pillRefreshSoon();
       if (S.mode === "live") scheduleMarkRead();
-      else if (S.mode === "context") loadNewer();   // 上下文模式触底续载更晚消息
+      else if (S.mode === "context") {
+        // 已经到最底、又没有更晚的消息：直接回到实时（并提交已读）。
+        // 否则 markRead 被 "mode !== live" 永久挡住 —— 用户滑到底也一直显示有未读。
+        if (!exitCtxToLive()) loadNewer();           // 还有更晚的消息：继续续载
+      }
     } else {
       if (pillHold) pillHold.moved = true;
       if (pillPending.size) {
@@ -5622,8 +5643,10 @@
     // 一条消息算「看过了」= 它的**下边框完整进入过视口**（bottom ≤ 视口底边）。
     // 旧逻辑看的是顶边（top < 视口底 - 24）：消息刚在屏幕底部露出一点点就算已读，
     // 比一屏还高的长消息更是只看到第一行就被标成读过了。
-    // 停在底部时也不用特判：完整露出来的都会命中，最后一条若还被切着就不算。
     const box = sc.getBoundingClientRect();
+    // 已经在底部（差 <140px）：这一屏就是"看完了"，不再逐条要求下边框完整露出。
+    // 否则最后一条只要被输入框/底边切掉几像素就永远不算读，角标一直挂着 1。
+    const atBottom = nearBottom();
     for (const m of S.items) {
       const n = pillNode(m.mid);
       if (!n) continue;
@@ -5634,7 +5657,7 @@
       if (typeof n.getClientRects === "function" && !n.getClientRects().length) continue;
       const r = n.getBoundingClientRect();
       if (r.width === 0 && r.height === 0) continue;
-      if (r.bottom <= box.bottom + 0.5) bump(m);
+      if (atBottom || r.bottom <= box.bottom + 0.5) bump(m);
     }
     return out;
   }

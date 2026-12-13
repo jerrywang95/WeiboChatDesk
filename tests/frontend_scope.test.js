@@ -835,11 +835,10 @@ test("loadOlder：同群正常追加", async () => {
   assert.strictEqual(c.S.items.length, 2);
 });
 
-test("readPositionsByGid：只有下边框完整进过视口的消息才算已读", async () => {
+test("readPositionsByGid：中途只认完整露出的消息；贴近底部时整屏算已读", async () => {
   const c = makeCtx({ fns: ["readPositionsByGid"] });
   const a = item(111, 100), b = item(111, 200), d = item(111, 300);
   c.S.items = [a, b, d];
-  c.nearBottom = () => true;                     // 底部特判已经去掉，这里故意打开证明不影响
   // a 完整露出；b 只在底部露出上半截（bottom 超出视口 600）；d 有 700px 高、比一屏还高
   const rects = new Map([
     [a.mid, { top: 100, bottom: 220 }],
@@ -847,8 +846,14 @@ test("readPositionsByGid：只有下边框完整进过视口的消息才算已�
     [d.mid, { top: -200, bottom: 640 }],
   ]);
   c.pillNode = (mid) => ({ getBoundingClientRect: () => rects.get(String(mid)) });
-  const pos = c.readPositionsByGid();
-  assert.strictEqual(pos.get(111), a.ts, "只有完整露出的那条能推进水位（b、d 都还被切着）");
+  // ① 停在历史中间（离底部还远）：只有完整露出的那些能推进水位，b、d 都被切着
+  c.nearBottom = () => false;
+  assert.strictEqual(c.readPositionsByGid().get(111), a.ts,
+    "中途只有完整露出的那条能推进水位（b、d 都还被切着）");
+  // ② 已经在底部附近：这一屏就是看完了，最后一条被输入框切掉一截也算已读
+  c.nearBottom = () => true;
+  assert.strictEqual(c.readPositionsByGid().get(111), d.ts,
+    "贴底时整屏算已读，水位要推到最新一条");
 });
 
 test("doMarkRead：已读结果按发起请求时的群写回", async () => {
@@ -939,6 +944,22 @@ test("gapSync：合并视图里任一 gid 变化都算换视图", async () => {
   release({ items: [item(111, 1001)] });
   await running;
   assert.strictEqual(c.appended.length, 0);
+});
+
+test("loadNewer：最后一页为空时无需二次滚动，离开底部则保留上下文", async () => {
+  for (const atBottom of [true, false]) {
+    const c = makeCtx({ fns: ["scopeQS", "loadNewer", "exitCtxToLive"] });
+    c.S.mode = "context";
+    c.S.items = [item(111, 100)];
+    c.nearBottom = () => atBottom;
+    c.hideBanner = () => {};
+    let marked = 0;
+    c.scheduleMarkRead = () => { marked++; };
+    c.answers.push({ items: [] });
+    await c.loadNewer();
+    assert.strictEqual(c.S.mode, atBottom ? "live" : "context");
+    assert.strictEqual(marked, atBottom ? 1 : 0);
+  }
 });
 
 test("loadNewer：上下文模式带 after_id 续载", async () => {

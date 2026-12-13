@@ -133,6 +133,7 @@ function yAsc(label, ms, mids) {
                  "foldLateSummary", "summarySameTs", "tailAppendPerf", "emptySwitch",
                  "lateBareGreet", "ctxExitToLatest",
                  "resumeMergePos", "resumeMergeSetChanged", "resumeMergeUnread",
+                 "ctxBottomUnread", "nearBottomReadTail",
                  "seenMark", "seenMarkAllRead",
                  "cardVideo", "cardVideoEnhance"];
   let failed = 0;
@@ -406,6 +407,24 @@ function yAsc(label, ms, mids) {
     });
     check("resumeMergeUnreadLate: 定位过程中行高变化（延迟布局）后锚点仍居中", () => {
       assertUnreadLanding("resumeMergeUnreadLate", R.resumeMergeUnreadLate);
+    });
+
+    check("ctxBottomUnread: 上下文已到最底时回到实时并提交已读", () => {
+      const d = R.ctxBottomUnread; assert(d, "用例未跑");
+      assert.strictEqual(d.atBottom, true, "没有真的到最底（用例前提不成立）");
+      assert.strictEqual(d.mode, "live", `到最底后仍在 ${d.mode} 模式，markRead 会被挡住`);
+      const hit = (d.calls || []).filter((c) => c.gid === 222 && c.ts >= d.lastTs);
+      assert(hit.length >= 1,
+        `到最底后没有把已读水位推到最新（calls=${JSON.stringify(d.calls)}，lastTs=${d.lastTs}）`);
+    });
+
+    check("nearBottomReadTail: 差 120px 到最底时最后一条也要算读过", () => {
+      const d = R.nearBottomReadTail; assert(d, "用例未跑");
+      assert(d.gap < 140, `用例前提不成立：gap=${d.gap}`);
+      const hit = (d.calls || []).filter((c) => c.gid === 222 && c.ts >= d.lastTs);
+      assert(hit.length >= 1,
+        `在底部附近仍把最后一条算成未读（calls=${JSON.stringify(d.calls)}，lastTs=${d.lastTs}）`);
+      assert(d.read222 >= d.lastTs, `本地已读水位没推进到最新（read222=${d.read222}）`);
     });
 
     // ── 断言：「上次看到这里」临时分割线 ──────────────────
