@@ -85,10 +85,11 @@ function parseResult(dom) {
   return JSON.parse(txt);
 }
 
-async function runScenario(port, name, profileRoot) {
-  const prof = path.join(profileRoot, name);
+async function runScenario(port, name, profileRoot, extra) {
+  const prof = path.join(profileRoot, name + (extra ? "-" + extra.replace(/[^a-z0-9]/gi, "") : ""));
   fs.mkdirSync(prof, { recursive: true });
-  const dom = await runChrome(`http://127.0.0.1:${port}/?s=${encodeURIComponent(name)}`, prof);
+  const q = `?s=${encodeURIComponent(name)}` + (extra ? "&" + extra : "");
+  const dom = await runChrome(`http://127.0.0.1:${port}/${q}`, prof);
   if (DUMP) {
     console.log("\n───── " + name + " raw ─────\n" + dom.slice(0, 6000));
   }
@@ -143,6 +144,19 @@ function yAsc(label, ms, mids) {
       } catch (e) {
         R[n] = null;
         console.log("✗ " + n + "\n  " + String(e.message).split("\n")[0]);
+        failed++;
+      }
+    }
+    // 首条未读定位的时序压力变体：慢接口 / 定位过程中延迟布局。
+    // 断言与基准完全一致，只改变环境，不改期望。
+    for (const [key, extra] of [["resumeMergeUnreadSlow", "slow=900"],
+                                ["resumeMergeUnreadLate", "late=1"]]) {
+      try {
+        R[key] = await runScenario(port, "resumeMergeUnread", profileRoot, extra);
+        console.log("· " + key + " ok");
+      } catch (e) {
+        R[key] = null;
+        console.log("✗ " + key + "\n  " + String(e.message).split("\n")[0]);
         failed++;
       }
     }
@@ -374,14 +388,24 @@ function yAsc(label, ms, mids) {
       assert.notStrictEqual(d.firstVisibleMid, d.anchorMid,
         "gids 不一致的旧位置档案被错误套用了");
     });
-    check("resumeMergeUnread: 首条未读在首屏之外时载入真正起点", () => {
-      const d = R.resumeMergeUnread; assert(d, "用例未跑");
-      assert.strictEqual(d.posMode, "unread", `阅读位置不是第一条未读（${d.posMode}）`);
-      assert.strictEqual(d.atBottom, false, `首条未读定位失败，贴底了（gap=${d.gap}）`);
+    const assertUnreadLanding = (label, d) => {
+      assert(d, `${label}：用例未跑`);
+      assert.strictEqual(d.posMode, "unread", `${label}：阅读位置不是第一条未读（${d.posMode}）`);
+      assert.strictEqual(d.atBottom, false, `${label}：首条未读定位失败，贴底了（gap=${d.gap}）`);
       assert(d.firstUnreadTop != null
         && d.firstUnreadTop >= d.scH * 0.28 && d.firstUnreadTop <= d.scH * 0.75,
-        `首条未读没有居中（top=${d.firstUnreadTop}，视口高=${d.scH}，首条=${d.firstVisibleMid}）`);
-      assert(d.msgCount >= 50, `后台没有续载到最新（msgCount=${d.msgCount}）`);
+        `${label}：首条未读没有居中（top=${d.firstUnreadTop}，视口高=${d.scH}，首条=${d.firstVisibleMid}）`);
+      assert(d.msgCount >= 50, `${label}：后台没有续载到最新（msgCount=${d.msgCount}）`);
+      assert.strictEqual(d.settled, true, `${label}：取样时页面还没真正稳定（settleStable 超时）`);
+    };
+    check("resumeMergeUnread: 首条未读在首屏之外时载入真正起点", () => {
+      assertUnreadLanding("resumeMergeUnread", R.resumeMergeUnread);
+    });
+    check("resumeMergeUnreadSlow: 接口慢 900ms 时定位依然正确", () => {
+      assertUnreadLanding("resumeMergeUnreadSlow", R.resumeMergeUnreadSlow);
+    });
+    check("resumeMergeUnreadLate: 定位过程中行高变化（延迟布局）后锚点仍居中", () => {
+      assertUnreadLanding("resumeMergeUnreadLate", R.resumeMergeUnreadLate);
     });
 
     // ── 断言：「上次看到这里」临时分割线 ──────────────────

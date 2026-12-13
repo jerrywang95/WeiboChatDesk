@@ -2400,6 +2400,22 @@ test("发送闸门：身份未知 / 凭证不一致 / 切换中一律拒绝发�
   assert.strictEqual(c.cpCanSendNow(), false, "没有凭证必须拒绝");
 });
 
+test("实况视频旋转兜底：近方形照片不能被误转 90°", () => {
+  const ctx = vm.createContext({ Math, isFinite });
+  vm.runInContext(extract("liveNeedsRotate"), ctx);
+  const f = ctx.liveNeedsRotate;
+  // 真机踩到的那条：照片 1222×1280、视频 1440×1508（本身是正的）
+  assert.strictEqual(f(1440, 1508, 1222, 1280), false, "近方形不能被当成 90° 错位");
+  assert.strictEqual(f(1308, 1744, 960, 1280), false, "已转正的竖屏视频不能再转");
+  assert.strictEqual(f(960, 1280, 960, 1280), false, "方向一致不动");
+  assert.strictEqual(f(1280, 960, 1280, 960), false, "横屏一致不动");
+  assert.strictEqual(f(1080, 1080, 960, 1280), false, "方形视频无从判断，不动");
+  assert.strictEqual(f(0, 0, 960, 1280), false, "拿不到尺寸时不动");
+  // 真正的 90° 错位（照片 3:4 竖、视频 4:3 横）才补旋转
+  assert.strictEqual(f(1920, 1440, 960, 1280), true);
+  assert.strictEqual(f(1440, 1920, 1280, 960), true);
+});
+
 test("发送键：长按 Enter 的自动重复不产生第二次发送", () => {
   const c = makeComposerCtx({ fns: ["cpKeyAction"] });
   assert.strictEqual(c.cpKeyAction({ key: "Enter", repeat: true }, {}), "repeat");

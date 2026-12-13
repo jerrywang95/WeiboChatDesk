@@ -11,6 +11,11 @@
 
   var Q = new URLSearchParams(location.search);
   var SC = Q.get("s") || "";
+  // 慢速环境模拟（只在用例显式传 ?slow=<ms> 时生效）：给关键接口加固定延迟，
+  // 复现 Windows CI 上「首屏定位 vs 后台续载」的时序竞争。默认 0 = 不改变行为。
+  var SLOW = Math.max(0, Number(Q.get("slow") || 0));
+  var LATE = Q.get("late") === "1";       // 延迟布局：定位过程中改变行高，模拟字体/卡片晚到
+  var TRACE = Q.get("trace") === "1";
   var G1 = 111, G2 = 222;                  // 111 = 左栏，222 = 右栏（mergeGids 顺序）
   var BASE = new Date(2026, 10, 20, 10, 0, 0).getTime();
   var _uid = 5000;
@@ -49,16 +54,16 @@
           send: { enabled: false }, live: { connected: false, state: "idle" },
         }));
       }
-      if (u.indexOf("/api/messages") === 0) return Promise.resolve(jsonResp({ items: FIX.items }));
+      if (u.indexOf("/api/messages") === 0) return delay(jsonResp({ items: FIX.items }));
       if (u.indexOf("/api/newer") === 0) {
         var q = new URLSearchParams(u.split("?")[1] || "");
         var after = Number(q.get("after_ts") || 0);
         var lim = Number(q.get("limit") || 60);
         var gid = Number(q.get("gid") || 0);
         var arr = typeof FIX.newer === "function" ? FIX.newer(after, lim, gid) : (FIX.newer || []);
-        return Promise.resolve(jsonResp({ items: arr }));
+        return delay(jsonResp({ items: arr }));
       }
-      if (u.indexOf("/api/around") === 0) return Promise.resolve(jsonResp({ items: FIX.around || [] }));
+      if (u.indexOf("/api/around") === 0) return delay(jsonResp({ items: FIX.around || [] }));
       if (u.indexOf("/api/linkpreview") === 0) return Promise.resolve(jsonResp(FIX.linkpreview || { ok: false }));
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
@@ -71,6 +76,45 @@
     }
     return realFetch ? realFetch(url, opts) : Promise.resolve(jsonResp({}));
   };
+
+  function delay(resp) {
+    if (!SLOW) return Promise.resolve(resp);
+    return new Promise(function (r) { setTimeout(function () { r(resp); }, SLOW); });
+  }
+
+  // 滚动轨迹（?trace=1）：记录每一次 scrollTo / scrollTop 写入及调用栈，用来定位
+  // 「谁在首条未读定位之后又把视口拽到了底部」。默认关闭，不影响断言。
+  var SCROLL_TRACE = [];
+  function installTrace() {
+    var sc = document.getElementById("msg-scroll");
+    if (!sc || sc.__traced) return;
+    sc.__traced = true;
+    var origScrollTo = sc.scrollTo ? sc.scrollTo.bind(sc) : null;
+    var stack = function () {
+      var ls = String((new Error()).stack || "").split("\n").slice(2, 5);
+      return ls.map(function (x) { return x.trim().replace(/^at\s+/, "").slice(0, 90); }).join(" | ");
+    };
+    sc.scrollTo = function (o) {
+      SCROLL_TRACE.push({ t: Math.round(performance.now()), to: o && o.top, s: stack() });
+      if (SCROLL_TRACE.length > 400) SCROLL_TRACE.shift();
+      if (origScrollTo) return origScrollTo(o);
+      sc.scrollTop = o && o.top;
+    };
+    var d = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
+    if (d && d.get && d.set) {
+      try {
+        Object.defineProperty(sc, "scrollTop", {
+          configurable: true,
+          get: function () { return d.get.call(sc); },
+          set: function (v) {
+            SCROLL_TRACE.push({ t: Math.round(performance.now()), st: v, s: stack() });
+            if (SCROLL_TRACE.length > 400) SCROLL_TRACE.shift();
+            d.set.call(sc, v);
+          },
+        });
+      } catch (e) {}
+    }
+  }
 
   // 假 WebSocket：connectWS 能跑通，但一条真实推送都不会来（测试自己用 __wcd.event 灌）
   function FakeWS(url) {
@@ -225,6 +269,24 @@
   function atBottom() {
     var sc = scNode();
     return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 3;
+  }
+
+  // 等「真正稳定」再取样：catch-up 结束（mode=live、没有更晚的消息）、
+  // 不在跳转稳定期、且 scrollTop 连续 3 次（≈300ms）不变。
+  // 固定 sleep 只能代表「等了一会儿」，代表不了「已经定了」。
+  async function settleStable(maxMs) {
+    var last = -1, same = 0;
+    var end = performance.now() + (maxMs || 12000);
+    while (performance.now() < end) {
+      var st0 = st();
+      if (listNode().classList.contains("jump-stabilize")) { same = 0; await wait(100); continue; }
+      if (st0.mode !== "live" || st0.hasMoreDown) { same = 0; await wait(100); continue; }
+      var top = scNode().scrollTop;
+      if (Math.abs(top - last) < 0.5) same++; else { same = 0; last = top; }
+      if (same >= 3) return true;
+      await wait(100);
+    }
+    return false;
   }
 
   async function booted() {
@@ -747,6 +809,15 @@
   //     必须按各群已读水位找到真正的那条并载入附近，而不是从“最新一页的第一条”开始。
   //     只有一个群有未读、另一群同时间段的消息早已读过：不能拿全范围水位误定位到已读消息。
   def("resumeMergeUnread", async function () {
+    if (LATE) {
+      // 定位窗口内（≈450ms）突然把行高改大：整页高度重排，阅读锚点必须跟着修正。
+      // 这是「延迟布局覆盖阅读锚点」的确定性复现，不依赖网络。
+      setTimeout(function () {
+        var tag = document.createElement("style");
+        tag.textContent = "#msg-list .msg{line-height:2.6 !important}";
+        document.head.appendChild(tag);
+      }, 450);
+    }
     var old = [], latest = [];
     for (var i = 1; i <= 60; i++) old.push(msg(i % 2 ? G1 : G2, i, "旧未读 " + i));
     for (var j = 100; j < 120; j++) latest.push(msg(j % 2 ? G1 : G2, j, "最新 " + j));
@@ -766,7 +837,7 @@
     FIX.bootstrap.groups[1].unread = 30;
     var anchor0 = old[21];                            // 22s，右群第一条未读；前面还有 21 条可滚
     await booted();                                  // 上下文窗口 + 续载完成后 mode=live
-    await wait(500);
+    var settled = await settleStable();              // 等位置真正落定，不用固定 sleep
     var fv = firstVisible();
     var an = byMid(anchor0.mid);
     return {
@@ -779,6 +850,7 @@
       atBottom: atBottom(),
       gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
       msgCount: document.querySelectorAll("#msg-list .msg").length,
+      settled: settled,
     };
   });
 
@@ -898,7 +970,9 @@
       var fn = SCEN[SC];
       if (!fn) throw new Error("未知用例: " + SC);
       FIX.bootstrap = groupsFix();
+      if (TRACE) installTrace();
       RES.data = await fn();
+      if (TRACE) RES.data.trace = SCROLL_TRACE.slice(-80);
     } catch (e) {
       RES.error = String((e && (e.stack || e.message)) || e);
     }

@@ -4036,9 +4036,10 @@
       // 切回视图的定位由 restoreScroll 统一负责（它保存的是切走时的精确锚点），
       // 这里排完版立刻再校正一次，避免先画出一帧旧位置。
       S.restoreFix();
-    } else if (wasAtBottom || bootPin) {
+    } else if ((wasAtBottom || bootPin) && !lineHold
+               && !listEl.classList.contains("jump-stabilize")) {
       scrollToBottom(false, bootPin);
-    } else if (anchor && anchor.getClientRects().length) {
+    } else if (anchor && anchor.getClientRects().length && !lineHold) {
       const r1 = sc.getBoundingClientRect();
       const d = (anchor.getBoundingClientRect().top - r1.top) - anchorOff;
       if (Math.abs(d) > 2) sc.scrollTop += d;
@@ -4238,6 +4239,10 @@
   // 把内容撑高，需要继续贴住底部才不会停在“离最新还有几百 px”的地方。窗口结束（或新消息到达时提前结束）
   // 后就把控制权交还用户——新消息只计数、不滚动（自动跟读关闭时的行为）。
   let pinUntil = 0;
+  // 贴底收敛链的代次：跳转/居中/恢复一旦接管滚动，旧的「继续贴底」链条必须立刻作废。
+  // 否则两条定时链会来回抢 scrollTop（Windows 上表现为首条未读定位完又被拽到底部）。
+  let scrollPinGen = 0;
+  function cancelScrollPin() { scrollPinGen++; pinUntil = 0; }
   function pinBottomWindow(ms) { pinUntil = Math.max(pinUntil, performance.now() + (ms || 3000)); }
   function pinActive() { return !S.userAwayBottom && performance.now() < pinUntil; }
   function bootPinStart() {
@@ -4363,6 +4368,9 @@
   const SCROLL_LOG = [];              // DEBUG: 最近 200 次 scrollToBottom 调用（含调用栈），排查“不该滚时滚了”
   function scrollToBottom(smooth, force) {
     if (force && !bootPin) releaseLineHold(true);   // 明确要求回到底部：撤销线居中锚；首屏加载中的贴底不算用户意图
+    // 正在按锚点居中/恢复（首条未读、上次位置、分割线）：跳转有它自己的锚定循环，
+    // 这里的贴底会和它来回抢 scrollTop。让位，别启动新的收敛链。
+    if (lineHold || S.restoring) return;
     SCROLL_LOG.push({
       t: Math.round(performance.now()), smooth: !!smooth, force: !!force,
       follow: !!S.follow, boot: bootPin, away: !!S.userAwayBottom, mode: S.mode,
@@ -4370,11 +4378,13 @@
     });
     if (SCROLL_LOG.length > 200) SCROLL_LOG.shift();
     const gen = viewGen;
+    const pinGen = ++scrollPinGen;    // 新链条：旧的收敛链（如果有）立即作废
     if (force || bootPin) S.userAwayBottom = false;   // 明确要求回到底部 / 初始贴底：忽略“已上滚”标记
     sc.scrollTo({ top: sc.scrollHeight, behavior: smooth ? "smooth" : "auto" });
     // 内容高度会随图片/卡片加载漂移 → 收敛式修正（不追已经离得很远的用户，也不跟正在看历史的用户抢）
     let tries = 0;
     const tick = () => {
+      if (pinGen !== scrollPinGen) return;   // 已被跳转/居中/恢复接管：链条作废
       if (gen !== viewGen) return;    // 已经切到别的群/视图，旧定时器作废
       // 正在跳到某条消息（第一条未读 / 通知）：跳转有它自己的 1.4s 锚定循环，
       // 这里的强制贴底会把视口每 160ms 拽回底部，和它来回拉扯（实测页面在
@@ -4816,7 +4826,7 @@
     S.userAwayBottom = true;
     S.restoring = false;
     restoreCancel();
-    pinUntil = 0;
+    cancelScrollPin();               // 分割线居中接管滚动：作废在途的贴底链
     const fix = () => {
       if (lineHold !== gen || gen !== viewGen) return;
       updateSeenMark();
@@ -4857,7 +4867,7 @@
     S.userAwayBottom = true;
     S.restoring = false;
     restoreCancel();
-    pinUntil = 0;
+    cancelScrollPin();               // 作废在途的贴底收敛链，落点由这里的锚定循环负责
     const fix = () => {
       if (lineHold !== gen || gen !== viewGen) return;
       const n = pillNode(key);
@@ -4979,6 +4989,7 @@
 
   function restoreScroll(cache) {
     const gen = viewGen;
+    cancelScrollPin();               // 恢复锚点接管滚动：别让贴底链把它拽走
     S.restoring = true;
     S.restoreMoved = false;
     clearTimeout(S._restoreT);
@@ -7808,6 +7819,7 @@
     // 1.4s 的锚定循环：每帧把目标钉在固定视口位置，抵消上方图片/折叠引起的后期高度漂移。
     // opts.top=true：目标贴到视口顶部（吸顶区下面），用于“跳到第一条未读”；默认居中。
     listEl.classList.add("jump-stabilize");
+    cancelScrollPin();               // 跳转接管滚动：旧的贴底收敛链立刻作废
     if (stabRAF) cancelAnimationFrame(stabRAF);
     if (stabWheelAbort) stabWheelAbort();
     try { el.scrollIntoView({ block: "center" }); } catch (e) {}
@@ -11262,6 +11274,18 @@
   // `.m-images.has-live` 是 width:fit-content，但图片的 `max-width:min(300px,100%)`
   // 在固有尺寸计算时百分比退化成 auto，列够宽时 grid 会比图片宽出一截
   // （实测 360px 的正文容器里 grid=360、img=300），旧实现按 grid 铺视频右侧就多出 60px。
+  // 是否需要给实况视频补 90°（兜底用）：
+  //   ① 照片本身明显不是方形（|ln cr| ≥ 0.20，约 aspect ∉ [0.82, 1.22]）；
+  //   ② 视频宽高比与照片**互逆**（|ln vr + ln cr| ≤ 0.10，即 vr ≈ 1/cr）。
+  // 近方形素材两条都不满足，直接返回 false——宁可不动，也不要把正的转歪。
+  function liveNeedsRotate(vw, vh, nw, nh) {
+    if (!vw || !vh || !nw || !nh) return false;
+    const cr = nw / nh, vr = vw / vh;
+    if (!isFinite(cr) || !isFinite(vr) || cr <= 0 || vr <= 0) return false;
+    const mismatch = Math.abs(Math.log(cr));
+    const reciprocal = Math.abs(Math.log(vr) + Math.log(cr));
+    return mismatch >= 0.20 && reciprocal <= 0.10;
+  }
   function attachLive(grid, url) {
     grid.classList.add("has-live");
     const img = grid.querySelector("img.m-image") || grid.querySelector("img");
@@ -11301,15 +11325,11 @@
       const vw = vid.videoWidth, vh = vid.videoHeight;
       const nw = img.naturalWidth, nh = img.naturalHeight;
       const cr = (nw && nh) ? nw / nh : g.w / g.h;   // 照片自身宽高比
-      // 实况视频常带 rotation matrix（例如 -90°：存储 1728×1296 横着放，实际是竖屏拍摄）。
-      // 部分浏览器（尤其 HEVC + 硬件解码）不会应用这个旋转，画面就被横着叠加到竖屏照片上。
-      // 视频宽高比与照片互逆 ⇒ 浏览器没吃到旋转，用 CSS 转回来。
-      // 正方形视频（如 1440×1440 + rotation -90）转 90° 尺寸不变、无从判断，一律不插手。
-      let rot = false;
-      if (vw && vh) {
-        const vr = vw / vh;
-        rot = Math.abs(vr - 1) >= 0.02 && Math.abs(vr * cr - 1) <= 0.12;
-      }
+      // 服务端已经把旋转烘进像素（backend/videofix.py），这里的 CSS 纠正只是
+      // 「没有 ffmpeg / 旧缓存」时的兜底。判据必须严格，否则会误伤：
+      // 近方形照片（如 1222×1280）的 cr≈0.955，视频若也是正的（0.955），
+      // 旧判据 |vr×cr−1|=0.09 ≤ 0.12 会把**正确**的视频再转 90°。
+      const rot = liveNeedsRotate(vw, vh, nw, nh);
       lastRot = rot;
       if (rot) {
         // 旋转 90°：元素自身宽高互换、绕图片中心摆放，旋转后的外接矩形正好等于图片矩形
