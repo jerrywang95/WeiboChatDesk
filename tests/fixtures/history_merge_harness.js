@@ -136,6 +136,11 @@
       localStorage.setItem("wcd.blacklist",
         JSON.stringify({ "111": { mode: "drop", ids: [{ id: 11, name: "甲" }] } }));
     }
+    if (SC === "hiddenTailRead") {
+      // 打开精简折叠：末尾的打招呼会被折叠、防诈提醒会被隐藏
+      localStorage.setItem("wcd.compact", "1");
+      localStorage.setItem("wcd.hidefraud", "1");
+    }
   } catch (e) {}
 
   // ── 页面内工具 ───────────────────────────────────────────
@@ -539,6 +544,46 @@
       scrollTop: sc.scrollTop,
       line: window.__wcd.lineDbg ? window.__wcd.lineDbg() : null,
       mode: st().mode,
+    };
+  });
+
+  // 10. 尾部是隐藏消息（打招呼折叠 / 防诈提醒）：贴底时必须把它们一起算已读，
+  //     否则侧栏角标永远挂着 1（用户 2026-12 反馈）。
+  def("hiddenTailRead", async function () {
+    var items = buildMsgs(0, 29);
+    var greet = [];
+    ["早", "早早", "早上好"].forEach(function (t, i) {
+      greet.push(mkMsg(30 + i, t, { sender_id: 12, sender_name: "乙" }));
+    });
+    var fraudText = "近期出现冒充群主诈骗的情况，请注意不要泄露隐私信息。";
+    var fraud = mkMsg(40, fraudText, {
+      sender_id: 5394206608, sender_name: "粉丝群", kind: "system", system_text: fraudText,
+    });
+    FIX.items = items.concat(greet, [fraud]);
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE - 1000, 222: 0 };
+    FIX.bootstrap.groups[0].unread = 34;
+    READS.length = 0;
+    await booted();
+    await uiSettled();
+    await wait(1400);                       // 700ms 防抖 + 一次提交
+    return {
+      lastTs: FIX.items[FIX.items.length - 1].ts,
+      lastVisibleTs: items[items.length - 1].ts,
+      firstGreetTs: greet[0].ts,
+      read: Number((st().read || {})[111]) || 0,
+      reads: READS.slice(),
+      hiddenNodes: listNode().querySelectorAll(".msg.compact-hidden, .notice-hidden").length,
+      sysHidden: listNode().querySelectorAll(".msg-system.notice-hidden").length,
+      summary: (function () {
+        var s = listNode().querySelector(".compact-summary");
+        return s ? s.textContent : null;
+      })(),
+      mode: st().mode,
+      atBottom: (function () {
+        var sc = scNode();
+        return sc.scrollHeight - sc.scrollTop - sc.clientHeight < 140;
+      })(),
     };
   });
 

@@ -856,6 +856,70 @@ test("readPositionsByGid：中途只认完整露出的消息；贴近底部时�
     "贴底时整屏算已读，水位要推到最新一条");
 });
 
+test("readPositionsByGid：布局未完成的普通消息不能被当成隐藏消息", async () => {
+  const c = makeCtx({ fns: ["readPositionsByGid"] });
+  c.nearBottom = () => true;
+  const a = item(111, 100), b = item(111, 200);
+  c.S.items = [a, b];
+  for (const rects of [[], [{}]]) {
+    c.pillNode = mid => String(mid) === String(a.mid)
+      ? { getClientRects: () => rects, getBoundingClientRect: () => ({ width: 0, height: 0 }) }
+      : { classList: { contains: k => k === "notice-hidden" } };
+    assert.strictEqual(c.readPositionsByGid().has(111), false);
+  }
+});
+
+test("readPositionsByGid：隐藏消息（打招呼 / 反诈 / 黑名单 drop）默认算已读", async () => {
+  const c = makeCtx({ fns: ["readPositionsByGid"] });
+  c.nearBottom = () => false;
+  const a = item(111, 100), b = item(111, 200), d = item(111, 300);
+  const node = (bottom, cls) => ({
+    classList: { contains: (k) => (cls || []).includes(k) },
+    getClientRects: () => [{ width: 10, height: 10 }],
+    getBoundingClientRect: () => ({ top: 0, bottom: bottom, width: 300, height: bottom }),
+  });
+  // ① 尾部成片的隐藏消息（打招呼折叠 / 防诈提醒）：前面都读到了，水位也要跟进，
+  //    否则角标永远挂着 1（用户 2026-12 反馈）
+  c.S.items = [a, b, d];
+  c.pillNode = (mid) => ({ [a.mid]: node(200), [b.mid]: node(0, ["compact-hidden"]),
+                           [d.mid]: node(0, ["notice-hidden"]) })[String(mid)];
+  assert.strictEqual(c.readPositionsByGid().get(111), d.ts, "隐藏的尾部消息要算已读");
+
+  // ② 隐藏消息夹在已读与未读之间：可以推进到它，但不能越过后面没看过的可见消息
+  const e = item(111, 400);
+  c.S.items = [a, b, e];
+  c.pillNode = (mid) => ({ [a.mid]: node(200), [b.mid]: node(0, ["compact-hidden"]),
+                           [e.mid]: node(700) })[String(mid)];
+  assert.strictEqual(c.readPositionsByGid().get(111), b.ts,
+    "隐藏消息后面还有没读到的可见消息时，水位只到隐藏的那条");
+
+  // ③ 更靠后的隐藏消息不能替前面没看过的可见消息「补读」
+  const h = item(111, 500);
+  c.S.items = [a, e, h];
+  c.pillNode = (mid) => ({ [a.mid]: node(200), [e.mid]: node(700),
+                           [h.mid]: node(0, ["compact-hidden"]) })[String(mid)];
+  assert.strictEqual(c.readPositionsByGid().get(111), a.ts,
+    "前面还有没看过的可见消息，隐藏消息不能把水位推过去");
+
+  // ④ 黑名单 drop：渲染前就被剔除（查不到节点），同样不该挂住未读
+  const f = item(111, 600);
+  c.blkDropped = (m) => Number(m.ts) === 600;
+  c.S.items = [a, b, f];
+  c.pillNode = (mid) => ({ [a.mid]: node(200), [b.mid]: node(0, ["compact-hidden"]) })[String(mid)];
+  assert.strictEqual(c.readPositionsByGid().get(111), f.ts, "被 drop 的消息按隐藏处理");
+
+  // ⑤ 合并视图：A 群尾部是隐藏消息、B 群还有没看过的 → 只推进 A
+  c.blkDropped = () => false;
+  const a1 = item(111, 10), ah = item(111, 20), b1 = item(222, 30);
+  c.S.merge = true;
+  c.S.items = [a1, ah, b1];
+  c.pillNode = (mid) => ({ [a1.mid]: node(200), [ah.mid]: node(0, ["compact-hidden"]),
+                           [b1.mid]: node(700) })[String(mid)];
+  const pos = c.readPositionsByGid();
+  assert.strictEqual(pos.get(111), 20, "A 群的隐藏消息算已读");
+  assert.strictEqual(pos.get(222), undefined, "B 群没看到的消息不算已读");
+});
+
 test("doMarkRead：已读结果按发起请求时的群写回", async () => {
   const c = makeCtx({ fns: ["readPositionsByGid", "doMarkRead", "applyUnreadRead"] });
   c.S.current = 111;

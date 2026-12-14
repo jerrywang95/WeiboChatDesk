@@ -135,7 +135,7 @@ function near(label, got, want, tol) {
   const port = srv.address().port;
   const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcd-hm-"));
   const R = {};
-  const names = ["firstFill", "liveBetween", "readingHistory", "midGap", "allHidden", "mergeRemind", "seenMarkSingle", "seenMarkDay", "pillMatchesBadge", "readOnScroll"];
+  const names = ["firstFill", "liveBetween", "readingHistory", "midGap", "allHidden", "mergeRemind", "seenMarkSingle", "seenMarkDay", "pillMatchesBadge", "readOnScroll", "hiddenTailRead"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -253,6 +253,18 @@ function near(label, got, want, tol) {
     const top = Math.max(...d.reads.map(r => Number(r.ts) || 0));
     assert(top > d.before, `提交的水位 ${top} 没有超过进视图时的 ${d.before}`);
     assert.strictEqual(d.after, top, `本地水位没跟上：${d.after} != ${top}`);
+  });
+
+  check("hiddenTailRead: 尾部是折叠招呼 / 防诈提醒时，已读水位也要推到最后一条", () => {
+    const d = R.hiddenTailRead; assert(d, "用例未跑");
+    assert.strictEqual(d.hiddenNodes, 4, `隐藏消息数 ${d.hiddenNodes} != 4（3 条招呼 + 1 条防诈）`);
+    assert(d.summary && d.summary.includes("隐藏了 3 条打招呼信息"),
+      `没有折叠成打招呼汇总条：${d.summary}`);
+    assert.strictEqual(d.atBottom, true, "夹具没有落到底部（贴底是前提）");
+    assert.strictEqual(d.read, d.lastTs,
+      `水位只到 ${d.read}，没跟上最后一条隐藏消息 ${d.lastTs}（角标会一直挂着）`);
+    const top = Math.max(...d.reads.map(r => Number(r.ts) || 0));
+    assert(top >= d.lastTs, `提交的 /api/read 水位 ${top} 没覆盖最后一条 ${d.lastTs}`);
   });
 
   check("seenMarkDay: 边界是当天第一条时，线不横穿日期分隔条", () => {

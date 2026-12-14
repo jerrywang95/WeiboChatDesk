@@ -5647,18 +5647,42 @@
     // 已经在底部（差 <140px）：这一屏就是"看完了"，不再逐条要求下边框完整露出。
     // 否则最后一条只要被输入框/底边切掉几像素就永远不算读，角标一直挂着 1。
     const atBottom = nearBottom();
+    // 每条先分三档：seen=整条露出过视口 / hidden=界面上根本看不到 / wait=看得见但还没读到底。
+    // 折叠（打招呼）与防诈提醒是 display:none，rect 全 0：既挤不进 seen 也不会被「切着」，
+    // 旧写法直接 continue，于是它们永远停在未读里——群里最后几条恰好是招呼/反诈时，
+    // 角标就永远挂着 1 消不掉。口径改为「**隐藏消息默认已读**」。
+    const kind = [];
     for (const m of S.items) {
       const n = pillNode(m.mid);
-      if (!n) continue;
-      // 折叠/防诈隐藏的节点被 CSS 设成不占布局：getBoundingClientRect() 全 0，
-      // bottom=0 会被误判成「完整进入视口」，把屏幕外的正常消息一起标成已读。
+      if (!n) {
+        // 没有节点通常是黑名单 drop（渲染前就剔除）：同样不该把角标挂住；
+        // 其余无节点的情况（没渲染过）保持老口径，不参与已读。
+        kind.push(typeof blkDropped === "function" && blkDropped(m) ? "hidden" : "wait");
+        continue;
+      }
       const cl = n.classList;
-      if (cl && (cl.contains("compact-hidden") || cl.contains("notice-hidden"))) continue;
-      if (typeof n.getClientRects === "function" && !n.getClientRects().length) continue;
+      if (cl && (cl.contains("compact-hidden") || cl.contains("notice-hidden")
+                 || cl.contains("blk-drop"))) { kind.push("hidden"); continue; }
+      // 未完成布局的普通节点也可能没有尺寸，只有明确的隐藏规则能代为推进已读。
+      if (typeof n.getClientRects === "function" && !n.getClientRects().length) { kind.push("wait"); continue; }
       const r = n.getBoundingClientRect();
-      if (r.width === 0 && r.height === 0) continue;
-      if (atBottom || r.bottom <= box.bottom + 0.5) bump(m);
+      if (r.width === 0 && r.height === 0) { kind.push("wait"); continue; }
+      kind.push(atBottom || r.bottom <= box.bottom + 0.5 ? "seen" : "wait");
     }
+    // 水位是「最大值」，所以隐藏消息只能延长**已经读到的前缀**：它前面若还有看得见
+    // 却没读到的消息，越过它就会把那批一起清掉。按群各自维护前缀（合并视图两栏
+    // 节奏不同，同群子序列本身就是时间序）。
+    const prefixOk = new Map();
+    S.items.forEach((m, i) => {
+      const g = Number(m.gid) || Number(S.current) || 0;
+      const k = kind[i];
+      if (k === "seen") { bump(m); prefixOk.set(g, true); return; }
+      if (k === "hidden") {
+        if (prefixOk.get(g) !== false) bump(m);
+        return;
+      }
+      prefixOk.set(g, false);
+    });
     return out;
   }
   async function doMarkRead() {
