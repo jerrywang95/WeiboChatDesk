@@ -856,6 +856,24 @@ test("readPositionsByGid：中途只认完整露出的消息；贴近底部时�
     "贴底时整屏算已读，水位要推到最新一条");
 });
 
+test("切回前台：长列表每轮只扫描一次，缺失节点不触发逐条查询", async () => {
+  const c = makeCtx({ fns: ["pillNode", "readPositionsByGid"] });
+  c.nearBottom = () => true;
+  c.S.items = Array.from({length: 6000}, (_, i) => item(111, i + 1));
+  let scans = 0;
+  c.listEl.querySelector = () => { throw new Error("逐条查询"); };
+  c.listEl.querySelectorAll = () => {
+    scans++;
+    return c.S.items.slice(0, -scans).map(m => ({
+      dataset: { mid: String(m.mid) },
+      getBoundingClientRect: () => ({ bottom: 100, width: 40, height: 20 }),
+    }));
+  };
+  assert.strictEqual(c.readPositionsByGid().get(111), 5999);
+  assert.strictEqual(c.readPositionsByGid().get(111), 5998);
+  assert.strictEqual(scans, 2);
+});
+
 test("readPositionsByGid：布局未完成的普通消息不能被当成隐藏消息", async () => {
   const c = makeCtx({ fns: ["readPositionsByGid"] });
   c.nearBottom = () => true;

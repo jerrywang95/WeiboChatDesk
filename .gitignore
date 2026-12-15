@@ -49,3 +49,7 @@ upgrade-manifest.json
 *.har
 cookies.txt
 config.local.json
+
+desktop/target/
+desktop/out/
+desktop/gen/

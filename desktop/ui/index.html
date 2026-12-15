@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'">
+<title>WeiboChatDesk</title><link rel="stylesheet" href="desk.css"><script src="desk.js" defer></script></head>
+<body>
+<aside>
+<header><svg viewBox="0 0 48 48" width="38"><path d="M9 34Q-5 8 22 7C49 5 49 38 21 38L8 44Z" fill="#d6fb98"/><path stroke="#153f3b" stroke-width="4" stroke-linecap="round" d="M13 23h.1m7 0h.1m7 0h.1"/><circle fill="#ff9464" cx="36" cy="10" r="8"/></svg>WeiboChatDesk</header>
+<svg class="art" viewBox="0 0 480 460" fill="none" aria-hidden="true">
+<defs><linearGradient id="wing" x2="1" y2="1"><stop stop-color="#f1ffd7"/><stop offset="1" stop-color="#b6ef73"/></linearGradient>
+<pattern id="dots" width="23" height="23" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#a4ccba" opacity=".32"/></pattern></defs>
+<circle cx="231" cy="225" r="205" fill="url(#dots)"/>
+<g stroke="#99d5ba" opacity=".23"><circle cx="235" cy="220" r="180"/><circle cx="235" cy="220" r="132"/><ellipse cx="230" cy="228" rx="265" ry="99" transform="rotate(-34 230 228)"/></g>
+<path d="M-20 312Q130 428 196 290Q226 222 153 246C93 266 164 345 257 230" stroke="#c9f1d8" stroke-dasharray="5 8" stroke-width="2"/>
+<circle cx="93" cy="114" r="14" fill="#ffa177"/><circle cx="392" cy="300" r="7" fill="#d9ff95"/>
+<g stroke="#cff698" stroke-width="3" stroke-linecap="round"><path d="M296 64v22m-11-11h22M102 208v14m-7-7h14M323 332v20m-10-10h20"/></g>
+<g transform="rotate(-10 268 197)"><path d="M121 155L394 111L246 219Z" fill="#f6ffec"/><path d="M246 219L394 111L232 285Z" fill="#6aaa8e"/><path d="M232 285L262 202L300 230Z" fill="#93c977"/><path d="M262 202L394 111L332 286Z" fill="url(#wing)"/></g>
+<g fill="#9ed2bb"><circle cx="159" cy="83" r="3"/><circle cx="276" cy="362" r="3"/><circle cx="394" cy="211" r="4"/></g>
+</svg>
+<footer><b>把群聊，留在手边。</b><p>双群时间线 · 本地归档 · 消息搜索</p></footer>
+</aside>
+<main>
+<section id="welcome">
+<div class="eyebrow">桌面版 <span> / </span> 0.6 预览</div>
+<h1>欢迎使用</h1>
+<p>使用微博账号登录，选择想要关注的群聊。<br>聊天记录按账号保存在这台电脑上。</p>
+<button id="login" class="primary"><svg width="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M2 12h20"/></svg>微博扫码登录</button>
+<button id="demo">体验示例群聊</button>
+<small>扫码由微博官方页面完成。如已登录，可直接选择群聊。</small>
+</section>
+<section id="waiting" hidden>
+<div class="pulse"></div><h1>等待扫码确认</h1><p>在微博官方窗口用手机微博扫码并确认。如果显示其他登录方式，请切换到扫码登录。</p>
+<button class="primary" id="raise">显示登录窗口</button><button id="cancel">取消登录</button></section>
+<section id="groups" hidden><div class="eyebrow" id="account"></div><h1>选择群聊</h1>
+<input id="query" aria-label="搜索群聊" placeholder="搜索群名或群号" type="search">
+<div id="list"></div><button class="primary" id="enter">进入聊天</button><button id="back" class="link">返回</button></section>
+<section id="busy" hidden><div class="pulse"></div><h1 id="progress">正在启动</h1><p>请稍候…</p></section>
+<div id="error" role="alert"></div>
+<div class="bottom"><button class="link" id="forget">清除微博登录状态</button><span id="info" role="status">独立客户端 · 非微博官方</span></div>
+</main></body></html>

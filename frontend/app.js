@@ -2897,7 +2897,10 @@
   function mgPlaceGlobal(seq, startBottoms, lastTop0, lastBottom0, lastGid0) {
     // 用小数高度（offsetHeight 会取整）：长列表里每条 ±0.5px 的误差会累积成整栏漂移，
     // 而跨栏定位拿 lastBottom 当基准，漂移会吃掉 8px 余量 → 出现跨栏倒挂。
-    const heights = seq.map((s) => s.node.getBoundingClientRect().height);
+    // 恢复前台时会整表重排。先批量读取可见性和高度，避免每写一次 margin
+    // 就在下一行 getClientRects 时强制浏览器同步布局。
+    const heights = seq.map((s) => s.node.getClientRects().length
+      ? s.node.getBoundingClientRect().height : null);
     const bottoms = Object.assign({}, startBottoms);
     let lastTop = lastTop0 || 0;         // 上一条消息的顶（仅分隔线参考）
     let lastBottom = lastBottom0 || 0;   // 上一条消息的底（严格时序基准）
@@ -2906,7 +2909,7 @@
     const lastPlaced = {};               // 每栏最后一条“真实参与布局”的节点（账本再锚定用）
     let lastNode = null;                 // 全局最后一条
     seq.forEach((s, i) => {
-      if (!s.node.getClientRects().length) { s.node.style.marginTop = "0px"; return; }   // display:none（如被隐藏的防诈提醒）不参与布局
+      if (heights[i] === null) { s.node.style.marginTop = "0px"; return; }   // display:none（如被隐藏的防诈提醒）不参与布局
       const b = bottoms[s.gid] || 0;
       const gap = s.isSep ? 8 : mgGapFloor(s.prev, s.m);
       const ownFloor = b > 0 ? b + gap : 0;   // 栏首从 0 开始
@@ -5519,8 +5522,9 @@
     }
     return best;
   }
-  function pillNode(mid) {
+  function pillNode(mid, snapshot) {
     const k = String(mid);
+    if (snapshot) return snapshot.get(k) || null;
     const cached = pillNodes.get(k);
     if (cached && cached.isConnected) return cached;
     return listEl.querySelector(
@@ -5647,13 +5651,20 @@
     // 已经在底部（差 <140px）：这一屏就是"看完了"，不再逐条要求下边框完整露出。
     // 否则最后一条只要被输入框/底边切掉几像素就永远不算读，角标一直挂着 1。
     const atBottom = nearBottom();
+    // 切回前台会重新计算已读。逐条 querySelector 会反复遍历整棵消息树。
+    // 本轮一次性索引，保留首个匹配节点；不跨重排缓存，也不为缺失节点回扫。
+    const nodes = new Map();
+    for (const node of listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]")) {
+      const key = node.dataset.mid;
+      if (!nodes.has(key)) nodes.set(key, node);
+    }
     // 每条先分三档：seen=整条露出过视口 / hidden=界面上根本看不到 / wait=看得见但还没读到底。
     // 折叠（打招呼）与防诈提醒是 display:none，rect 全 0：既挤不进 seen 也不会被「切着」，
     // 旧写法直接 continue，于是它们永远停在未读里——群里最后几条恰好是招呼/反诈时，
     // 角标就永远挂着 1 消不掉。口径改为「**隐藏消息默认已读**」。
     const kind = [];
     for (const m of S.items) {
-      const n = pillNode(m.mid);
+      const n = pillNode(m.mid, nodes);
       if (!n) {
         // 没有节点通常是黑名单 drop（渲染前就剔除）：同样不该把角标挂住；
         // 其余无节点的情况（没渲染过）保持老口径，不参与已读。
