@@ -1,0 +1,26 @@
+name: Refresh v0.6.0 upgrade notes
+on:
+  push:
+    branches: [codex/notes-060]
+permissions:
+  contents: write
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Update only the release body
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          id=$(gh api "$repo/releases/tags/v0.6.0" --jq .id)
+          gh api "$repo/contents/docs/0.6.0.md?ref=v0.6.0" --jq .content | base64 -d > old.md
+          gh api "$repo/releases/$id" --jq .body > current.md
+          python -c 'from pathlib import Path; assert Path("old.md").read_text().strip() == Path("current.md").read_text().strip()'
+          gh api --method PATCH "$repo/releases/$id" -F body=@notes.md --jq .body > updated.md
+          python -c 'from pathlib import Path; assert Path("updated.md").read_text().strip() == Path("notes.md").read_text().strip()'
