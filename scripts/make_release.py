@@ -121,7 +121,7 @@ HELP_TEXT = """WeiboChatDesk · 微博群聊本地工具（分享包）
 
 使用步骤
   macOS：安装 Python 3.10+，双击 setup.command 配置、start.command 启动；
-  无账号预览双击 demo.command。具体权限与终端操作见 README.md。
+  无账号预览双击 demo.command。具体权限与终端操作见 docs/WEB.md。
   以下 .bat 步骤适用于 Windows。
   1. 安装 Python 3.10+（安装时勾选「Add python.exe to PATH」）。
   2. 双击 setup.bat：粘贴你自己的微博 Cookie，并选择想监控的群。
@@ -453,7 +453,7 @@ def build(ref: str = "HEAD", version_override: str = "",
     print(f"  版本 {release_version}（{release_tag or '开发构建'}）基于 commit {commit}")
     print(f"  文件数 {len(entries)} | 压缩包 {zip_path.stat().st_size / 1024:.0f} KB")
     print("  校验：解压后可运行 start.bat / demo.bat（Windows）或 start.command / demo.command（macOS）；"
-          "升级入口 upgrade.bat / upgrade.command；测试见 README.md。")
+          "升级入口 upgrade.bat / upgrade.command；测试见 docs/WEB.md。")
     return zip_path
 
 

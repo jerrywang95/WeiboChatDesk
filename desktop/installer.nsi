@@ -125,7 +125,11 @@ ready:
   WriteRegStr HKCU "${PREFS}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${PREFS}" "DataDir" "$DataDir"
   WriteRegStr HKCU "${APPKEY}" "InstallLocation" "$INSTDIR"
+!ifdef NATIVE
+  WriteRegStr HKCU "${APPKEY}" "DisplayName" "WeiboChatDesk Desktop"
+!else
   WriteRegStr HKCU "${APPKEY}" "DisplayName" "WeiboChatDesk Desktop Preview"
+!endif
   WriteRegStr HKCU "${APPKEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "${APPKEY}" "DisplayIcon" "$INSTDIR\WeiboChatDesk.exe"
   WriteRegStr HKCU "${APPKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
