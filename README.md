@@ -42,7 +42,7 @@
 
 ## 使用指南
 
-- **桌面版** · [安装、扫码登录与账号管理](https://github.com/jerrywang95/WeiboChatDesk/blob/v0.6.0/desktop/README.md)。运行需要 Microsoft Edge WebView2。
+- **桌面版** · [安装、扫码登录与账号管理](https://github.com/jerrywang95/WeiboChatDesk/blob/main/desktop/README.md)。运行需要 Microsoft Edge WebView2。
 - **网页版** · [首次配置](docs/WEB.md#快速开始) · [升级旧版](docs/WEB.md#更新与升级) · [常见问题](docs/WEB.md#常见问题)。运行需要 Python 3.10 或更高版本。
 - **更多资料** · [功能详解](docs/FEATURES.md) · [更新日志](docs/CHANGELOG.md) · [发布文件与校验值](https://github.com/jerrywang95/WeiboChatDesk/releases/tag/v0.6.0)
 

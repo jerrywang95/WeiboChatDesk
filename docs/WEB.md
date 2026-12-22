@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [快速开始](#快速开始) · [更新与升级](#更新与升级) · [常见问题](#常见问题) · [测试](#测试回归)
 
-本指南适用于 Python 网页版。Windows 桌面版用户请参阅[桌面版指南](https://github.com/jerrywang95/WeiboChatDesk/blob/v0.6.0/desktop/README.md)。
+本指南适用于 Python 网页版。Windows 桌面版用户请参阅[桌面版指南](https://github.com/jerrywang95/WeiboChatDesk/blob/main/desktop/README.md)。
 
 ## 快速开始
 
