@@ -111,34 +111,28 @@ def _secret_hits(data: bytes) -> list[str]:
             break
     return hits
 
-HELP_TEXT = """WeiboChatDesk · 微博群聊本地工具（分享包）
-====================================================
+HELP_TEXT = """WeiboChatDesk · Python 网页版
 
-这是什么？
-  把你加入的微博群聊消息归档到本机，并用一个网页界面浏览：历史秒开、
-  实时接收新消息、搜索、引用跳转、撤回存档等。完全本地运行，数据不上传；
-  新装默认开启真实发送（config.json 里 send_enabled=true，不想用可改成 false）。
+首次使用
+  1. 安装 Python 3.10 或更高版本。Windows 安装时勾选将 Python 加入 PATH。
+  2. 解压到独立目录。第一次运行需联网安装依赖。
+  3. 想先试用，可运行 demo.bat（Windows）或 demo.command（macOS）。
+     演示使用独立数据，无需微博账号。
+  4. 正式使用时运行 setup.bat 或 setup.command，按提示填写自己的微博
+     Cookie 并选群。日常启动运行 start.bat 或 start.command。
+  5. 浏览器访问启动窗口显示的地址。前台服务按 Ctrl+C 停止，
+     Windows 后台服务用 stop.bat 停止。
 
-使用步骤
-  macOS：安装 Python 3.10+，双击 setup.command 配置、start.command 启动；
-  无账号预览双击 demo.command。具体权限与终端操作见 docs/WEB.md。
-  以下 .bat 步骤适用于 Windows。
-  1. 安装 Python 3.10+（安装时勾选「Add python.exe to PATH」）。
-  2. 双击 setup.bat：粘贴你自己的微博 Cookie，并选择想监控的群。
-     选 2 个群可解锁「合并时间线」双栏视图。
-     Cookie 是你账号的登录凭证：只保存在本机，请勿发给任何人。
-  3. 双击 start.bat 启动，浏览器访问窗口里打印的地址
-     （默认 http://127.0.0.1:8766/；按 Ctrl+C 停止服务）。
+升级已有网页版
+  先停止旧服务并备份。在新解压的目录运行 upgrade.bat 或 upgrade.command，
+  按提示选择旧网页版目录。成功后回到旧目录启动。不要选择桌面版安装目录。
 
-  想先不登录看看界面：双击 demo.bat（独立示例数据，不联网、不读写真实配置）。
+数据与隐私
+  备份 config.json、data/ 和自定义的数据目录。数据库和配置可能含有登录凭证，
+  请勿分享。新配置默认允许真实发送，仅浏览可将 send_enabled 设为 false。
+  使用 AI 时，相关消息和上下文会发给指定的服务商。
 
-说明
-  * start/setup/demo 会先检查依赖是否已装齐，已装齐不会重复安装。
-  * 配置损坏或未完成时，启动前自检会提示重新运行 setup.bat（Windows）或 setup.command（macOS）。
-  * 升级到新版：解压新分享包后，双击 upgrade.bat（Windows）或 upgrade.command（macOS）；
-    按提示选择旧版目录。只替换程序文件，聊天记录、配置和外部数据库都会保留，失败自动回滚。
-  * 数据都在本目录 data/ 下；删除该目录即清空（请先确认不再需要）。
-  * 详细功能与配置见 README.md 与 docs/。
+详细步骤见 docs/WEB.md。其他指南见 docs/README.md。
 """
 
 
@@ -453,7 +447,7 @@ def build(ref: str = "HEAD", version_override: str = "",
     print(f"  版本 {release_version}（{release_tag or '开发构建'}）基于 commit {commit}")
     print(f"  文件数 {len(entries)} | 压缩包 {zip_path.stat().st_size / 1024:.0f} KB")
     print("  校验：解压后可运行 start.bat / demo.bat（Windows）或 start.command / demo.command（macOS）；"
-          "升级入口 upgrade.bat / upgrade.command；测试见 docs/WEB.md。")
+          "升级入口 upgrade.bat / upgrade.command；测试见 docs/RELEASING.md。")
     return zip_path
 
 

@@ -1,7 +1,8 @@
 # 微博 WebIM 发送协议（公开黑盒观测整理）
 
 > 依据网页版聊天（`https://api.weibo.com/chat`）可观察到的公开行为整理。
-> 实现代码：`backend/send.py`；界面：`frontend/` 底部发送栏。
+> 本文面向维护者。上游协议示例和项目界面提供的操作范围不同。群聊操作见[发送与互动](FEATURES.md#发送与互动)。
+> Python 版见 `backend/send.py`。Rust 桌面版见 `desktop/core/src/service/write.rs` 和 `desktop/core/src/upload.rs`。
 >
 > 下文 gid / uid / fid / fileToken / 文件名均为**虚构占位**，只说明字段结构，
 > 与任何真实账号、群或消息无关。`source=209678993` 是网页版公开的 appkey 常量。
@@ -30,7 +31,7 @@
   时连接中断，都属于「结果未知」——可能已发出，必须提示用户去群里核对，不能当作失败
   清掉草稿诱导重发，也不要自动重试。上传初始化/分片响应本来就没有消息 ID，不适用这条
   （它们只要求各自的 `fileToken` / `fid`）。
-- **写接口要带页面凭证**：本工具的 `/api/send*`、`/api/recall`、`/api/attitude` 由页面
+- **写接口要带页面凭证**：Python 网页版的 `/api/send*`、`/api/recall`、`/api/attitude` 由页面
   发起（带 `Origin`）时必须带 `sess`（bootstrap 下发的 `send.cred`，即当前 cookie 的
   指纹）。与磁盘 cookie 不一致时返回 409 `identity_changed`：换号后的旧页面不能拿新
   账号发消息。无 `Origin` 的命令行调用仍可用，但仍受「实时连接账号 ≠ 磁盘 cookie」
@@ -179,7 +180,7 @@ content=[动画表情]&id=<gid>&media_type=15&pids=<pid>&return_detail=1
   把 `pic_ids[0]` 当 pid 发 `media_type=15` 同样成立（2026-12 实测）。
 - 只有本地新图（从没上过微博）才需要走第 1 步上传一次；拿到 pid 后可以反复发。
 
-### 4. 本工具映射
+### 4. Python 网页版实现
 
 | 步骤 | 代码 |
 |---|---|
@@ -187,7 +188,7 @@ content=[动画表情]&id=<gid>&media_type=15&pids=<pid>&return_detail=1
 | 发送 | `send_group_sticker`（`media_type=15` + `pids`） |
 | 表情包库 | `backend/stickers.py`：远端条目只存 pid + 预览 URL；本机条目存 blob，首次发送时上传并写回 pid |
 | HTTP | `GET /api/stickers`、`POST /api/stickers/upload`、`POST /api/stickers/from-message`、`POST /api/send/sticker`、`DELETE /api/stickers/{sid}` |
-| 界面 | 表情面板「表情包」页；消息图片左上角「☆」收藏、悬停「↻ 同款」直接复用 |
+| 界面 | 表情面板「我的收藏」；消息图片左上角「☆」收藏、悬停「↻ 同款」直接复用 |
 
 ### 5. 官方自定义表情收藏（与 App 账号级同步）
 
@@ -251,7 +252,7 @@ emotions=[ ... 删除后的完整列表 ... ]
 如果丢掉，下一次 `act=0` 会把它们从账号收藏里删掉。本工具在本地索引中保留它们，
 只在界面展示可发送的 pid 条目。
 
-**只读列表**：接口没有独立的查询方法。`act=1` 传空数组会清空收藏，不能当查询用。
+**读取列表**：接口没有独立的只读查询方法。`act=1` 传空数组会清空收藏，不能当查询用。
 本工具的「同步」用当前列表里第一条 **pid 表情** 发一次 `act=1`（服务端去重），
 从响应换回完整列表；本地没有缓存时先添加一个表情，不能安全拉取。
 
@@ -259,7 +260,7 @@ emotions=[ ... 删除后的完整列表 ... ]
 加回收藏。接口没有只读查询，无法避免，所以界面在同步前会明确提示、并给出探针项。
 不能把「同步」当成无副作用的版本检查。
 
-**会话一致性**：一次操作只读一次 `data/official_session.json`，请求和本地缓存都绑定
+**Python 版会话**：一次操作只读一次 `data/official_session.json`，请求和本地缓存都绑定
 同一个 uid；`act=0` 是整表替换，写操作在进程内串行执行（并发删除会互相撤销）。
 
 **上传**：本机文件先走 `picupload.service.weibo.com/interface/pic_upload.php` 换 pid，
@@ -330,6 +331,8 @@ content=分享视频&fids=<视频 fid>&id=<gid>&return_detail=1&media_type=10
 
 ## 五、私信
 
+仅供核对 Python 辅助函数。群聊界面不提供私信入口。
+
 ```
 POST /webim/2/direct_messages/new.json
 
@@ -379,7 +382,7 @@ text=你好&uid=900000001&is_encoded=0&decodetime=1&extensions={"clientid":"…"
 - 同时给在线端推 **331** 实时事件（`info.ids` = 原 mid，`info.recall_text` = 「XX 撤回了一条消息」），
   **发送者自己的客户端也会收到**。所以本工具不用为「自己撤回」另造本地广播：既有的 331 链路会
   把原消息标成「已撤回」并写入撤回通知；界面另外做一次乐观标记，不等推送。
-- 网页版右键菜单的「撤回」**没有二次确认**，点了立即发请求。
+- 微博网页端的右键菜单行为与本工具不同。WeiboChatDesk 在提交撤回前会弹出确认框。
 
 ## 七、常见问题
 
@@ -388,17 +391,19 @@ text=你好&uid=900000001&is_encoded=0&decodetime=1&extensions={"clientid":"…"
 2. **文件卡片用 `content` 当文件名**：上传时用了临时目录里的 `pid-时间戳-name`，
    群友看到的就是这个名字。必须让 `name` / `content` 都是原始文件名。
 3. **图片只认 jpg/gif/png/bmp/jpeg/tiff**：HEIC（iPhone 照片）要先转 JPEG。
-4. **视频只能是 mp4**：mov/m4v 需要 ffmpeg 转码；时长上限 5 分钟、大小 100MB。
+4. 视频上传以 MP4 为目标，MP4 和 M4V 可直接进入上传流程，其他受支持的格式可能需要 FFmpeg 转换。大小上限为 100 MB。
 5. **`media_type` 是字符串**：表单里 `media_type=0` / `1` / `5` / `10`，发成整数不影响，
    但保持和网页版一致更好排查。
 6. **不要用 multipart 上传整份大文件**：本工具的后端接收用裸 body（`POST /api/send/upload`），
    避免 Web 框架对单个 part 的大小上限，也方便前端用 XHR 显示进度。
 
-## 八、本工具的实现映射
+## 八、实现位置
+
+桌面版的消息写入、表情收藏和附件上传分别见 `desktop/core/src/service/write.rs`、`desktop/core/src/service/official.rs` 和 `desktop/core/src/upload.rs`。下表列出 Python 网页版的对应入口。
 
 | 协议步骤 | 代码 |
 |---|---|
-| 会话 / cookie | `backend/send.py::_session`（`settings.read_cookie`，优先 `.env`） |
+| 会话 / cookie | `backend/send.py::_session`（`settings.read_cookie`，优先读取配置指定的外部 Cookie 文件） |
 | 错误语义 | `_json_or_error`（21301 → `CookieExpiredError`） |
 | 图片/文件上传 | `_upload_attachment` + `_upload_chunk` |
 | 视频上传 + 封面 | `_upload_video` + `_extract_frame` |
@@ -406,13 +411,14 @@ text=你好&uid=900000001&is_encoded=0&decodetime=1&extensions={"clientid":"…"
 | 群聊发送 | `send_group_text` / `send_group_media` / `send_group_sticker` |
 | 表情包库 | `backend/stickers.py`（远端 pid + 本机 blob；本机首次发送时上传换 pid） |
 | 发送后本地归档 | `Pipeline.archive_sent`（解析/入库/媒体/版本失效/失败边界；重复回推 `INSERT OR IGNORE`） |
+| 表态 | `send_group_attitude`、`POST /api/attitude` |
 | 私信 | `send_dm_text` / `send_dm_media` |
 | 撤回 | `recall_group_message`（`_recall_error_text` 负责失败文案） |
 | HTTP 入口 | `POST /api/send`、`POST /api/send/upload`、`POST /api/send/sticker`、`GET /api/send/info`、`POST /api/recall`、`/api/stickers*` |
 | 界面 | `frontend/index.html#composer` + `app.js` 的「发送消息」段；撤回在消息右上角悬停按钮 |
 
-发送成功后本地归档失败（写库/解析异常）时，接口仍返回 `ok:true`（上游确实收下了），
+Python 版发送成功后本地归档失败（写库/解析异常）时，接口仍返回 `ok:true`（上游确实收下了），
 同时带 `archived:false` / `archive_pending:true`；Pipeline 会用这条消息的有效 `mid`
-留下补抓边界，下一次同步或重启即可补回。界面显示「已发送（本地归档待补）」，不能
+留下补抓边界，后续同步会尝试补回。界面显示「已发送（本地归档待补）」，不能
 把它当成可重发的发送失败。实时通道与发送归档对同一条消息走 `INSERT OR IGNORE`，
 只会广播一次。

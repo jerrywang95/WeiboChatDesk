@@ -38,6 +38,6 @@
 
 ---
 
-[功能详解](docs/FEATURES.md) · [更新日志](docs/CHANGELOG.md) · [历史版本与校验文件](https://github.com/jerrywang95/WeiboChatDesk/releases) · [MIT 许可](LICENSE)
+[文档目录](docs/README.md) · [功能详解](docs/FEATURES.md) · [更新日志](docs/CHANGELOG.md) · [历史版本与校验文件](https://github.com/jerrywang95/WeiboChatDesk/releases) · [MIT 许可](LICENSE)
 
 <sub>非微博官方工具。请仅归档自己已加入的群聊，妥善保管登录信息和备份。使用可选的 AI 功能时，相关消息和上下文会发送给你配置的服务。<a href="docs/WEB.md#免责声明">使用须知</a></sub>

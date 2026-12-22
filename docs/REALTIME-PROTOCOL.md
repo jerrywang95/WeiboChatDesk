@@ -1,7 +1,8 @@
 # 微博 WebIM 实时推送协议（公开黑盒观测整理）
 
 > 依据网页版可观察到的公开行为整理，用于互操作性研究与个人备份。
-> 实现代码见 `backend/live.py`。
+> 本文面向维护者，记录微博网页端行为。协议细节可能随服务端变化。日常同步请看[同步与未读](CATCHUP-AND-UNREAD.md)。
+> Python 版见 `backend/live.py`。Rust 桌面版见 `desktop/core/src/service/live.rs` 和 `desktop/core/src/socket.rs`。
 >
 > 下文所有 gid / uid / mid / 昵称 / 时间戳均为**虚构占位**，仅说明字段结构，
 > 与任何真实账号、群或消息无关。
@@ -9,7 +10,7 @@
 ## 概览
 
 微博网页版聊天（`api.weibo.com/chat`）的实时消息使用 **CometD 3.6.2**
-（Bayeux 协议，Java 服务器）实现，传输层优先 **WebSocket**，降级为长轮询。
+（Bayeux 协议）。本工具通过 **WebSocket** 接收推送。下文的 HTTP 示例用于对照微博网页端，不能据此推断客户端支持长轮询回退。
 
 - **端点**：`wss://web.im.weibo.com/im`（WebSocket 直连，握手也走它）
 - **认证**：浏览器 Cookie（`SUB` 等） + 一次 `report.json` 绑定调用
@@ -156,11 +157,13 @@ WebSocket 是否启用由服务端下发的灰度开关控制；协议本身与�
 2. **订阅群频道 → 403**。只订阅自己的 uid 频道，所有群消息都会来
 3. HTTP 形态的 Content-Type 必须是 `application/json`
 4. connect 响应回来要立刻续一条 connect（否则 170s 后连接静默失效）
-5. 多个客户端（网页 + 本工具）可同时在线，互不影响；
+5. 多个客户端可同时在线。历史同步可能影响官方未读标识。
    clientId 更换时页面会上报 `client_id_old`，属正常行为
 
 
 ## 证书链处理
+
+以下自动补链和环境变量说明仅适用于 Python 网页版。
 
 `CERTIFICATE_VERIFY_FAILED` 发生在 TLS 校验阶段，尚未完成 WebSocket/CometD 握手。
 当服务端缺少中间证书时，`backend/tlschain.py` 执行以下回退：

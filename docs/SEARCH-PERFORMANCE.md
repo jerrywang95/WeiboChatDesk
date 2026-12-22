@@ -1,99 +1,58 @@
-# 搜索性能（子串匹配 + 覆盖索引）
+# 搜索性能与复测方法
 
-> 结论：子串搜索（`LIKE '%词%'`）在本地 SQLite 上靠
-> `idx_msg_search(gid, created_at, id, text, sender_id)` 覆盖索引 + 提前 `LIMIT`
-> 收敛。有命中的查询通常几毫秒到几十毫秒；零命中/极低命中需要扫完索引，
-> 耗时随数据量近似线性增长。本文只给出**合成数据**的测法与口径，不引用任何
-> 真实聊天库的规模或统计。
+[用户操作指南](FEATURES.md#搜索与统计) · [构建与测试](RELEASING.md)
 
-## 搜索实现
+## 适用范围
 
-`backend/store.py: search()` 的 SQL（`_search_sql()` 构造，测试直接复用）：
+本文记录 **Python 网页版本地搜索** 的合成数据测试，便于维护者比较查询变化。测试不包含网络、页面渲染、首次建库和媒体加载时间。桌面版使用独立的 Rust 查询实现，不能直接套用下表。
 
-```sql
-SELECT id FROM messages INDEXED BY idx_msg_search
-WHERE text LIKE '%关键词%' ESCAPE '\\' AND gid IN (?,?)
-  [AND sender_id = ?] [AND created_at >= ? ...]
-ORDER BY created_at DESC, id DESC LIMIT 50
-```
-
-- **语义是子串包含**：搜「纠缠的实」能命中「量子纠缠的实验结果」；这是用户习惯（搜片段）。
-- 库里有 `messages_fts`（FTS5，`content=messages`），但**本工具的搜索不走它**。
-- 关键词查询钉住 `idx_msg_search`：`LIKE` 仍然逐行比，但只在索引里比，不回主表读
-  `raw_json`。索引不存在时 `_q()` 自动去掉提示，查询照常（退化为旧行为）。
-
-## 为什么不走 FTS5
-
-| 方案 | 语义 | 说明 |
-| --- | --- | --- |
-| `LIKE '%词%'` + 覆盖索引 | 子串，词中间也能命中 | 有命中时提前停；零命中扫索引 |
-| FTS5 `MATCH '"量子纠缠"'` | 分词/短语，**搜不到片段** | 默认 `unicode61` 把整串汉字当一个 token |
-
-FTS5 默认分词把一整串汉字当一个 token，「量子纠缠」搜不到「量子纠缠的实验结果」。
-要保留子串语义只能用 trigram 分词器，而中文短词（2 字，如「哈哈」）短于 trigram
-的 3 字符窗口，仍然走不了索引；trigram 索引体积也会明显变大。
-所以方案定为「子串语义 + 覆盖索引」，不引 FTS。
-
-## 测法与口径
-
-- 数据：`tests/test_search_plan.py` 现场生成**合成消息**（默认单群 10 万条，
-  `WCD_PERF_ROWS` 可放大）。文本、发送者、时间戳全部随机生成，不含真实聊天内容。
-- 计数口径：`store.search()` 端到端（含二次取行 `_fetch_rows` 与富化），多次取最小值。
-- 缓存：热缓存；冷缓存/机械盘会更慢。
-- 机器差异、SQLite 版本、磁盘都会影响绝对值，以下只用于判断数量级与回归是否变慢。
-
-## 合成库参考结果
-
-10 万条、加索引后（CI 口径）：
-
-| 场景 | 耗时 |
+| 内容 | 代码位置 |
 | --- | --- |
-| 高命中关键词（取 50 条即停） | 5~8 ms |
-| 关键词 + 成员 | ~65 ms |
-| 关键词 + 日期 | ~6 ms |
-| 仅成员 + 日期 | ~8 ms |
+| 网页版查询与筛选 | `backend/store.py` 中的 `search`、`_search_sql` 和 `search_facets` |
+| 桌面版查询与筛选 | `desktop/core/src/search.rs` |
+| 测试数据、计时与执行计划 | `tests/test_search_plan.py` |
 
-查询计划应显示 `USING COVERING INDEX idx_msg_search`（无关键词时仍可能用
-`idx_msg_gid_ctime`）。百万级合成数据下，有命中的查询仍在几十毫秒内；
-零命中/极低命中的全索引扫描会随行数线性增长，这是子串语义的固有代价。
+## 为什么不同搜索的耗时不一样？
 
-## 怎么读结果
+关键词按**连续文字片段**匹配。例如「纠缠的实」可以命中「量子纠缠的实验结果」。按词拆分的全文搜索不一定能找到这样的片段。
 
-- **有命中的查询很快**：`ORDER BY created_at DESC LIMIT 50` 顺着覆盖索引从新到旧扫，
-  凑够 50 条就停。
-- **零命中/极低命中是最坏情况**：必须把目标群的所有索引条目 LIKE 一遍。
-- **HTTP 端到端通常比进程内慢**：服务进程同时跑实时推送/媒体下载，磁盘 I/O 有竞争；
-  `limit` 越小越快，说明耗时随「要扫多少行」增长，不是固定开销。
-- **合并视图**（多个 gid）规划器用 `SEARCH ... USING COVERING INDEX idx_msg_search`
-  + 临时排序，但只在索引里做，不再回主表。
+- **关键词**　常见查询会借助 `idx_msg_search` 在索引内筛选，再读取命中的记录。找到足够结果就可以提前结束。
+- **成员和日期**　可以缩小候选范围。实际使用哪个索引，请以测试输出中的查询计划为准。
+- **结果很少或没有结果**　可能需要检查整个范围。群数量、记录规模、消息长度和磁盘缓存都会影响耗时。
+- **高级筛选**　文件类型、链接平台、域名和其他条件会改变查询计划。叠加条件并不保证更快。
 
-## 高级筛选（类型 / 文件 / 域名 / 时段）
+## 本地复测样例
 
-常用筛选条件与索引如下。
+单群 10 万条合成消息，每次最多返回 50 条。先执行一次查询，再重复测量三次，取最短时间。以下是一次本机运行结果，仅用于说明测量口径。
 
-| 条件 | SQL 口径 | 索引 |
-| --- | --- | --- |
-| 内容类型 | `media_type` / `msg_type` 组合；13 号媒体再看 raw 的 `is_redenvelope` 区分红包/视频 | `idx_msg_gid_mtype_ctime`、`idx_msg_gid_stype_ctime` |
-| 具体成员 | `sender_id=?` | `idx_msg_gid_sender_ctime` |
-| 链接域名 | `link_host=?`（入库时触发器算好，小写、去 www.） | 部分索引 `idx_msg_link_host` |
-| 文件扩展名 | `media_type=5 AND lower(text) LIKE '%.pdf'` | 类型索引 |
-| 时段 | 东八区 `((created_at/1000+28800)%86400)/3600 IN (...)` | 随其他条件 |
-| 更多条件 | 引用/表情/@/表态/length(text) 等 `LIKE`/`length` 条件 | 无（匹配密集时很快） |
-
-类型、扩展名或域名命中较少时，查询可使用候选更少的索引。索引缺失时 `_q()` 会去掉索引提示。
-
-平台和域名筛选先使用 `idx_msg_link_host` 取候选，再按行号读取红包判定需要的数据。遇到红包时沿 `(created_at, id)` 继续补取，直到凑够一页或候选耗尽。域名与平台的下拉计数也会排除红包。
-
-`assistant` 与 `system` 分别按发送者和消息类型筛选。定向筛选可以使用相应索引。
+| 检索条件 | 耗时 |
+| --- | ---: |
+| 中文短词，高命中 | 5.2 ms |
+| 中文短词，低命中 | 3.5 ms |
+| 关键词和成员 | 28.5 ms |
+| 关键词和日期范围 | 5.5 ms |
+| 成员和日期范围，无关键词 | 5.6 ms |
 
 ## 复现方法
 
-```bat
-:: 10 万条合成数据（约 20 秒）
-.venv\Scripts\python.exe -m unittest tests.test_search_plan -v
+在仓库根目录用已安装依赖的 Python 环境执行。默认生成 10 万条消息，测试结束后检查结果数量、片段匹配和成员过滤断言，以及日志中的查询计划。
 
-:: 100 万条合成数据（主要时间在造数据）
-set WCD_PERF_ROWS=1000000 && .venv\Scripts\python.exe -m unittest tests.test_search_plan -v
+```powershell
+.venv\Scripts\python.exe -m unittest tests.test_search_plan -v
 ```
 
-测试同时回归**子串语义**：搜「纠缠的实」（词中间片段）必须命中，按成员筛选必须真的过滤。
+要比较更大的数据量，可在 PowerShell 中临时指定行数。百万条测试主要耗时在生成数据。
+
+```powershell
+$env:WCD_PERF_ROWS = "1000000"
+.venv\Scripts\python.exe -m unittest tests.test_search_plan -v
+Remove-Item Env:WCD_PERF_ROWS
+```
+
+在 macOS 下执行同一测试。
+
+```sh
+WCD_PERF_ROWS=100000 .venv/bin/python -m unittest tests.test_search_plan -v
+```
+
+跨版本比较时，请使用相同的数据量、关键词、筛选条件和运行环境，并分别记录查询耗时与用户实际等待时间。
