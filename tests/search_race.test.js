@@ -179,6 +179,7 @@ function makeSwitchCtx() {
     toast: (m) => toasts.push(m), esc: (s) => String(s == null ? "" : s),
     // 切群现在会刷新右侧面板 / 暂存加载期推送 / 记录被忽略的后续点击
     panelScopeChanged() {},
+    loadGroupMetaFor() {}, scheduleApplyChatBg() {},
     takeLoadBuf: (items) => (Array.isArray(items) ? items.slice() : []),
     flushPendingNav() {},
     pendingNav: null,

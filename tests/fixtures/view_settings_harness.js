@@ -21,8 +21,9 @@
     };
   }
   function group(i, extra) {
+    // 侧栏按最新消息时间倒序；这里让各群时间相同，保持视图设置用例关注的「原配置顺序」
     var g = { gid: G[i], name: NAMES[i], avatar: "", preview: "第 " + (i + 1) + " 个群的最后一条",
-              last_ts: new Date(2026, 10, 20, 10 + i, 0, 0).getTime(),
+              last_ts: new Date(2026, 10, 20, 10, 0, 0).getTime(),
               unread: i === 1 ? 2 : 0, total: 10 + i, member_count: 3 + i };
     for (var k in (extra || {})) g[k] = extra[k];
     return g;

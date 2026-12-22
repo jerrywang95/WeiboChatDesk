@@ -111,6 +111,14 @@
     localStorage.setItem("wcd.gid", String(G1));
     localStorage.setItem("wcd.compact", "0");
     localStorage.setItem("wcd.follow", "0");
+    try {
+      localStorage.setItem("wcd.present", JSON.stringify({
+        v: 4,
+        enhance: { ownerBubble: true, antiRecall: true },
+        optimize: { linkCards: "enhanced", quoteParse: "enhanced", textEnhance: "enhanced", systemTemplate: "enhanced", mediaCards: "enhanced" },
+      }));
+    } catch (e) {}
+
   } catch (e) {}
 
   // ── 假消息 ───────────────────────────────────────────────

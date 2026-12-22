@@ -53,3 +53,9 @@ config.local.json
 desktop/target/
 desktop/out/
 desktop/gen/
+
+# 本地修复备份 / 历史审查记录（不随仓库发布）
+.fixbak-*/
+CODE-FIX-*.md
+CODE-RECHECK-*.md
+CODE-REVIEW-*.md

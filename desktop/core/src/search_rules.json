@@ -1,0 +1,164 @@
+{
+  "kinds": {
+    "text": "(media_type=0 AND msg_type=321 AND sender_id NOT IN (5394206608))",
+    "image": "(media_type=1)",
+    "video": "(media_type IN (10,13) AND (media_type=10 OR url_objects LIKE '%\"object_type\": \"video\"%' OR TRIM(url_objects) IN ('','[]','{}')) AND raw_json NOT LIKE '%\"is_redenvelope\": 1%')",
+    "voice": "(media_type=4)",
+    "file": "(media_type=5)",
+    "link": "(media_type IN (11,13,14) AND (media_type IN (11,14) OR (url_objects NOT LIKE '%\"object_type\": \"video\"%' AND TRIM(url_objects) NOT IN ('','[]','{}') AND raw_json NOT LIKE '%\"is_redenvelope\": 1%')) AND msg_type=321)",
+    "mini": "(media_type=15)",
+    "emoji": "(media_type=9)",
+    "redpacket": "(media_type IN (13,16) AND (media_type=16 OR raw_json LIKE '%\"is_redenvelope\": 1%'))",
+    "weibo": "(msg_type=100)",
+    "recall": "(msg_type IN (331,344))",
+    "system": "(msg_type IN (320,322,323,324,325,327,333,335,337,421,429,499))",
+    "assistant": "(sender_id IN (5394206608))"
+  },
+  "flags": {
+    "quote": "(text LIKE '%「%' AND (text LIKE '%- - -%' OR text LIKE '%---%'))",
+    "mention": "(text LIKE '%@%')",
+    "link": "(url_objects NOT IN ('','[]','{}') OR text LIKE '%http%')",
+    "emoji": "(text LIKE '%[/ee%')",
+    "attitude": "((attitude_data LIKE '%_wcd_live_attitude%' AND attitude_data NOT LIKE '%\"attitudes\": []%') OR (attitude_data NOT LIKE '%_wcd_live_attitude%' AND (attitude_data NOT IN ('','{}') OR raw_json LIKE '%\"attitudes\": [{%')))",
+    "long": "(length(text) >= 100)",
+    "media": "(fid != '')"
+  },
+  "hours": {
+    "night": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "morning": [
+      6,
+      7,
+      8,
+      9,
+      10,
+      11
+    ],
+    "afternoon": [
+      12,
+      13,
+      14,
+      15,
+      16,
+      17
+    ],
+    "evening": [
+      18,
+      19,
+      20,
+      21,
+      22,
+      23
+    ]
+  },
+  "platforms": {
+    "weibo": [
+      "weibo.com",
+      "weibo.cn",
+      "m.weibo.cn",
+      "photo.weibo.com",
+      "s.weibo.com",
+      "video.weibo.com",
+      "service.account.weibo.com",
+      "vipclub.weibo.com",
+      "new.vip.weibo.cn",
+      "mapp.api.weibo.cn",
+      "stock.weibo.cn",
+      "huodong.weibo.cn"
+    ],
+    "wechat": [
+      "mp.weixin.qq.com"
+    ],
+    "bilibili": [
+      "bilibili.com",
+      "m.bilibili.com",
+      "space.bilibili.com",
+      "live.bilibili.com",
+      "b23.tv",
+      "bilibili.tv"
+    ],
+    "zhihu": [
+      "zhihu.com",
+      "zhuanlan.zhihu.com",
+      "s.zhihu.com",
+      "link.zhihu.com"
+    ],
+    "xiaohongshu": [
+      "xiaohongshu.com",
+      "www.xiaohongshu.com",
+      "xhslink.com"
+    ],
+    "douyin": [
+      "douyin.com",
+      "v.douyin.com",
+      "www.douyin.com",
+      "live.douyin.com",
+      "iesdouyin.com",
+      "www.iesdouyin.com"
+    ],
+    "github": [
+      "github.com",
+      "gist.github.com",
+      "raw.githubusercontent.com"
+    ],
+    "youtube": [
+      "youtube.com",
+      "m.youtube.com",
+      "www.youtube.com",
+      "youtu.be"
+    ],
+    "twitter": [
+      "x.com",
+      "twitter.com",
+      "help.x.com"
+    ]
+  },
+  "covers": {
+    "image": "idx_msg_kind_image_text",
+    "link": "idx_msg_kind_link_text",
+    "file": "idx_msg_kind_file_text"
+  },
+  "est": {
+    "image": 70000,
+    "video": 4100,
+    "voice": 200,
+    "file": 1100,
+    "link": 45000,
+    "mini": 11500,
+    "emoji": 800,
+    "redpacket": 2800,
+    "weibo": 100,
+    "recall": 16500,
+    "system": 2000,
+    "assistant": 31000,
+    "text": 920000
+  },
+  "platform_est": {
+    "weibo": 45000,
+    "wechat": 1400,
+    "bilibili": 1400,
+    "zhihu": 200,
+    "xiaohongshu": 110,
+    "douyin": 60,
+    "github": 130,
+    "youtube": 60,
+    "twitter": 20
+  },
+  "labels": {
+    "weibo": "微博",
+    "wechat": "微信公众号",
+    "bilibili": "哔哩哔哩",
+    "zhihu": "知乎",
+    "xiaohongshu": "小红书",
+    "douyin": "抖音",
+    "github": "GitHub",
+    "youtube": "YouTube",
+    "twitter": "X / Twitter"
+  }
+}

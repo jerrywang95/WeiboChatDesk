@@ -29,7 +29,10 @@ def heic_to_jpeg(data: bytes, quality: int = 88, max_side: int = 4096) -> bytes 
         return None
     try:
         from PIL import Image
-        from pillow_heif import register_heif_opener
+        try:
+            from pi_heif import register_heif_opener  # 桌面精简包只需解码
+        except ImportError:
+            from pillow_heif import register_heif_opener
     except Exception as e:                     # 依赖未装：退回原始字节
         log.warning("HEIC 转换缺少 pillow/pillow-heif：%s", e)
         return None

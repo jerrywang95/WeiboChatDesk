@@ -9,6 +9,14 @@
 <body>
 <div id="app">
 
+  <!-- 左侧栏折叠 / 展开：固定在同一个左上角位置，展开和收起时点击坐标一致 -->
+  <button id="side-collapse" class="side-toggle" title="收起群列表" aria-label="收起群列表">
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M7.6 3.5 4.2 8l3.4 4.5M11.8 3.5 8.4 8l3.4 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+  <button id="side-expand" class="side-expand hidden" title="展开群列表" aria-label="展开群列表">
+    <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path d="M8.4 3.5 11.8 8l-3.4 4.5M4.2 3.5 7.6 8l-3.4 4.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </button>
+
   <!-- 左栏：群列表 -->
   <aside id="sidebar">
     <div class="brand">
@@ -17,7 +25,6 @@
         <div class="brand-name">微博群聊</div>
         <div class="brand-sub">本地归档 · 实时接收</div>
       </div>
-      <button id="side-collapse" class="side-toggle" title="收起群列表" aria-label="收起群列表">«</button>
     </div>
 
     <div class="side-search">
@@ -36,21 +43,10 @@
     <div class="group-list" id="group-list"></div>
 
     <div class="side-foot">
-      <button id="btn-read-pos" class="side-settings" type="button"
-              title="阅读位置：切换群聊时停在哪里（回到上次位置 / 第一条未读 / 最新消息）">
-        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.6 1.4h8.8c.66 0 1.2.54 1.2 1.2v12l-5.6-3.2-5.6 3.2v-12c0-.66.54-1.2 1.2-1.2Zm1.2 1.6v8.7l4.4-2.5 4.4 2.5V3H4.8Z"/></svg>
-        <span>阅读位置</span>
-      </button>
-      <button id="btn-group-settings" class="side-settings" type="button"
-              title="监控群设置（选择要归档的群；保存后需要重启服务才生效）">
+      <button id="btn-open-settings" class="side-settings" type="button"
+              title="设置：外观 / 聊天背景 / 阅读与消息 / 通知与过滤 / 群与监控 / AI 与人物 / 关于">
         <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M6.9 1.1h2.2l.3 1.7c.3.1.7.3 1 .5l1.5-.9 1.5 1.6-.9 1.4c.1.3.2.7.2 1.1l1.5.8-.8 2.1-1.7-.1c-.2.3-.5.6-.8.8l.1 1.7-2 .8-.9-1.4a5 5 0 0 1-1.1 0l-.9 1.4-2-.8.1-1.7c-.3-.2-.6-.5-.8-.8l-1.7.1-.8-2.1 1.5-.8c0-.4.1-.8.2-1.1l-.9-1.4L3 2.4l1.5.9c.3-.2.7-.4 1-.5l.3-1.7ZM8 5.4a2.6 2.6 0 1 0 0 5.2 2.6 2.6 0 0 0 0-5.2Z"/></svg>
-        <span>监控群设置</span>
-      </button>
-      <button id="btn-about" class="side-settings side-about" type="button"
-              title="版本与更新：检查 GitHub 上的新版本">
-        <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 1.4a6.6 6.6 0 1 0 0 13.2A6.6 6.6 0 0 0 8 1.4Zm0 2.1a1.05 1.05 0 1 1 0 2.1 1.05 1.05 0 0 1 0-2.1Zm1.1 8.1H6.9v-1h.8V7.5h-.8v-1h2v4.1h.8v1Z"/></svg>
-        <span>版本 <b id="about-version">—</b></span>
-        <span class="side-update-dot hidden" id="about-dot" aria-hidden="true"></span>
+        <span>设置</span>
       </button>
       <div class="live-badge" id="live-badge" title="点击查看实时通道状态">
         <span class="live-dot" id="live-dot"></span>
@@ -63,21 +59,12 @@
   <main id="main">
     <header id="chat-header">
       <div class="chat-title">
-        <button id="side-expand" class="side-expand hidden" title="展开群列表" aria-label="展开群列表">»</button>
         <img id="chat-avatar" class="chat-avatar" alt="" hidden>
         <div class="chat-avatar init hidden" id="chat-avatar-init">—</div>
         <div class="chat-title-text">
           <div class="name" id="chat-name">加载中…</div>
           <div class="sub" id="chat-sub"></div>
         </div>
-        <button id="btn-group-notify" class="chat-notify" type="button" title="本群提醒规则" aria-label="本群提醒规则" hidden>
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 15a2 2 0 0 0 2-2H6a2 2 0 0 0 2 2Zm5.3-4.7-.9-.9V6.5a4.5 4.5 0 0 0-3.5-4.4V1.5a1 1 0 1 0-2 0v.6A4.5 4.5 0 0 0 3.6 6.5v3l-.9.8A1 1 0 0 0 3.4 12h9.2a1 1 0 0 0 .7-1.7Z"/></svg>
-          <span id="cg-notify-dot" class="cg-dot hidden" aria-hidden="true"></span>
-        </button>
-        <button id="btn-group-block" class="chat-notify" type="button" title="本群黑名单" aria-label="本群黑名单" hidden>
-          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
-          <span id="cg-block-dot" class="cg-dot hidden" aria-hidden="true"></span>
-        </button>
       </div>
       <div class="chat-actions">
         <label class="tool-btn date-wrap" title="跳转到日期">
@@ -104,33 +91,6 @@
         </button>
         <button id="btn-sync" class="tool-btn" title="立即同步新消息">
           <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M13.6 6A5.5 5.5 0 0 0 3.2 4.6L2 3v4.5h4.5L5 6.1a4 4 0 0 1 7.4 1.2l1.2-1.3ZM2.4 10a5.5 5.5 0 0 0 10.4 1.4L14 13V8.5h-4.5L11 9.9A4 4 0 0 1 3.6 8.7L2.4 10Z"/></svg>
-        </button>
-        <button id="btn-follow" class="tool-btn" title="自动跟读：新消息到达时自动滚到最新（关闭时停在原处，靠右下角「N 条新消息」手动滑）">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 1.7a.85.85 0 0 1 .85.85v6.6l2.12-2.13a.85.85 0 1 1 1.2 1.2L8.6 11.8a.85.85 0 0 1-1.2 0L3.83 7.22a.85.85 0 1 1 1.2-1.2L7.15 9.15v-6.6A.85.85 0 0 1 8 1.7ZM2.6 13.2h10.8a.9.9 0 0 1 0 1.8H2.6a.9.9 0 0 1 0-1.8Z"/></svg>
-        </button>
-        <button id="btn-compact" class="tool-btn" title="低信息量消息精简（打招呼折叠 / 红包感谢语）">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M2 3.5h12V5H2V3.5Zm1.5 4h9V9h-9V7.5Zm3 4h3V13h-3v-1.5Z"/></svg>
-        </button>
-        <button id="btn-notice" class="tool-btn" title="防诈提醒已隐藏（点击显示）">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 1.6 2.6 3.7v3.8c0 3.3 2.2 5.8 5.4 6.9 3.2-1.1 5.4-3.6 5.4-6.9V3.7L8 1.6Zm3 4.9-3.5 3.6a.7.7 0 0 1-1 0L4.9 8.5a.7.7 0 1 1 1-1l1.1 1.1 3-3.1a.7.7 0 1 1 1 1Z"/></svg>
-        </button>
-        <button id="btn-ptime" class="tool-btn" title="精确时间显示（消息右上角 HH:MM:SS）">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM8 3a5 5 0 1 1 0 10A5 5 0 0 1 8 3Zm-.6 1.8v3.7l3 1.8.6-1.1-2.4-1.4V4.8h-1.2Z"/></svg>
-        </button>
-        <button id="btn-bubble" class="tool-btn" title="消息气泡样式">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 2C4.7 2 2 4.2 2 7c0 1.6.9 3.1 2.3 4V13.5l2.7-1.7c.32.04.66.07 1 .07 3.3 0 6-2.2 6-4.87S11.3 2 8 2Z"/></svg>
-        </button>
-        <button id="btn-attitude" class="tool-btn" title="显示消息表态">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 13.7 3.05 8.9a2.95 2.95 0 0 1 0-4.2 3.05 3.05 0 0 1 4.3 0L8 5.3l.65-.6a3.05 3.05 0 0 1 4.3 0 2.95 2.95 0 0 1 0 4.2L8 13.7Z"/></svg>
-        </button>
-        <button id="btn-namecolor" class="tool-btn" title="人名颜色：彩色（点击切换为深灰）">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 1.5a6.5 6.5 0 0 0 0 13c.86 0 1.5-.62 1.5-1.42 0-.38-.15-.72-.4-.97-.24-.25-.39-.59-.39-.98 0-.8.65-1.43 1.45-1.43h1.09a3.25 3.25 0 0 0 3.25-3.26C14.5 3.66 11.6 1.5 8 1.5Zm-3.1 6.1a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2Zm3.1-2.5a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2Zm3.4 1.2a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2ZM5.6 11.6a1.1 1.1 0 1 1 0-2.2 1.1 1.1 0 0 1 0 2.2Z"/></svg>
-        </button>
-        <button id="btn-notify" class="tool-btn" title="新消息桌面通知（总开关）；按群细分请点群名旁的小铃铛">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 15a2 2 0 0 0 2-2H6a2 2 0 0 0 2 2Zm5.3-4.7-.9-.9V6.5a4.5 4.5 0 0 0-3.5-4.4V1.5a1 1 0 1 0-2 0v.6A4.5 4.5 0 0 0 3.6 6.5v3l-.9.8A1 1 0 0 0 3.4 12h9.2a1 1 0 0 0 .7-1.7Z"/></svg>
-        </button>
-        <button id="btn-theme" class="tool-btn" title="切换深浅主题">
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M8 1a7 7 0 1 0 0 14A7 7 0 0 0 8 1Zm0 12.6V2.4a5.6 5.6 0 0 1 0 11.2Z"/></svg>
         </button>
         <button id="btn-tools-more" class="tool-btn tools-ctrl" title="更多操作" aria-label="更多操作" aria-haspopup="true" aria-expanded="false" hidden>
           <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.4 8a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0Zm6.2 0a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0Zm6.2 0a1.6 1.6 0 1 1-3.2 0 1.6 1.6 0 0 1 3.2 0Z"/></svg>
@@ -169,6 +129,7 @@
     </div>
     <div id="ctx-loading" class="hidden">正在加载上下文…</div>
     <div id="jump-back" class="hidden" title="返回跳转前的消息（可多次返回）">↩ 返回引处<span id="jump-back-n"></span></div>
+    <button id="latest-btn" class="hidden" type="button" title="回到最新消息">回到最新</button>
 
     <!-- 分享挑选条：挑消息时顶替发送栏的位置（发送栏此刻被隐藏） -->
     <div id="share-bar" class="hidden" role="toolbar" aria-label="分享消息">
@@ -235,38 +196,28 @@
             <button type="button" class="cp-emoji-tab active" data-emoji-tab="hot" role="tab" aria-selected="true">热门</button>
             <button type="button" class="cp-emoji-tab" data-emoji-tab="fav" role="tab" aria-selected="false">我的收藏</button>
           </div>
-          <span class="cp-emoji-note hidden"></span>
         </div>
         <div id="cp-emoji-grid" class="cp-emoji-grid" role="tabpanel" aria-label="微博表情"></div>
         <div id="cp-fav-pane" class="cp-fav-pane hidden" role="tabpanel" aria-label="我的收藏">
           <div class="cp-fav-tools">
             <button type="button" id="cp-fav-add" class="mini-btn">＋ 添加本机图片/GIF</button>
+            <span class="cp-fav-tip">本地收藏 · 不与 APP 同步 · 点消息上的「☆」收藏图片/表情 · 点一下直接发送（GIF/动图按动画表情发送）</span>
           </div>
           <div id="cp-fav-grid" class="cp-fav-grid"></div>
-          <div id="cp-fav-empty" class="cp-fav-empty hidden">还没有收藏。可以把本机图片/GIF 加进来，或点消息图片左上角的「☆」收藏。</div>
+          <div id="cp-fav-empty" class="cp-fav-empty hidden">还没有本地收藏。可以点「＋ 添加本机图片/GIF」，或点消息图片/动画表情左上角的「☆」收藏。</div>
           <div id="cp-fav-status" class="cp-fav-status" role="status"></div>
-        </div>
-        <div id="cp-sticker-pane" class="cp-sticker-pane hidden" role="tabpanel" aria-label="表情包">
-          <div class="cp-sticker-tools">
-            <button type="button" id="cp-sticker-add" class="mini-btn">＋ 添加自定义表情</button>
-            <span class="cp-sticker-tip">点群里的表情「☆」收藏 · 点表情直接发送（首次发送时自动上传）</span>
-          </div>
-          <div id="cp-sticker-grid" class="cp-sticker-grid"></div>
-          <div id="cp-sticker-empty" class="cp-sticker-empty hidden">还没有表情。上传本机 GIF/图片，或点群里动画表情左上角的「☆」收藏。</div>
-          <div id="cp-sticker-status" class="cp-sticker-status" role="status"></div>
         </div>
         <div id="cp-official-pane" class="cp-official-pane hidden" role="tabpanel" aria-label="官方收藏">
           <div class="cp-official-tools">
             <button type="button" id="cp-official-sync" class="mini-btn">⟳ 同步</button>
             <button type="button" id="cp-official-add" class="mini-btn">＋ 上传到官方收藏</button>
-            <span class="cp-official-tip">与手机 App 的自定义表情收藏同步 · 点表情直接发送</span>
+            <span class="cp-official-tip">与手机 App 同步 · 删除会同步到 App · 点表情直接发送</span>
           </div>
           <div id="cp-official-grid" class="cp-official-grid"></div>
           <div id="cp-official-empty" class="cp-official-empty hidden">还没有官方收藏。上传图片/GIF，或在手机 App 里添加后点「同步」。</div>
           <div id="cp-official-status" class="cp-official-status" role="status"></div>
         </div>
         <input type="file" id="cp-fav-input" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" multiple hidden>
-        <input type="file" id="cp-sticker-input" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" multiple hidden>
         <input type="file" id="cp-official-input" accept=".png,.jpg,.jpeg,.gif,.webp,image/png,image/jpeg,image/gif,image/webp" multiple hidden>
       </div>
     </div>
@@ -556,6 +507,35 @@
   </div>
 </dialog>
 
+<!-- 聊天记录归档文件保存位置 -->
+<dialog id="storage-dialog" class="gs-dialog" aria-labelledby="storage-title" aria-describedby="storage-desc">
+  <div class="gs-box">
+    <div class="gs-head">
+      <div class="gs-head-text">
+        <div id="storage-title" class="gs-title">修改归档保存位置</div>
+        <div id="storage-desc" class="gs-sub">填写聊天记录归档文件（SQLite）的完整保存路径；填写目录时自动使用默认文件名 <code id="storage-default-name">messages.db</code>。保存后会先记录新位置，重启应用 / 后台服务时自动迁移现有归档并生效。</div>
+      </div>
+      <button id="storage-close" type="button" class="gs-x" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+    <div class="gs-body">
+      <div class="storage-field">
+        <label for="storage-input" class="storage-label">归档文件路径</label>
+        <div class="storage-row">
+          <input id="storage-input" class="storage-input" type="text" spellcheck="false" autocomplete="off" placeholder="例如 D:\WeiboChatData\messages.db">
+          <button id="storage-pick" type="button" class="mini-btn storage-pick" title="选择文件夹，自动填入归档文件保存路径">选择文件夹…</button>
+        </div>
+      </div>
+      <div id="storage-current" class="storage-current"></div>
+      <div id="storage-status" class="gs-status" role="status" aria-live="polite"></div>
+    </div>
+    <div class="gs-foot">
+      <span id="storage-selection" class="gs-selection"></span>
+      <button id="storage-cancel" type="button" class="mini-btn">取消</button>
+      <button id="storage-save" type="button" class="primary-btn">保存</button>
+    </div>
+  </div>
+</dialog>
+
 <!-- 视图级设置：左侧列表显示哪些群（只存本机，即时生效） -->
 <dialog id="list-groups-dialog" class="gs-dialog" aria-labelledby="lg-title" aria-describedby="lg-desc">
   <div class="gs-box">
@@ -720,7 +700,32 @@
   </div>
 </dialog>
 
-<!-- 群聊消息黑名单：本群指定成员的发言默认打码 / 隐藏（只存本机） -->
+<!-- 群聊消息黑名单：本群指定成员的发言按五档呈现（默认隐藏，只存本机） -->
+<dialog id="raw-dialog" class="gs-dialog raw-dialog" aria-labelledby="raw-title" aria-describedby="raw-sub">
+  <div class="gs-box">
+    <div class="gs-head">
+      <div class="gs-head-text">
+        <div id="raw-title" class="gs-title">原始消息</div>
+        <div id="raw-sub" class="gs-sub"></div>
+      </div>
+      <button id="raw-close" type="button" class="gs-x" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+    <div class="gs-body">
+      <div class="raw-tabs" role="tablist" aria-label="原始消息内容">
+        <button id="raw-tab-text" type="button" class="raw-tab is-active" role="tab" aria-selected="true">原文文本</button>
+        <button id="raw-tab-json" type="button" class="raw-tab" role="tab" aria-selected="false">原始 JSON</button>
+        <button id="raw-copy" type="button" class="mini-btn" title="复制当前内容">复制</button>
+      </div>
+      <pre id="raw-body" class="raw-body" tabindex="0"></pre>
+      <div id="raw-note" class="gs-hint"></div>
+    </div>
+    <div class="gs-foot">
+      <span class="gs-selection"></span>
+      <button id="raw-done" type="button" class="primary-btn">关闭</button>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="blk-dialog" class="gs-dialog blk-dialog" aria-labelledby="blk-title" aria-describedby="blk-desc">
   <div class="gs-box">
     <div class="gs-head">
@@ -738,17 +743,25 @@
           <span id="blk-mode-note" class="gs-section-note"></span>
         </div>
         <div class="nf-modes" role="radiogroup" aria-label="黑名单消息显示方式">
-          <label class="nf-mode" id="blk-mode-blur-card">
-            <input type="radio" name="blk-mode" value="blur" id="blk-mode-blur">
-            <span><b>打码</b><small>内容模糊、仍占原位；点一下看原文</small></span>
+          <label class="nf-mode" id="blk-mode-raw-card">
+            <input type="radio" name="blk-mode" value="raw" id="blk-mode-raw">
+            <span><b>原文</b><small>直接显示接口原始正文</small></span>
           </label>
-          <label class="nf-mode" id="blk-mode-hide-card">
+          <label class="nf-mode" id="blk-mode-capsule-card">
+            <input type="radio" name="blk-mode" value="capsule" id="blk-mode-capsule">
+            <span><b>胶囊</b><small>收成一条官方风格小胶囊；点开可看全文</small></span>
+          </label>
+          <label class="nf-mode" id="blk-mode-compact-card">
+            <input type="radio" name="blk-mode" value="compact" id="blk-mode-compact">
+            <span><b>精简</b><small>保留头像与发言人，正文压缩成一行摘要</small></span>
+          </label>
+          <label class="nf-mode" id="blk-mode-fold-card">
+            <input type="radio" name="blk-mode" value="fold" id="blk-mode-fold">
+            <span><b>折叠</b><small>连续多条合并成一个可展开的汇总胶囊</small></span>
+          </label>
+          <label class="nf-mode blk-mode-wide" id="blk-mode-hide-card">
             <input type="radio" name="blk-mode" value="hide" id="blk-mode-hide">
-            <span><b>直接隐藏</b><small>收成一行「已隐藏」；点一下展开原文</small></span>
-          </label>
-          <label class="nf-mode blk-mode-wide" id="blk-mode-drop-card">
-            <input type="radio" name="blk-mode" value="drop" id="blk-mode-drop">
-            <span><b>完全不显示</b><small>像没收到这条消息一样，不留任何「点开」入口</small></span>
+            <span><b>隐藏</b><small>完全隐藏：像没收到这条消息一样，不留任何「点开」入口</small></span>
           </label>
         </div>
       </section>
@@ -764,7 +777,7 @@
       </section>
 
       <p id="blk-hint" class="gs-hint"></p>
-      <p class="gs-note">只对本群生效；只影响本机显示，消息照常接收并归档。名单里的发言默认打码 / 隐藏 / 完全不显示；前两种点一下即可查看原文，第三种不留入口。</p>
+      <p class="gs-note">只对本群生效；只影响本机显示，消息照常接收并归档。名单里的发言默认隐藏；也可改用原文 / 胶囊 / 精简 / 折叠（与「消息呈现」同一套五档）。「消息呈现」面板里还能给名单里的每位成员单独指定档位。</p>
     </div>
 
     <div class="gs-foot">
@@ -774,6 +787,622 @@
     </div>
   </div>
 </dialog>
+
+<!-- 消息呈现：统一「减弱 / 增强」设置面板 -->
+<dialog id="present-dialog" class="gs-dialog pr-dialog" aria-labelledby="pr-title" aria-describedby="pr-desc">
+  <div class="gs-box">
+    <div class="gs-head">
+      <div class="gs-head-text">
+        <div id="pr-title" class="gs-title">消息呈现</div>
+        <div id="pr-desc" class="gs-sub">把各类「减弱 / 加强」入口收在一处：每个小类可选 原文 / 胶囊 / 精简 / 折叠 / 隐藏 五档，并含消息展示优化开关；上方实时预览原文与当前加工效果，改完立刻生效，设置只存本机。</div>
+      </div>
+      <button id="pr-close" class="gs-x" type="button" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+
+    <div class="gs-body pr-body">
+      <div class="pr-tabs" role="tablist" aria-label="消息呈现分类">
+        <button type="button" class="pr-tab is-active" id="pr-tab-reduce" role="tab" aria-selected="true" aria-controls="pr-pane-reduce">减弱</button>
+        <button type="button" class="pr-tab" id="pr-tab-enhance" role="tab" aria-selected="false" aria-controls="pr-pane-enhance">加强</button>
+        <span class="pr-tab-thumb" aria-hidden="true"></span>
+      </div>
+
+      <div id="pr-preview" class="pr-preview" aria-live="polite" aria-label="样式效果预览"></div>
+
+      <div id="pr-pane-reduce" class="pr-pane" role="tabpanel" aria-labelledby="pr-tab-reduce">
+        <div id="pr-sections"></div>
+
+        <section class="gs-section pr-sec" id="pr-blk-sec">
+          <h3 class="pr-sec-title">按发言人减弱 · 本群黑名单</h3>
+          <p id="pr-blk-note" class="pr-sec-note"></p>
+          <div id="pr-blk-body"></div>
+        </section>
+      </div>
+
+      <div id="pr-pane-enhance" class="pr-pane" role="tabpanel" aria-labelledby="pr-tab-enhance" hidden>
+        <section class="gs-section pr-sec">
+          <h3 class="pr-sec-title">加强消息提醒</h3>
+          <p class="pr-sec-note">让重要消息更醒目，或主动弹系统通知。</p>
+          <div class="pr-rows">
+            <div class="pr-row">
+              <div class="pr-row-main">
+                <div class="pr-row-label">防撤回（保留被撤回消息原文）</div>
+                <div class="pr-row-desc">开启：实时收到撤回通知时保留原文并标注「已撤回」；关闭：被撤回的消息原位变为系统提示「某某某 撤回了一条消息」，不再显示原文</div>
+              </div>
+              <div class="pr-row-ctl">
+                <label class="nf-switch" title="防撤回：保留被撤回消息原文">
+                  <input type="checkbox" id="pr-anti-recall" aria-label="防撤回（保留被撤回消息原文）">
+                  <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                </label>
+              </div>
+            </div>
+            <div class="pr-row">
+              <div class="pr-row-main">
+                <div class="pr-row-label">群主消息橙色气泡</div>
+                <div class="pr-row-desc">用橙色气泡高亮群主的消息；关闭后按普通群友样式显示（「群主」标签仍保留）</div>
+              </div>
+              <div class="pr-row-ctl">
+                <label class="nf-switch" title="群主消息橙色气泡">
+                  <input type="checkbox" id="pr-owner-bubble" aria-label="群主消息橙色气泡">
+                  <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                </label>
+              </div>
+            </div>
+            <div class="pr-row">
+              <div class="pr-row-main">
+                <div class="pr-row-label">新消息桌面通知</div>
+                <div class="pr-row-desc" id="pr-notify-desc">页面隐藏时用系统通知提醒；提醒范围可按群细分（关注的人 / @我 / 群主管理员 / 特邀嘉宾 / 关键词 / 红包）</div>
+              </div>
+              <div class="pr-row-ctl">
+                <label class="nf-switch" title="新消息桌面通知（总开关）">
+                  <input type="checkbox" id="pr-notify" aria-label="新消息桌面通知">
+                  <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                </label>
+              </div>
+            </div>
+          </div>
+          <div class="pr-sub-row">
+            <select id="pr-notif-group" class="st-select" aria-label="选择要设置提醒规则的群"></select>
+            <span id="pr-notif-rule" class="pr-sub-note"></span>
+            <button id="pr-notif-edit" type="button" class="mini-btn">编辑提醒规则…</button>
+          </div>
+        </section>
+
+        <p class="gs-hint">胶囊条 / 折叠都能点一下看原文；「完全隐藏」不占位置、不留入口（搜索 / 引用直跳时自动放行）。以上减弱 / 加强设置统一在本面板调整，不再在工具栏单独放入口；「恢复默认」可一键还原。</p>
+      </div>
+    </div>
+
+    <div class="gs-foot">
+      <span id="pr-foot-note" class="gs-selection">设置立即生效并保存在本机</span>
+      <button id="pr-reset" type="button" class="mini-btn">恢复默认</button>
+      <button id="pr-done" type="button" class="primary-btn">完成</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 统一设置面板：外观 / 聊天背景 / 阅读与消息 / 通知与过滤 / 群与监控 / 账号与关于 -->
+<dialog id="settings-dialog" class="gs-dialog st-dialog" aria-labelledby="st-title" aria-describedby="st-desc">
+  <div class="gs-box st-box">
+    <div class="gs-head">
+      <div class="gs-head-text">
+        <div id="st-title" class="gs-title">设置</div>
+        <div id="st-desc" class="gs-sub">外观、背景、阅读、提醒、群管理、AI 与人物档案和关于都在这里；修改立即生效，只保存在本机。</div>
+      </div>
+      <button id="st-close" type="button" class="gs-x" title="关闭 (Esc)" aria-label="关闭">✕</button>
+    </div>
+    <div class="st-body">
+      <nav id="st-nav" class="st-nav" role="tablist" aria-label="设置分类">
+        <button type="button" class="st-nav-item is-active" role="tab" aria-selected="true" data-st-tab="appearance">外观</button>
+        <button type="button" class="st-nav-item" role="tab" aria-selected="false" data-st-tab="background">聊天背景</button>
+        <button type="button" class="st-nav-item" role="tab" aria-selected="false" data-st-tab="reading">阅读与消息</button>
+        <button type="button" class="st-nav-item" role="tab" aria-selected="false" data-st-tab="notify">通知与过滤</button>
+        <button type="button" class="st-nav-item" role="tab" aria-selected="false" data-st-tab="groups">群与监控</button>
+        <button type="button" class="st-nav-item" role="tab" aria-selected="false" data-st-tab="ai">AI 与人物</button>
+        <button type="button" class="st-nav-item" role="tab" aria-selected="false" data-st-tab="about">账号与关于</button>
+      </nav>
+      <div class="st-panes">
+        <!-- 外观 -->
+        <section class="st-pane" data-st-pane="appearance" role="tabpanel">
+          <div class="st-sec">
+            <h3 class="st-sec-title">主题</h3>
+            <p class="st-sec-note">界面默认使用橙色作为强调色；下面可以换深浅模式，也可以把整套橙色换成你喜欢的主题色。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">深浅模式</div>
+                  <div class="st-row-desc">浅色适合白天，深色适合夜间；切换立即生效。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <div class="st-seg" id="st-theme-seg" role="group" aria-label="深浅模式">
+                    <button type="button" data-st-theme="light">浅色</button>
+                    <button type="button" data-st-theme="dark">深色</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-sec">
+            <h3 class="st-sec-title">主题色</h3>
+            <p class="st-sec-note">修改后，按钮、选中态、链接、提及、群主气泡/标签、高亮等所有橙色都会一起变成新颜色。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">预设主题色</div>
+                  <div class="st-row-desc">点一下立即切换整套强调色（默认橙 / 蓝 / 绿 / 紫 / 粉 / 红 / 青）。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <div class="st-swatches" id="st-accent-swatches" aria-label="主题色预设">
+                    <button type="button" class="st-swatch default is-active" data-st-accent="" title="默认橙色" aria-label="默认橙色"></button>
+                    <button type="button" class="st-swatch" data-st-accent="#3b82f6" title="#3b82f6 蓝色" style="background:#3b82f6"></button>
+                    <button type="button" class="st-swatch" data-st-accent="#10b981" title="#10b981 绿色" style="background:#10b981"></button>
+                    <button type="button" class="st-swatch" data-st-accent="#8b5cf6" title="#8b5cf6 紫色" style="background:#8b5cf6"></button>
+                    <button type="button" class="st-swatch" data-st-accent="#ec4899" title="#ec4899 粉色" style="background:#ec4899"></button>
+                    <button type="button" class="st-swatch" data-st-accent="#e5533d" title="#e5533d 红色" style="background:#e5533d"></button>
+                    <button type="button" class="st-swatch" data-st-accent="#0ea5e9" title="#0ea5e9 青色" style="background:#0ea5e9"></button>
+                  </div>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">自定义主题色</div>
+                  <div class="st-row-desc">用取色器选任意颜色；旁边的色号就是当前值。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <label class="st-color-pick" title="自定义主题色">
+                    <input type="color" id="st-accent-color" value="#fa7d00" aria-label="自定义主题色">
+                    <span>自定义</span>
+                  </label>
+                  <span id="st-accent-val" class="st-code">默认橙色</span>
+                  <button type="button" id="st-accent-reset" class="mini-btn">恢复默认橙色</button>
+                </div>
+              </div>
+            </div>
+            <div class="st-accent-preview" id="st-accent-preview">
+              <button type="button" class="primary-btn">主按钮</button>
+              <span class="st-link">@链接 / 用户名</span>
+              <span class="st-pill">选中态</span>
+              <span class="st-owner-preview">群主气泡</span>
+            </div>
+          </div>
+
+          <div class="st-sec">
+            <h3 class="st-sec-title">消息外观</h3>
+            <div class="st-rows">
+              <div class="st-row st-row-fs" id="st-msgfs-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">消息文字大小</div>
+                  <div class="st-row-desc">80%–160% 无级调节（1% 步进）：拖动滑杆、点 ± 或直接输入百分比；正文、昵称、引用、卡片和系统提示会一起缩放，图片与侧栏不缩放。</div>
+                </div>
+                <div class="st-row-ctl st-fs-ctl">
+                  <button type="button" id="st-msgfs-dec" class="mini-btn st-fs-step" title="减小 1%" aria-label="减小 1%">−</button>
+                  <input type="range" id="st-msgfs-range" min="80" max="160" step="1" value="100" aria-label="消息文字大小百分比">
+                  <button type="button" id="st-msgfs-inc" class="mini-btn st-fs-step" title="增大 1%" aria-label="增大 1%">＋</button>
+                  <label class="st-fs-num" title="直接输入百分比（80–160）">
+                    <input type="number" id="st-msgfs-num" min="80" max="160" step="1" value="100" inputmode="numeric" aria-label="消息文字大小百分比">
+                    <span>%</span>
+                  </label>
+                  <button type="button" id="st-msgfs-reset" class="mini-btn">默认</button>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">人名颜色</div>
+                  <div class="st-row-desc">深灰更克制；彩色按用户固定配色，方便区分发言人。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <div class="st-seg" id="st-namecolor-seg" role="group" aria-label="人名颜色">
+                    <button type="button" data-st-namecolor="gray">深灰</button>
+                    <button type="button" data-st-namecolor="color">彩色</button>
+                  </div>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">消息气泡</div>
+                  <div class="st-row-desc">给消息加上气泡底色（群主为橙色气泡）。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <label class="nf-switch" title="消息气泡">
+                    <input type="checkbox" id="st-bubble" aria-label="消息气泡">
+                    <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                  </label>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">精确时间</div>
+                  <div class="st-row-desc">在消息右上角显示 HH:MM:SS。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <label class="nf-switch" title="精确时间">
+                    <input type="checkbox" id="st-ptime" aria-label="精确时间">
+                    <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="st-fs-preview" aria-hidden="true">
+              <div class="st-fs-preview-head"><b>群友</b><span>示例消息</span></div>
+              <div class="st-fs-preview-text" id="st-msgfs-preview">这是一条示例消息：文字大小会实时应用在聊天区的正文、昵称、引用、卡片和系统提示上。</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 聊天背景 -->
+        <section class="st-pane" data-st-pane="background" role="tabpanel" hidden>
+          <div class="st-sec">
+            <h3 class="st-sec-title">聊天背景</h3>
+            <p class="st-sec-note">可以给所有群设一个默认背景，也可以给某个群单独设。某个群单独设置后优先使用该群背景，其余群继续跟随全局默认。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">设置对象</div>
+                  <div class="st-row-desc">选「全局默认」对所有群生效；选具体群只覆盖这个群。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <select id="st-bg-target" class="st-select" aria-label="背景设置对象"></select>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">背景类型</div>
+                  <div class="st-row-desc" id="st-bg-mode-desc">纯色或图片；按群设置时可选「跟随全局」。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <div class="st-seg" id="st-bg-modes" role="group" aria-label="背景类型">
+                    <button type="button" data-st-bg-mode="none" id="st-bg-mode-none">默认</button>
+                    <button type="button" data-st-bg-mode="color" id="st-bg-mode-color">纯色</button>
+                    <button type="button" data-st-bg-mode="image" id="st-bg-mode-image">图片</button>
+                  </div>
+                </div>
+              </div>
+              <div class="st-row" id="st-bg-color-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">纯色背景</div>
+                  <div class="st-row-desc">浅色/柔和底色在无气泡模式下文字更易读。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <div class="st-swatches" id="st-bg-swatches" aria-label="纯色预设">
+                    <button type="button" class="st-swatch" data-st-bg-color="#fdf2e3" title="#fdf2e3" style="background:#fdf2e3"></button>
+                    <button type="button" class="st-swatch" data-st-bg-color="#eef6ff" title="#eef6ff" style="background:#eef6ff"></button>
+                    <button type="button" class="st-swatch" data-st-bg-color="#eefaf2" title="#eefaf2" style="background:#eefaf2"></button>
+                    <button type="button" class="st-swatch" data-st-bg-color="#f5f0ff" title="#f5f0ff" style="background:#f5f0ff"></button>
+                    <button type="button" class="st-swatch" data-st-bg-color="#fff1f2" title="#fff1f2" style="background:#fff1f2"></button>
+                    <button type="button" class="st-swatch" data-st-bg-color="#f2f4f7" title="#f2f4f7" style="background:#f2f4f7"></button>
+                    <button type="button" class="st-swatch" data-st-bg-color="#1f2430" title="#1f2430" style="background:#1f2430"></button>
+                  </div>
+                  <label class="st-color-pick">
+                    <input type="color" id="st-bg-color" value="#fdf2e3" aria-label="纯色背景颜色">
+                    <span>自定义</span>
+                  </label>
+                  <span id="st-bg-color-val" class="st-code">#fdf2e3</span>
+                </div>
+              </div>
+              <div class="st-row" id="st-bg-image-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">图片背景</div>
+                  <div class="st-row-desc">选一张本地图片（自动缩小压缩后只保存在本机）；图片上会加一层浅雾保证文字可读。</div>
+                </div>
+                <div class="st-row-ctl st-bg-actions">
+                  <input type="file" id="st-bg-file" accept="image/*" hidden>
+                  <button type="button" id="st-bg-choose" class="mini-btn">选择图片…</button>
+                  <button type="button" id="st-bg-image-clear" class="mini-btn">清除图片</button>
+                  <span id="st-bg-image-note" class="st-bg-note"></span>
+                </div>
+              </div>
+            </div>
+            <div class="st-bg-preview" id="st-bg-preview">
+              <div class="st-bg-msg">这是聊天背景预览：消息会显示在背景之上。</div>
+              <span class="st-bg-note" id="st-bg-preview-note"></span>
+            </div>
+            <div class="st-sub-btn">
+              <button type="button" id="st-bg-reset" class="mini-btn">恢复此对象默认</button>
+              <span class="st-muted">全局默认 = 无背景；按群设置默认 = 跟随全局</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 阅读与消息 -->
+        <section class="st-pane" data-st-pane="reading" role="tabpanel" hidden>
+          <div class="st-sec">
+            <h3 class="st-sec-title">阅读位置</h3>
+            <p class="st-sec-note">切换群聊时停在哪里；只影响本机阅读位置，选完立即生效。合并时间线使用同一套规则。</p>
+            <div id="st-readpos-list" class="st-radio-list" role="radiogroup" aria-label="切换群聊时的阅读位置"></div>
+          </div>
+          <div class="st-sec">
+            <h3 class="st-sec-title">阅读与互动</h3>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">自动跟读</div>
+                  <div class="st-row-desc">开启：新消息到达自动滚到最新；关闭：停在原处，靠右下角「N 条新消息」手动滑。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <label class="nf-switch" title="自动跟读">
+                    <input type="checkbox" id="st-follow" aria-label="自动跟读">
+                    <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                  </label>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">显示消息表态</div>
+                  <div class="st-row-desc">在消息下方显示官方表态（表情/点赞等）和 +1 计数。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <label class="nf-switch" title="显示消息表态">
+                    <input type="checkbox" id="st-attitude" aria-label="显示消息表态">
+                    <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                  </label>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">消息呈现</div>
+                  <div class="st-row-desc">系统提示 / 红包 / 早安晚安 / 黑名单的减弱方式，以及防撤回、群主气泡、桌面通知等加强项，在专门面板里逐项设置。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-present" class="mini-btn">打开消息呈现设置…</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 通知与过滤 -->
+        <section class="st-pane" data-st-pane="notify" role="tabpanel" hidden>
+          <div class="st-sec">
+            <h3 class="st-sec-title">桌面通知</h3>
+            <p class="st-sec-note">页面在后台时用系统通知提醒；是否提醒哪些消息，可以再按群细调。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">新消息桌面通知</div>
+                  <div class="st-row-desc">开启时页面隐藏才弹系统通知；关闭后所有群都不弹。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <label class="nf-switch" title="新消息桌面通知">
+                    <input type="checkbox" id="st-notify" aria-label="新消息桌面通知">
+                    <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="st-sec">
+            <h3 class="st-sec-title">本群规则</h3>
+            <p class="st-sec-note">先选择要设置的群，再编辑提醒规则或黑名单；不要求当前聊天停在该群，合并视图下也能直接改。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">设置对象</div>
+                  <div class="st-row-desc">选择一个群，下面的提醒规则和黑名单都针对它生效。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <select id="st-rule-group" class="st-select" aria-label="提醒规则设置对象"></select>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">本群提醒规则</div>
+                  <div class="st-row-desc" id="st-notify-group-desc">关注的人 / @我 / 群主管理员 / 特邀嘉宾 / 关键字 / 红包。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-notif" class="mini-btn">编辑提醒规则…</button>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">本群黑名单</div>
+                  <div class="st-row-desc" id="st-block-group-desc">指定成员的发言默认隐藏；可选原文 / 胶囊 / 精简 / 折叠，仍可在原位点开。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-block" class="mini-btn">打开黑名单…</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 群与监控 -->
+        <section class="st-pane" data-st-pane="groups" role="tabpanel" hidden>
+          <div class="st-sec">
+            <h3 class="st-sec-title">群与监控</h3>
+            <p class="st-sec-note">管理要归档哪些群、左侧显示哪些群，以及合并时间线的群顺序。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">监控群设置</div>
+                  <div class="st-row-desc">从已加入的群里勾选要监控的群；保存后需要重启服务才生效。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-groups" class="mini-btn">管理监控群…</button>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">左侧显示的群</div>
+                  <div class="st-row-desc">只隐藏左侧列表条目，不影响归档与实时接收。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-listfilter" class="mini-btn">选择显示的群…</button>
+                </div>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">合并时间线</div>
+                  <div class="st-row-desc">选 2–4 个群合并显示，并调整左右的排列顺序。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-merge" class="mini-btn">配置合并显示…</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- AI 与人物 -->
+        <section class="st-pane" data-st-pane="ai" role="tabpanel" hidden>
+          <div class="st-sec">
+            <h3 class="st-sec-title">AI 服务（OpenAI 兼容接口）</h3>
+            <p class="st-sec-note">填写你自己的 API Key 后，「AI 解读」和「用 AI 更新人物档案」即可使用。默认接 DeepSeek，也可以改成任何 OpenAI 兼容接口；配置只保存在本机 config.json，界面只显示打码提示。</p>
+            <div class="st-ai-state" id="st-ai-state">读取中…</div>
+            <div class="st-form">
+              <div class="st-form-row">
+                <label for="st-ai-base">服务地址（Base URL）</label>
+                <input id="st-ai-base" class="st-input" type="url" spellcheck="false" autocomplete="off" placeholder="https://api.deepseek.com/v1">
+                <div class="st-field-note" id="st-ai-origin-note">修改服务地址（协议 / 主机 / 端口）后，原 API Key 不会自动沿用，需要重新填写；确需沿用请勾选下方「重新绑定」。</div>
+              </div>
+              <div class="st-form-row">
+                <label for="st-ai-model">模型</label>
+                <input id="st-ai-model" class="st-input" type="text" spellcheck="false" autocomplete="off" placeholder="deepseek-flash">
+              </div>
+              <div class="st-form-row">
+                <label for="st-ai-key">API Key</label>
+                <div class="st-key-row">
+                  <input id="st-ai-key" class="st-input" type="password" spellcheck="false" autocomplete="new-password" placeholder="输入 API Key">
+                  <button type="button" id="st-ai-key-toggle" class="mini-btn">显示</button>
+                </div>
+                <div class="st-field-note" id="st-ai-key-hint">未配置</div>
+                <label class="st-check" id="st-ai-rebind-wrap" hidden><input type="checkbox" id="st-ai-rebind-key"> 我确认把现有密钥明确重新绑定到新服务地址（仅在信任新服务时勾选）</label>
+                <label class="st-check"><input type="checkbox" id="st-ai-key-clear"> 清除已保存的 Key（停用当前密钥，需重新填写）</label>
+              </div>
+              <div class="st-form-row">
+                <label for="st-ai-tavily">Tavily API Key（可选，用于联网查证）</label>
+                <input id="st-ai-tavily" class="st-input" type="password" spellcheck="false" autocomplete="new-password" placeholder="不填则关闭联网查证">
+                <div class="st-field-note" id="st-ai-tavily-hint">未配置</div>
+                <label class="st-check"><input type="checkbox" id="st-ai-tavily-clear"> 清除配置文件里已保存的 Tavily Key</label>
+              </div>
+              <div class="st-form-row">
+                <label for="st-ai-proxy">AI 请求代理（可选）</label>
+                <input id="st-ai-proxy" class="st-input" type="text" spellcheck="false" autocomplete="off" placeholder="留空跟随系统代理；例如 http://127.0.0.1:7890">
+              </div>
+            </div>
+            <div class="st-actions">
+              <button type="button" id="st-ai-save" class="primary-btn st-btn-inline">保存 AI 配置</button>
+              <span id="st-ai-save-status" class="gs-status st-inline-status"></span>
+            </div>
+            <p class="gs-hint">保存后立即生效，无需重启。只修改模型或 API 路径会沿用当前来源的密钥；修改协议、主机或端口后原 API Key 会自动停用，需重新填写或明确重新绑定。出于安全考虑，禁止向非本机的明文 HTTP 地址发送密钥。使用 AI 时，选中的聊天内容与人物档案素材会发送给你配置的模型服务商。</p>
+          </div>
+
+          <div class="st-sec">
+            <h3 class="st-sec-title">AI 功能怎么用</h3>
+            <div class="st-ai-guide">
+              <div class="st-ai-guide-item"><b>AI 解读</b>：在聊天记录里划选一段文字，点击浮出的「✨ AI 解读」；也可以点「解读整条」让它读整条消息。AI 会连同前后约 15 条上下文解释黑话、缩写、梗和省略内容，右侧面板还能继续追问。</div>
+              <div class="st-ai-guide-item"><b>联网查证</b>：在 AI 解读面板输入框左侧点「🌐」开启；开启后每轮先用 Tavily 搜索资料再回答。需要填写上面的 Tavily API Key；不填不影响普通解读。</div>
+              <div class="st-ai-guide-item"><b>人物档案</b>：点击群聊头像进入完整档案；在下方打开「悬停头像显示人物档案卡」后，鼠标停在头像上还会弹出人物档案简卡（默认关闭）。档案是本地 <code>profiles/&lt;uid&gt;.md</code>，只存本机。下方可修改提示词，或选择成员用 AI 根据聊天记录更新档案（旧版自动备份）。</div>
+            </div>
+          </div>
+
+          <div class="st-sec">
+            <h3 class="st-sec-title">人物小传 / 人物档案</h3>
+            <p class="st-sec-note">人物档案是按成员整理的小传：简介、档案卡、特征、时间线、修正记录、经典台词。它可以由你手动编写，也可以让 AI 根据聊天记录一键生成/更新。下面的默认提示词可以自由修改，用 AI 更新时会严格按你填写的提示词调用当前配置的模型。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">悬停头像显示人物档案卡</div>
+                  <div class="st-row-desc">鼠标停在群聊头像上时弹出跟随指针的人物档案简卡（简介 + 档案卡前 3 条）。默认关闭；关闭时点击头像仍可进入完整档案。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <label class="nf-switch" title="悬停头像显示人物档案卡">
+                    <input type="checkbox" id="st-pf-hover" aria-label="悬停头像显示人物档案卡">
+                    <span class="nf-switch-track" aria-hidden="true"><span></span></span>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="st-field-note st-pf-dir">档案目录：<code id="st-pf-dir" class="st-path">读取中…</code> <span id="st-pf-dir-meta"></span></div>
+            <div class="st-form-row st-prompt-row">
+              <label for="st-pf-prompt">人物档案更新提示词（可修改）</label>
+              <textarea id="st-pf-prompt" class="st-textarea" rows="10" spellcheck="false"></textarea>
+              <div class="st-prompt-tools">
+                <button type="button" id="st-pf-prompt-save" class="mini-btn">保存提示词</button>
+                <button type="button" id="st-pf-prompt-reset" class="mini-btn">恢复默认提示词</button>
+                <span id="st-pf-prompt-status" class="gs-status st-inline-status"></span>
+              </div>
+            </div>
+            <div class="st-form-row">
+              <label for="st-pf-target-filter">选择要更新的人物</label>
+              <div class="st-pf-pick">
+                <input id="st-pf-target-filter" class="st-input" type="search" spellcheck="false" autocomplete="off" placeholder="筛选昵称或 UID…">
+                <select id="st-pf-target" class="st-select st-pf-select" size="4" aria-label="人物档案更新对象"></select>
+              </div>
+              <div class="st-field-note" id="st-pf-target-info">读取成员列表…</div>
+            </div>
+            <div class="st-actions">
+              <button type="button" id="st-pf-update" class="primary-btn st-btn-inline" disabled>用 AI 更新 TA 的人物档案</button>
+              <button type="button" id="st-pf-view" class="mini-btn" hidden>查看当前档案 ›</button>
+              <span id="st-pf-update-status" class="gs-status st-inline-status"></span>
+            </div>
+            <p class="gs-hint">点击后会读取该成员在本机归档里的发言节选与现有档案，发送到上面配置的 AI 服务，结果写入本机 <code>profiles/&lt;uid&gt;.md</code>。更新前会把旧档案备份到 <code>profiles/_backups/</code>；还没有档案时会新建一份。返回可能需要几十秒，请保持窗口打开。</p>
+          </div>
+        </section>
+
+        <!-- 账号与关于 -->
+        <section class="st-pane" data-st-pane="about" role="tabpanel" hidden>
+          <div class="st-sec">
+            <h3 class="st-sec-title">存储位置</h3>
+            <p class="st-sec-note">聊天记录归档文件（SQLite）的保存位置。修改后先记录新位置，重启应用 / 后台服务时会自动把现有归档迁移过去并生效。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">聊天记录归档文件</div>
+                  <div class="st-row-desc"><code id="st-storage-path" class="st-path">读取中…</code><span id="st-storage-sub" class="st-storage-sub"></span></div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-storage" class="mini-btn">修改位置…</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="st-sec">
+            <h3 class="st-sec-title">账号与关于</h3>
+            <div class="st-rows">
+              <div class="st-row">
+                <div class="st-row-main">
+                  <div class="st-row-label">版本与更新</div>
+                  <div class="st-row-desc">当前版本 <b id="st-version">—</b>；检查 GitHub 上的新版本。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-open-about" class="mini-btn">查看版本与更新…</button>
+                </div>
+              </div>
+              <div class="st-row" id="st-account-row" hidden>
+                <div class="st-row-main">
+                  <div class="st-row-label">切换账号</div>
+                  <div class="st-row-desc">关闭当前聊天窗口并返回账号选择；本地聊天记录会保留。</div>
+                </div>
+                <div class="st-row-ctl">
+                  <button type="button" id="st-switch-account" class="mini-btn">切换账号…</button>
+                </div>
+              </div>
+            </div>
+            <p class="gs-hint">设置只保存在本机浏览器/WebView 的本地存储，不上传云端，也不会写进消息数据库。带「恢复默认」的项目可单独还原。</p>
+          </div>
+        </section>
+      </div>
+    </div>
+    <div class="gs-foot">
+      <span class="gs-selection">设置立即生效并保存在本机</span>
+      <button id="st-done" type="button" class="primary-btn">完成</button>
+    </div>
+  </div>
+</dialog>
+
+<!-- 兼容旧脚本/测试的隐藏控件：界面上不再单独露出，统一从「设置」进入 -->
+<div id="compat-controls" class="compat-hidden" aria-hidden="true">
+  <button id="btn-follow" type="button"></button>
+  <button id="btn-present" type="button"></button>
+  <button id="btn-ptime" type="button"></button>
+  <button id="btn-bubble" type="button"></button>
+  <button id="btn-attitude" type="button"></button>
+  <button id="btn-namecolor" type="button"></button>
+  <button id="btn-theme" type="button"></button>
+  <button id="btn-read-pos" type="button"></button>
+  <button id="btn-group-settings" type="button"></button>
+  <button id="btn-switch-account" type="button" hidden></button>
+  <button id="btn-about" type="button"><span id="about-version">—</span><span id="about-dot" class="side-update-dot hidden"></span></button>
+</div>
 
 <!-- 分享图片预览 -->
 <div id="share-modal" class="hidden" role="dialog" aria-modal="true" aria-label="分享图片">

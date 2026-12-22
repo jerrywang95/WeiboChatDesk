@@ -8,6 +8,9 @@ from pathlib import Path
 
 from . import settings
 
+# Set only by the packaged desktop launcher. The web edition remains standalone.
+_native = None
+
 
 def _db_path() -> Path:
     """已读状态库路径（演示模式可指向单独的文件，避免污染真实状态）。"""
@@ -22,6 +25,8 @@ def _conn() -> sqlite3.Connection:
 
 
 def init():
+    if _native is not None:
+        return _native.init(_db_path())
     c = _conn()
     try:
         c.execute("""
@@ -37,6 +42,8 @@ def init():
 
 
 def get_all() -> dict[int, int]:
+    if _native is not None:
+        return _native.get_all(_db_path())
     c = _conn()
     try:
         return {r["gid"]: r["last_read_ts"] for r in c.execute("SELECT gid, last_read_ts FROM group_state")}
@@ -47,6 +54,8 @@ def get_all() -> dict[int, int]:
 def mark_read(gid: int, ts: int | None = None) -> int:
     """把某群的已读水位推进到 ts（单调递增）。返回新的水位。"""
     ts = int(ts if ts is not None else time.time() * 1000)
+    if _native is not None:
+        return _native.mark_read(_db_path(), int(gid), ts, int(time.time() * 1000))
     c = _conn()
     try:
         c.execute("""

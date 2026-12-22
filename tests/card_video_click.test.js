@@ -178,4 +178,43 @@ function ok(cond, label) {
   ok(v.plays === 0, "已脱离文档的视频不应再被 play");
 }
 
+// 7. 卡片内视频右侧空白（.c-video 块容器内、缩略图外）点击应打开原博，不能吞掉
+{
+  const opened = [];
+  function node(cls) {
+    return {
+      nodeType: 1,
+      matches(sel) {
+        return String(sel).split(",").some((s) => {
+          s = s.trim();
+          if (!s.startsWith(".") || /\s/.test(s)) return false;   // 本测试只模拟简单类选择器
+          return s.slice(1) === cls;
+        });
+      },
+    };
+  }
+  function fakeEl(tag) {
+    const listeners = {};
+    return {
+      tagName: tag.toUpperCase(), className: "", dataset: {}, style: {},
+      addEventListener(type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); },
+      fire(type, ev) { (listeners[type] || []).forEach((fn) => fn(ev)); },
+    };
+  }
+  const ctx = vm.createContext({
+    console, window: { open(u, t, f) { opened.push([u, t, f]); } },
+    el: (tag) => fakeEl(tag), shareHttpsUrl: (u) => u,
+  });
+  vm.runInContext(extract("clickWithin"), ctx);
+  vm.runInContext(extract("cardElFor"), ctx);
+  const card = vm.runInContext("cardElFor", ctx)({ has_video: true }, "https://weibo.com/123");
+  const blank = node("c-video");
+  card.fire("click", { composedPath: () => [blank, card] });
+  ok(opened.length === 1 && opened[0][0] === "https://weibo.com/123",
+    "点击 .c-video 内缩略图右侧空白应打开原博（window.open 未被调用或 URL 不对）");
+  const vid = node("m-video-card");
+  card.fire("click", { composedPath: () => [vid, card] });
+  ok(opened.length === 1, "点击真正的视频缩略图不应触发打开原博");
+}
+
 console.log(`cardVideoClick: ${n} 项全部通过`);

@@ -51,6 +51,7 @@ DEFAULTS = {
         "tavily_api_key": "",
         "http_proxy": "",       # 留空=跟随系统环境代理；指定则 AI/检索请求走该代理（如 http://127.0.0.1:7890）
         "max_tokens": 2000,
+        "profile_prompt": "",   # 留空=使用内置默认人物档案提示词
     },
 }
 
@@ -162,6 +163,10 @@ def get() -> dict:
         _config = load_config()
         DATA_DIR.mkdir(parents=True, exist_ok=True)
     return _config
+
+
+def is_demo() -> bool:
+    return _env_truthy("WEIBOCHATDESK_DEMO")
 
 
 _weibo_ready = False

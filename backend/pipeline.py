@@ -31,6 +31,7 @@ import sys
 from . import settings
 from . import store
 
+_native = None
 log = logging.getLogger("weibochatdesk.pipeline")
 
 # 这些消息的 mid 不是「消息游标」：331 撤回通知在推送里没有 id 时，解析器用
@@ -751,6 +752,8 @@ class Pipeline:
         }, ensure_ascii=False)
         conn = None
         try:
+            if _native is not None:
+                return json.loads(_native.update_attitude(self.cfg["db_path"], gid_i, mid_s, payload))
             conn = self.wdb.get_conn()
             row = conn.execute(
                 "SELECT gid FROM messages WHERE mid=? LIMIT 1", (mid_s,)).fetchone()
@@ -827,6 +830,51 @@ class Pipeline:
         """raws: REST 格式消息或 CometD 推送 data 对象列表。返回新入库消息。"""
         return self._handle_raw_report(raws, default_gid)["new"]
 
+    def prefetch_newest(self, gids=None, count: int = 50) -> dict[int, int]:
+        """多群同步前先把每个群的最新一页入库并推送（返回 {gid: 新增条数}）。
+
+        与桌面 Rust 版 `prefetch_newest()` 同口径：合并视图/多群首次同步时，
+        如果按群顺序把第 1 个群最多 20 页旧历史翻完才轮到第 2 个群，第 2 个群的
+        最新消息要晚很多才出现，双栏时间线会反复重排跳动。先并行于各群深度补抓
+        前拉一遍最新页，让所有群的最新消息先上屏；后续 catch_up 再翻旧历史
+        （第一页重复抓取由 INSERT OR IGNORE 去重，不会重复计数/重复推送）。
+        失败静默：真正的错误由后续 catch_up 按原逻辑报告。
+        """
+        try:
+            cookie, _src = settings.read_cookie()
+        except Exception as e:
+            log.debug("prefetch_newest read_cookie: %s", e)
+            return {}
+        if not cookie:
+            return {}
+        if gids is None:
+            gids = self.cfg.get("watched_gids") or []
+        try:
+            ids = [int(g) for g in gids]
+        except Exception:
+            return {}
+        if len(ids) < 2:
+            return {}
+        crawler = self.crawler
+        try:
+            session = crawler.make_session(cookie)
+        except Exception as e:
+            log.debug("prefetch_newest make_session: %s", e)
+            return {}
+        out: dict[int, int] = {}
+        for gid in ids:
+            try:
+                msgs = crawler.fetch_messages(session, gid, count=count)
+                if not msgs:
+                    continue
+                rep = self._handle_raw_report(msgs, default_gid=gid)
+                n = len(rep.get("new") or [])
+                if n:
+                    out[gid] = n
+            except Exception as e:
+                log.debug("prefetch_newest gid=%s: %s", gid, e)
+        return out
+
     def catch_up(self, gid: int, max_pages: int = 30) -> dict:
         """增量补齐：从最新往前翻页，翻到与「断线前已归档」的边界衔接为止。"""
         with self._catchup_locks_guard:
@@ -892,6 +940,7 @@ class Pipeline:
         # 只要解析失败，对应位置就停在失败页之前；下一轮重新抓到这一页、解析通过后继续。
         phase1_failed = False
         deep_failed = False
+        native = _native.Catchup(boundary, resume_cursor, prev_top, up_cursor) if _native else None
         for _page in range(max_pages):
             pages += 1
             try:
@@ -927,6 +976,17 @@ class Pipeline:
                 log.warning("catch-up gid=%s 第 %d 页有 %d 条写库失败，停在断点等待重试",
                             gid, pages, rep["failed"])
                 break
+            if native:
+                if not oldest_id.isdecimal() or int(oldest_id) >= 1 << 64:
+                    fetch_error = "消息页缺少有效游标，请重试"
+                    break
+                joined, max_mid, cursor, top, up, clear = native.page(
+                    int(oldest_id), len(msgs), bool(rep.get("parse_failed")), run_top)
+                if joined:
+                    break
+                if cursor is not None or top is not None or up is not None or clear:
+                    self._set_progress(gid, cursor=cursor, top=top, up=up, clear_up=clear)
+                continue
             if boundary is not None and oldest_id.isdigit() and int(oldest_id) <= boundary:
                 joined = True       # 页内最旧已翻到断线前进度，更早的不用再翻
                 break

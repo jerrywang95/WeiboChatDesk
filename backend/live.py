@@ -25,6 +25,7 @@ import string
 import threading
 import time
 from urllib.parse import quote as urlquote
+from urllib.request import getproxies
 
 import requests
 import urllib3
@@ -35,6 +36,18 @@ from . import settings, tlschain
 urllib3.disable_warnings()
 log = logging.getLogger("weibochatdesk.live")
 
+_native = None
+
+
+def _verified_socket(options):
+    # Keep the configured proxy route and certificate chain recovery on the
+    # compatibility transport until both are supported by the native client.
+    if _native and not any(protocol in getproxies() for protocol in ("https", "wss", "all")):
+        try:
+            return _native.LiveSocket(options["header"]["Cookie"])
+        except ConnectionError:
+            log.info("系统 TLS 握手未完成，尝试现有证书链校验")
+    return tlschain.connect_websocket(settings.DATA_DIR / "certs", **options)
 WS_URL = "wss://web.im.weibo.com/im"
 API = "https://api.weibo.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -149,6 +162,9 @@ def parse_attitude_push(data: dict) -> dict | None:
     注意：这里接受 nested data.mid，也兼容外层 info.mid / info.id；多处同时存在
     给出同一个 ID 才通过，互相冲突则拒绝。
     """
+    if _native is not None:
+        parsed = _native.parse_attitude(json.dumps(data, ensure_ascii=False))
+        return json.loads(parsed) if parsed else None
     if not isinstance(data, dict):
         return None
     if data.get("type") != "groupchat":
@@ -353,34 +369,50 @@ class LiveClient(threading.Thread):
             sslopt=sslopt,
             timeout=60, enable_multithread=True)
         if settings.tls_verify():
-            ws = tlschain.connect_websocket(settings.DATA_DIR / "certs", **connect_options)
+            ws = _verified_socket(connect_options)
         else:
             ws = websocket.create_connection(WS_URL, **connect_options)
         log.info("cometd ws connected, own_uid=%s (%s)", own_uid, own_name)
 
-        # handshake
-        ws.send(json.dumps([{
-            "id": self._next_id(), "version": "1.0", "minimumVersion": "1.0",
-            "channel": "/meta/handshake",
-            "supportedConnectionTypes": ["websocket", "long-polling", "callback-polling"],
-            "advice": {"timeout": 60000, "interval": 0}}]))
-        rep = self._recv_single(ws)
-        if not rep or not rep.get("successful"):
-            raise _Reconnect(f"handshake failed: {str(rep)[:200]}")
-        client_id = rep.get("clientId")
-        if not client_id:
-            raise _Reconnect("handshake: no clientId")
+        self._comet = _native.CometSession(own_uid) if _native else None
+        if self._comet:
+            try:
+                ws.send(self._comet.handshake())
+                binding = self._comet.bind(json.dumps(self._recv_single(ws)), _rid(15))
+                if not binding:
+                    raise _Reconnect("handshake failed")
+                plan = json.loads(binding)
+                client_id = plan["client"]
+                for report in plan["reports"]:
+                    self._report(sess, report)
+                ws.send(json.dumps(plan["subscribe"]))
+            except Exception:
+                ws.close()
+                raise
+        else:
+            # handshake
+            ws.send(json.dumps([{
+                "id": self._next_id(), "version": "1.0", "minimumVersion": "1.0",
+                "channel": "/meta/handshake",
+                "supportedConnectionTypes": ["websocket", "long-polling", "callback-polling"],
+                "advice": {"timeout": 60000, "interval": 0}}]))
+            rep = self._recv_single(ws)
+            if not rep or not rep.get("successful"):
+                raise _Reconnect(f"handshake failed: {str(rep)[:200]}")
+            client_id = rep.get("clientId")
+            if not client_id:
+                raise _Reconnect("handshake: no clientId")
 
-        # report 绑定 clientId ↔ 账号
-        sid = _rid(15)
-        self._report(sess, {"sid": sid, "type": 1, "browser": "chrome",
-                            "browser_ver": "131.0.0.0", "screen": "1920x1080",
-                            "os": "Win10", "source_from": ""})
-        self._report(sess, {"sid": sid, "type": 3, "client_id": client_id, "client_id_old": ""})
+            # report 绑定 clientId ↔ 账号
+            sid = _rid(15)
+            self._report(sess, {"sid": sid, "type": 1, "browser": "chrome",
+                                "browser_ver": "131.0.0.0", "screen": "1920x1080",
+                                "os": "Win10", "source_from": ""})
+            self._report(sess, {"sid": sid, "type": 3, "client_id": client_id, "client_id_old": ""})
 
-        # 订阅自己的频道
-        ws.send(json.dumps([{"id": self._next_id(), "channel": "/meta/subscribe",
-                             "clientId": client_id, "subscription": f"/im/{own_uid}"}]))
+            # 订阅自己的频道
+            ws.send(json.dumps([{"id": self._next_id(), "channel": "/meta/subscribe",
+                                 "clientId": client_id, "subscription": f"/im/{own_uid}"}]))
 
         self._set(emit=False, own_uid=own_uid, own_name=own_name, client_id=client_id,
                   cred=hashlib.sha256(cookie.encode("utf-8")).hexdigest()[:16])
@@ -392,6 +424,13 @@ class LiveClient(threading.Thread):
         except Exception:
             pass
 
+        if self._comet:
+            try:
+                ws.send(json.dumps(plan["connect"]))
+            except Exception:
+                ws.close()
+                raise
+            return ws
         # 建立 connect 长连接
         ws.send(json.dumps([{"id": self._next_id(), "channel": "/meta/connect",
                              "connectionType": "websocket", "advice": {"timeout": 0},
@@ -422,7 +461,7 @@ class LiveClient(threading.Thread):
         while not self.stop_flag.is_set():
             try:
                 raw = ws.recv()
-            except websocket.WebSocketTimeoutException:
+            except (websocket.WebSocketTimeoutException, TimeoutError):
                 if time.time() - last_frame > 260:
                     raise _Reconnect("no frames for 260s")
                 continue
@@ -430,6 +469,26 @@ class LiveClient(threading.Thread):
                     ConnectionResetError, OSError) as e:
                 raise _Reconnect(f"ws closed: {e}")
             last_frame = time.time()
+            if getattr(self, "_comet", None):
+                if not raw:
+                    raise _Reconnect("ws closed")
+                for event in json.loads(self._comet.receive(raw.encode() if isinstance(raw, str) else raw)):
+                    kind = event["type"]
+                    if kind == "connected":
+                        self._set(state="connected", connected=True,
+                                  connected_at=int(time.time() * 1000),
+                                  last_error="", _just_connected=True)
+                    elif kind == "subscribed":
+                        self._set(subscribed=True)
+                    elif kind == "reconnect":
+                        raise _Reconnect(event["reason"])
+                    elif kind in ("write", "retry"):
+                        if kind == "retry" and self.stop_flag.wait(.5):
+                            return 0
+                        ws.send(json.dumps(event["body"]))
+                    elif kind == "push":
+                        self._on_push(event["data"])
+                continue
             try:
                 arr = json.loads(raw)
             except Exception:

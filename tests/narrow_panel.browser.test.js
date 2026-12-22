@@ -8,8 +8,7 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const assert = require("assert");
-const { spawn } = require("child_process");
-const { findChrome } = require("./_chrome");
+const { findChrome, spawnHeadlessChrome } = require("./_chrome");
 
 const ROOT = path.join(__dirname, "..");
 const DUMP = process.argv.includes("--dump");
@@ -55,7 +54,7 @@ function runChrome(url, profileDir) {
       "--window-size=" + WIDTH + ",900", "--disable-extensions",
       "--disable-background-networking", "--disable-component-update", "--disable-sync",
       "--metrics-recording-only", "--no-sandbox", "--disable-dev-shm-usage", url];
-    const ch = spawn(CHROME, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const ch = spawnHeadlessChrome(CHROME, args);
     let out = "", err = "";
     ch.stdout.on("data", (d) => { out += d; });
     ch.stderr.on("data", (d) => { err += d; });

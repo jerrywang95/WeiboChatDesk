@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import re
+import json
 from urllib.parse import urlparse
 
 # 分隔行：整行由 >=3 个连字符（可含空格）组成
@@ -23,6 +24,7 @@ _AUTHOR_PREFIX = re.compile(r"^@([^\s:：@]{1,30})[:：]\s*")
 # 匹配开头到第一个分隔行（含其后换行）
 _TOP_SEP = re.compile(r"\r?\n?\s*[-–—](\s*[-–—]){2,}\s*\r?\n?", re.M)
 
+_native = None
 MAX_DEPTH = 8
 
 
@@ -106,6 +108,8 @@ def parse_message_text(text: str) -> dict:
     if not text or not text.lstrip().startswith("「"):
         return {"own": text or "", "quote": None}
 
+    if _native is not None:
+        return json.loads(_native.parse_quote(text))
     t = text.lstrip()
     close = _match_bracket(t)
     if close < 0:
@@ -218,6 +222,8 @@ def build_quote_text(quoted: str, own: str, author: str = "") -> str:
     """
     q = str(quoted or "").strip()
     body = str(own or "").strip()
+    if _native is not None:
+        return _native.compose_quote(q, body, str(author or ""))
     if not q:
         raise ValueError("被引用的消息没有可复制的正文")
     if not body:

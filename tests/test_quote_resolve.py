@@ -129,6 +129,20 @@ class QuoteResolveTest(unittest.TestCase):
         self.assertNotEqual(m.quote_cache_key(GID, a, NOW, "x", False),
                             m.quote_cache_key(GID, a, NOW, "x", True))
 
+    # ── 媒体占位引用（文件 / 图片）没有精确 mid：不做时间邻近推测 ──
+    def test_media_placeholder_is_never_guessed(self):
+        conn = wdb.get_conn()
+        conn.execute(
+            "INSERT OR IGNORE INTO messages(mid,gid,msg_type,sender_id,sender_name,text,media_type,"
+            "media_local_path,media_orig_url,created_at,saved_at) VALUES(?,?,321,?,?,?,?,?,?,?,?)",
+            ("pngmsg", GID, 7, "发图的人", "虚构截图_2K.png", 5,
+             r"C:\m\files\虚构截图_2K.png", "https://upload.api.weibo.com/2/mss/msget?fid=1",
+             NOW - 60000, NOW - 60000))
+        insert("reply", "「文件」\n- - - - - - - - - - - - - - -\n闻西是你吗", NOW)
+        commit()
+        self.assertIsNone(self.store.resolve_quote_origin(GID, "文件", NOW, "reply", clipped=False))
+        self.assertIsNone(self.store.resolve_quote_origin(GID, "图片", NOW, "reply", clipped=False))
+
 
 class QuoteApiCacheFullTextTest(unittest.TestCase):
     def setUp(self):

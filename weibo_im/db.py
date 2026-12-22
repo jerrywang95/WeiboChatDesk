@@ -16,6 +16,7 @@ from .types import (
 
 log = logging.getLogger("weibo_im.db")
 
+_native = None
 _local = threading.local()
 _DB_PATH: str | None = None
 
@@ -674,6 +675,18 @@ def save_message(msg: dict) -> bool:
     写库异常不再返回 False，而是抛 DBWriteError —— 「写失败」和「重复」
     在上层看起来必须不一样，否则同步会把失败当成功。
     """
+    # An already active transaction must finish on its original connection.
+    conn = getattr(_local, "conn", None)
+    if _native is not None and _DB_PATH and not (conn and conn.in_transaction):
+        try:
+            if conn is not None and conn.execute("PRAGMA query_only").fetchone()[0]:
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            if getattr(_local, "writer_path", None) != _DB_PATH:
+                _local.writer = _native.Writer(_DB_PATH)
+                _local.writer_path = _DB_PATH
+            return _local.writer.save(json.dumps(msg, ensure_ascii=False), int(time.time() * 1000))
+        except Exception as exc:
+            raise DBWriteError(f"save_message(mid={msg.get('mid')}): {exc}") from exc
     conn = get_conn()
     try:
         cursor = conn.execute("""

@@ -13,8 +13,7 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const assert = require("assert");
-const { spawn } = require("child_process");
-const { findChrome } = require("./_chrome");
+const { findChrome, spawnHeadlessChrome } = require("./_chrome");
 
 const ROOT = path.join(__dirname, "..");
 // 跨机器定位浏览器：优先 CHROME_BIN，其次自动发现 Playwright / 常见安装 / PATH。
@@ -74,7 +73,7 @@ function runChrome(url, profileDir) {
       "--no-sandbox", "--disable-dev-shm-usage",
       url,
     ];
-    const ch = spawn(CHROME, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const ch = spawnHeadlessChrome(CHROME, args);
     let out = "", err = "";
     ch.stdout.on("data", (d) => { out += d; });
     ch.stderr.on("data", (d) => { err += d; });

@@ -15,13 +15,21 @@
 from __future__ import annotations
 
 import re
+import json
 import time
 from pathlib import Path
 
 from . import settings
 
+_native = None
 _CACHE_TTL = 30.0
 _cache: dict = {"t": 0.0, "items": None}
+
+
+def invalidate() -> None:
+    """人物档案文件被 AI/脚本写回后清掉解析缓存，列表与详情立即重新读取。"""
+    _cache["t"] = 0.0
+    _cache["items"] = None
 
 _TITLE_RE = re.compile(r"^#\s*(.+?)\s*[（(]\s*uid\s*=\s*(\d+)\s*[)）]", re.M)
 _META_RE = re.compile(r"^>\s*(.*)$", re.M)
@@ -74,6 +82,8 @@ def _parse_file(path: Path) -> dict | None:
         text = path.read_text(encoding="utf-8")
     except Exception:
         return None
+    if _native is not None:
+        return json.loads(_native.parse_profile(text, path.stem))
     uid = path.stem
     name = uid
     m = _TITLE_RE.search(text)

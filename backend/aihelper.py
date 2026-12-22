@@ -9,11 +9,13 @@
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import settings
 
@@ -28,47 +30,139 @@ SYSTEM_PROMPT = """你是微博群聊记录的解读者。用户会给你一段�
 - 如果被解读内容涉及多轮讨论，先理清这几个人各自的观点和关系，再解释具体词句。"""
 
 
-def ai_config() -> dict:
-    """合并默认值 + config.json 的 ai 段，解析出可用的 api_key。"""
-    cfg = settings.get()
-    ai = dict((settings.DEFAULTS.get("ai") or {}))
-    got = cfg.get("ai")
-    if isinstance(got, dict):
-        ai.update({k: v for k, v in got.items() if v is not None})
-    key = str(ai.get("api_key") or "").strip()
-    env_name = str(ai.get("api_key_env") or "").strip()
-    if not key and env_name:
-        key = (os.environ.get(env_name) or "").strip()
-    if not key and ai.get("api_key_file"):
+def url_origin(value: str) -> str:
+    """服务来源：scheme + 小写 host + 有效端口；路径 / 查询参数不影响来源。"""
+    try:
+        u = urlsplit(str(value or "").strip())
+        scheme = (u.scheme or "").lower()
+        host = (u.hostname or "").lower()
+        if scheme not in ("http", "https") or not host:
+            return ""
+        port = u.port or (443 if scheme == "https" else 80)
+        return f"{scheme}://{host}:{int(port)}"
+    except Exception:
+        return ""
+
+
+def host_is_local(host: str) -> bool:
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_base_url(raw) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError("服务地址（Base URL）不能为空。")
+    if len(s) > 500:
+        raise ValueError("服务地址（Base URL）过长（最多 500 个字符）。")
+    if any(ch.isspace() or ord(ch) < 32 for ch in s):
+        raise ValueError("服务地址（Base URL）不能包含空白或换行。")
+    try:
+        u = urlsplit(s)
+    except Exception as e:
+        raise ValueError("服务地址（Base URL）格式无效。") from e
+    if (u.scheme or "").lower() not in ("http", "https") or not u.hostname:
+        raise ValueError("服务地址（Base URL）必须以 http:// 或 https:// 开头并包含主机名。")
+    if u.username or u.password:
+        raise ValueError("服务地址（Base URL）不能包含用户名或密码。")
+    if u.query or u.fragment:
+        raise ValueError("服务地址（Base URL）不能包含查询参数或 # 片段。")
+    try:
+        _ = u.port
+    except ValueError as e:
+        raise ValueError("服务地址（Base URL）端口无效。") from e
+    if u.scheme.lower() == "http" and not host_is_local(u.hostname):
+        raise ValueError("出于安全考虑，禁止使用非本机的明文 HTTP 服务地址；请改用 https:// 或 localhost / 127.0.0.1 / [::1]。")
+    return s.rstrip("/")
+
+
+def _raw_key_info(ai: dict, field: str, env_name: str) -> tuple[str, str]:
+    literal = str(ai.get(field) or "").strip()
+    if literal:
+        return literal, "config"
+    env = (os.environ.get(env_name) or "").strip() if env_name else ""
+    if env:
+        return env, "env"
+    fkey = ""
+    path = str(ai.get("api_key_file") or "").strip()
+    if path and env_name:
         try:
-            for line in Path(str(ai["api_key_file"])).read_text(encoding="utf-8", errors="ignore").splitlines():
+            for line in Path(path).read_text(encoding="utf-8", errors="ignore").splitlines():
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 k, _, v = line.partition("=")
-                if env_name and k.strip() == env_name:
-                    key = v.strip().strip('"').strip("'")
-                    if key:
+                if k.strip() == env_name:
+                    fkey = v.strip().strip('"').strip("'")
+                    if fkey:
                         break
         except Exception as e:
             log.debug("api_key_file read: %s", e)
+    if fkey:
+        return fkey, "file"
+    return "", "none"
+
+
+def ai_config() -> dict:
+    """合并默认值 + config.json 的 ai 段，解析出可用的 api_key（并按服务来源隔离）。"""
+    cfg = settings.get()
+    raw = cfg.get("ai")
+    got = dict(raw) if isinstance(raw, dict) else {}
+    ai = dict((settings.DEFAULTS.get("ai") or {}))
+    ai.update({k: v for k, v in got.items() if v is not None})
+    base = str(ai.get("base_url") or "").strip().rstrip("/")
+    origin = url_origin(base)
+    insecure = False
+    try:
+        u = urlsplit(base)
+        insecure = u.scheme.lower() == "http" and not host_is_local(u.hostname or "")
+    except Exception:
+        insecure = True
+    env_name = str(ai.get("api_key_env") or "").strip()
+    raw_key, raw_source = _raw_key_info(ai, "api_key", env_name)
+    bound_present = "api_key_origin" in got
+    bound = got.get("api_key_origin") if bound_present else None
+    if bound_present:
+        origin_ok = isinstance(bound, str) and bool(bound) and bound == origin
+    else:
+        # 旧配置没有绑定字段：把旧密钥视为绑定在当前 base_url 的来源上。
+        origin_ok = bool(origin)
+    allowed = bool(origin_ok and origin and not insecure)
+    if allowed:
+        key, key_source = raw_key, raw_source
+        key_blocked = False
+        blocked_reason = ""
+    else:
+        key, key_source = "", "none"
+        explicit_empty = bound_present and bound == ""
+        key_blocked = bool(raw_key or explicit_empty)
+        if insecure and key_blocked:
+            blocked_reason = "insecure_http"
+        elif explicit_empty:
+            blocked_reason = "key_reentry_required"
+        elif raw_key:
+            blocked_reason = "origin_changed"
+        else:
+            blocked_reason = ""
+    ai["base_url"] = base
     ai["api_key"] = key
-    ai["configured"] = bool(ai.get("enabled", True) and key and ai.get("base_url") and ai.get("model"))
+    ai["api_key_source"] = key_source
+    ai["key_blocked"] = key_blocked
+    ai["key_blocked_reason"] = blocked_reason
+    ai["base_origin"] = origin
+    ai["key_origin"] = str(bound or "") if bound_present else ""
+    ai["configured"] = bool(ai.get("enabled", True) and key and base and ai.get("model"))
     # Tavily（联网查证）：ai.tavily_api_key → 环境变量 TAVILY_API_KEY → 同 api_key_file 里找
-    tkey = str(ai.get("tavily_api_key") or "").strip()
-    if not tkey:
-        tkey = (os.environ.get("TAVILY_API_KEY") or "").strip()
-    if not tkey and ai.get("api_key_file"):
-        try:
-            for line in Path(str(ai["api_key_file"])).read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if line.startswith("TAVILY_API_KEY") and "=" in line:
-                    tkey = line.partition("=")[2].strip().strip('"').strip("'")
-                    if tkey:
-                        break
-        except Exception:
-            pass
+    tkey, tsource = _raw_key_info(ai, "tavily_api_key", "TAVILY_API_KEY")
     ai["tavily_key"] = tkey
+    ai["tavily_source"] = tsource
     return ai
 
 
@@ -335,7 +429,12 @@ def stream_explain(payload: dict):
 
     ai = ai_config()
     if not ai.get("configured"):
-        yield _sse({"error": "未配置 AI 服务：请在 config.json 的 ai 段填写 api_key（或设置对应环境变量）"})
+        msg = ("AI 服务地址是不安全的明文 HTTP，已禁止发送 API Key；请改用 HTTPS 或本机地址（localhost / 127.0.0.1 / [::1]）。"
+               if ai.get("key_blocked_reason") == "insecure_http" else
+               ("AI 服务地址已变更，原 API Key 已停用；请在 设置 → AI 与人物 重新填写 API Key 或勾选重新绑定后再试。"
+                if ai.get("key_blocked") else
+                "未配置 AI 服务：请在 config.json 的 ai 段填写 api_key（或设置对应环境变量）"))
+        yield _sse({"error": msg})
         return
     # 联网查证（payload.web=true 且配置了 Tavily）：先规划检索词 → 搜索 → 参考资料拼进上下文
     msgs = None

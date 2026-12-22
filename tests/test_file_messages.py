@@ -113,6 +113,22 @@ class EnrichFileTest(unittest.TestCase):
                       msg["file"]["url"])
 
 
+    def test_image_file_message_renders_as_image(self):
+        local = self.root / "files" / "截图.png"
+        local.write_bytes(b"\x89PNG")
+        msg = store.enrich_row(self.row("截图.PNG", local), {"media_root": str(self.root)})
+        self.assertEqual(msg["kind"], "image")
+        self.assertEqual(len(msg["images"]), 1)
+        self.assertTrue(msg["images"][0].startswith("/media/files/"))
+        self.assertIsNone(msg["file"])
+
+    def test_non_image_file_still_renders_as_file(self):
+        local = self.root / "files" / "报告.pdf"
+        local.write_bytes(b"%PDF")
+        msg = store.enrich_row(self.row("报告.pdf", local), {"media_root": str(self.root)})
+        self.assertEqual(msg["kind"], "file")
+        self.assertEqual(msg["file"]["name"], "报告.pdf")
+
     def test_file_size_from_local_stat(self):
         local = self.root / "files" / "示例文档.epub"
         local.write_bytes(b"PK")

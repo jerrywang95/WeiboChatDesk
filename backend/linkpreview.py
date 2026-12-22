@@ -176,11 +176,15 @@ def _weibo_ajax(bid: str, headers: dict) -> dict:
                 large = "https://wx1.sinaimg.cn/large/%s.jpg" % pid
             if thumb or large:
                 pics.append({"thumb": thumb or large, "large": large or thumb})
-    from .store import weibo_page_video      # 懒导入：避免循环依赖
+    uid = str(user.get("id") or user.get("idstr") or "").strip()
+    from .store import weibo_page_video, inline_links      # 懒导入：避免循环依赖
     return {
         "ok": True, "kind": "weibo", "v": 2,
         "author": str(user.get("screen_name") or ""),
+        "author_uid": uid if uid.isdigit() else "",
+        "author_url": ("https://weibo.com/u/%s" % uid) if uid.isdigit() else "",
         "text": _clean_html(raw),
+        "links": inline_links(raw),
         "pics": pics,
         "video": weibo_page_video(d.get("page_info")),
         "created": str(d.get("created_at") or ""),
@@ -188,18 +192,23 @@ def _weibo_ajax(bid: str, headers: dict) -> dict:
     }
 
 
-def _weibo_longtext(bid: str, headers: dict) -> str:
-    """长微博全文接口。"""
+def _weibo_longtext_raw(bid: str, headers: dict) -> str:
+    """长微博全文接口 → 原始 HTML（保留 <a> 才能提取正文内联链接）。"""
     try:
         r = requests.get("https://weibo.com/ajax/statuses/longtext", params={"id": bid},
                          headers=headers, timeout=15, verify=settings.tls_verify())
         d = r.json()
         data = d.get("data") if isinstance(d, dict) else None
         if isinstance(data, dict):
-            return _clean_html(data.get("longTextContent") or "")
+            return str(data.get("longTextContent") or "")
     except Exception:
         pass
     return ""
+
+
+def _weibo_longtext(bid: str, headers: dict) -> str:
+    """长微博全文接口。"""
+    return _clean_html(_weibo_longtext_raw(bid, headers))
 
 
 def _meta(h: str, key: str) -> str:
@@ -444,6 +453,237 @@ def _youtube(url: str) -> dict:
     return m
 
 
+_TWITTER_HOSTS = ("x.com", "www.x.com", "mobile.x.com", "twitter.com",
+                  "www.twitter.com", "mobile.twitter.com")
+
+
+def is_twitter_url(url: str) -> bool:
+    """是不是 X / Twitter 单条推文链接（链接卡片要用 oEmbed 才拿得到正文）。"""
+    return (urlparse(url).hostname or "").lower() in _TWITTER_HOSTS
+
+
+def _twitter(url: str) -> dict:
+    """X / Twitter 推文预览：网页只给 JS 壳（标题固定是 "X"），改走官方 oEmbed 拿作者和正文。"""
+    segs = [p for p in urlparse(url).path.split("/") if p]
+    tid = ""
+    for i, seg in enumerate(segs[:-1]):
+        if seg in ("status", "statuses") and segs[i + 1].isdigit():
+            tid = segs[i + 1]
+            break
+    if not tid:
+        return {"ok": False}
+    try:
+        r = requests.get("https://publish.twitter.com/oembed",
+                         params={"url": "https://x.com/i/status/" + tid,
+                                 "omit_script": "1"},
+                         timeout=12, verify=settings.tls_verify())
+        if r.status_code != 200:
+            return {"ok": False}
+        d = r.json()
+    except Exception:
+        return {"ok": False}
+    author = str(d.get("author_name") or "").strip()
+    handle = str(d.get("author_url") or "").rstrip("/").rsplit("/", 1)[-1]
+    m = re.search(r"(?is)<p[^>]*>(.*?)</p>", d.get("html") or "")
+    text = _clean_html(m.group(1)) if m else ""
+    title = (f"{author} (@{handle}) on X" if author and handle
+             else (f"{author} on X" if author else "X"))
+    return {"ok": bool(text or author), "kind": "web", "title": title[:200],
+            "desc": text[:400], "text": text[:600], "site": "X", "image": "",
+            "url": url}
+
+
+_DOUYIN_HOSTS = ("douyin.com", "v.douyin.com", "www.douyin.com", "m.douyin.com",
+                 "iesdouyin.com", "www.iesdouyin.com")
+_MOBILE_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+              "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 "
+              "Mobile/15E148 Safari/604.1")
+_DOUYIN_ID = re.compile(r"/(?:video|note|slides)/(\d{10,})")
+
+
+def is_douyin_url(url: str) -> bool:
+    """是不是抖音分享链接（短链 / 分享页 / 网页版视频页）。"""
+    return (urlparse(url).hostname or "").lower() in _DOUYIN_HOSTS
+
+
+def _douyin_id(url: str) -> str:
+    m = _DOUYIN_ID.search(url or "")
+    return m.group(1) if m else ""
+
+
+def _douyin_router(html: str):
+    """分享页 HTML 的 window._ROUTER_DATA → 作品 item（拿不到返回 None）。"""
+    m = re.search(r"window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>", html or "", re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return None
+    ld = data.get("loaderData") if isinstance(data, dict) else None
+    for v in (ld or {}).values():
+        if not isinstance(v, dict):
+            continue
+        res = v.get("videoInfoRes") or v.get("noteInfoRes")
+        if isinstance(res, dict) and res.get("item_list"):
+            it = res["item_list"][0]
+            if isinstance(it, dict):
+                return it
+    return None
+
+
+def _douyin(url: str) -> dict:
+    """抖音作品预览：手机 UA 打开分享页（v.douyin.com 会跳到 www.iesdouyin.com/share/…），
+    解析 HTML 里的 window._ROUTER_DATA：作者 / 文案 / 发布时间 / 点赞评论转发收藏。"""
+    target = url
+    tid = _douyin_id(url)
+    if tid:
+        target = "https://www.iesdouyin.com/share/video/%s/" % tid
+    try:
+        r = requests.get(target, headers={"User-Agent": _MOBILE_UA}, timeout=12,
+                         verify=settings.tls_verify(), allow_redirects=True)
+        html = r.content.decode("utf-8", "replace") if r.status_code == 200 else ""
+    except Exception:
+        return {"ok": False}
+    item = _douyin_router(html) if html else None
+    if item is None and target == url and r is not None:
+        # 短链落到了 www.douyin.com/video/<id> 的 SPA 页：取跳转后地址里的 id 再试分享页
+        tid = _douyin_id(getattr(r, "url", "") or "")
+        if tid:
+            try:
+                r2 = requests.get("https://www.iesdouyin.com/share/video/%s/" % tid,
+                                  headers={"User-Agent": _MOBILE_UA}, timeout=12,
+                                  verify=settings.tls_verify(), allow_redirects=True)
+                html = r2.content.decode("utf-8", "replace") if r2.status_code == 200 else ""
+                item = _douyin_router(html) if html else None
+            except Exception:
+                item = None
+    if not isinstance(item, dict):
+        return {"ok": False}
+    desc = str(item.get("desc") or "").strip()
+    au = item.get("author") if isinstance(item.get("author"), dict) else {}
+    stats = item.get("statistics") if isinstance(item.get("statistics"), dict) else {}
+    video = item.get("video") if isinstance(item.get("video"), dict) else {}
+
+    def num(v) -> int:
+        try:
+            return int(v or 0)
+        except Exception:
+            return 0
+
+    author = str(au.get("nickname") or "").strip()
+    if not desc and not author:
+        return {"ok": False}
+    return {
+        "ok": True, "kind": "douyin", "title": "", "desc": desc, "text": desc,
+        "author": author,
+        "author_uid": str(au.get("unique_id") or au.get("short_id") or "").strip(),
+        "created": num(item.get("create_time")),
+        "stats": {
+            "like": num(stats.get("digg_count")),
+            "comment": num(stats.get("comment_count")),
+            "share": num(stats.get("share_count")),
+            "collect": num(stats.get("collect_count")),
+        },
+        "duration": num(video.get("duration")),
+        "site": "抖音", "image": "", "url": url,
+    }
+
+
+_BILI_HOSTS = ("bilibili.com", "www.bilibili.com", "m.bilibili.com", "b23.tv",
+               "bili2233.cn", "bili22.cn", "bili33.cn")
+_BILI_BV = re.compile(r"BV([0-9A-Za-z]{10})")
+
+
+def is_bilibili_url(url: str) -> bool:
+    """是不是 B 站视频分享链接（b23.tv 短链 / bilibili.com/video/BV…）。"""
+    h = (urlparse(str(url or "")).hostname or "").lower()
+    return h in _BILI_HOSTS or h.endswith(".bilibili.com") or h.endswith(".b23.tv")
+
+
+def _bilibili(url: str) -> dict:
+    """B 站视频：b23.tv 短链跟随跳转解出 BV 号，再走公开的 web-interface/view 接口。
+
+    返回 {ok, kind: bilibili, bvid, title, desc, text, author, author_uid, created,
+          duration, stats:{view,danmaku,like,coin,favorite,share,reply}, site, image, url}。
+    接口拿不到时返回 ok=False（调用方再退回通用 og 解析）。
+    """
+    bvid = ""
+    final = url
+    m = _BILI_BV.search(url)
+    if m:
+        bvid = "BV" + m.group(1)
+    else:
+        try:
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=12,
+                             verify=settings.tls_verify(), stream=True)
+            final = str(r.url or url)
+            r.close()
+        except Exception:
+            return {"ok": False}
+        m = _BILI_BV.search(final)
+        if m:
+            bvid = "BV" + m.group(1)
+    if not bvid:
+        return {"ok": False}
+    try:
+        r = requests.get("https://api.bilibili.com/x/web-interface/view",
+                         params={"bvid": bvid},
+                         headers={"User-Agent": UA, "Referer": "https://www.bilibili.com/"},
+                         timeout=12, verify=settings.tls_verify())
+        d = r.json()
+    except Exception:
+        return {"ok": False}
+    if not isinstance(d, dict) or str(d.get("code")) != "0":
+        return {"ok": False}
+    v = d.get("data") if isinstance(d.get("data"), dict) else {}
+    if not v:
+        return {"ok": False}
+    owner = v.get("owner")
+    if not isinstance(owner, dict):
+        owner = {}
+    stat = v.get("stat")
+    if not isinstance(stat, dict):
+        stat = {}
+
+    def num(x) -> int:
+        try:
+            return int(x or 0)
+        except Exception:
+            return 0
+
+    title = str(v.get("title") or "").strip()
+    desc = str(v.get("desc") or "").strip()
+    if desc in ("-", "—"):
+        desc = ""
+    cover = str(v.get("pic") or "").strip()
+    if cover.lower().startswith("http://"):
+        cover = "https://" + cover[7:]
+    return {
+        "ok": True, "kind": "bilibili", "platform": "bilibili",
+        "bvid": bvid,
+        "title": title[:200],
+        "desc": desc[:400],
+        "text": desc[:600],
+        "author": str(owner.get("name") or "").strip()[:80],
+        "author_uid": str(owner.get("mid") or "").strip(),
+        "created": num(v.get("pubdate")),
+        "duration": num(v.get("duration")),
+        "stats": {
+            "view": num(stat.get("view")),
+            "danmaku": num(stat.get("danmaku")),
+            "like": num(stat.get("like")),
+            "coin": num(stat.get("coin")),
+            "favorite": num(stat.get("favorite")),
+            "share": num(stat.get("share")),
+            "reply": num(stat.get("reply")),
+        },
+        "site": "哔哩哔哩",
+        "image": cover,
+        "url": "https://www.bilibili.com/video/%s" % bvid,
+    }
+
+
 def _generic(url: str) -> dict:
     """普通网页：og/meta 标题描述 + <p> 正文聚合；微信公众号走专用解析。"""
     host = (urlparse(url).hostname or "").lower()
@@ -626,9 +866,12 @@ def _weibo_preview(bid: str, headers: dict, url: str) -> dict:
     if not data.get("ok"):
         return {"ok": False, "error": "weibo fetch failed"}
     if data.get("truncated"):
-        full = _weibo_longtext(bid, headers)
+        raw_full = _weibo_longtext_raw(bid, headers)
+        full = _clean_html(raw_full)
         if full and len(full) > len(data.get("text") or ""):
             data["text"] = full
+            from .store import inline_links      # 懒导入：长文全文的正文内联链接
+            data["links"] = inline_links(raw_full)
             data["truncated"] = False
     data["url"] = url
     return data
@@ -668,6 +911,16 @@ def fetch_preview(url: str) -> dict:
             yt = _youtube(final)
             if yt.get("ok"):
                 return yt
+        if is_twitter_url(final):
+            # 推文页对普通 UA 只回 JS 壳，别再退到 _generic 把「X」当标题缓存下来
+            return _twitter(final)
+        if is_douyin_url(final):
+            # 抖音分享页只有手机 UA 才是带 _ROUTER_DATA 的 SSR 页；桌面 UA 会被打回空的 SPA
+            return _douyin(final)
+        if is_bilibili_url(final):
+            bil = _bilibili(final)
+            if bil.get("ok"):
+                return bil
         return _generic(final)
     except Exception as e:
         return {"ok": False, "error": str(e)[:150]}

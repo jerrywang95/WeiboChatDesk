@@ -12,8 +12,7 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const assert = require("assert");
-const { spawn } = require("child_process");
-const { findChrome } = require("./_chrome");
+const { findChrome, spawnHeadlessChrome } = require("./_chrome");
 
 const ROOT = path.join(__dirname, "..");
 // 跨机器定位浏览器：优先 CHROME_BIN，其次自动发现 Playwright / 常见安装 / PATH。
@@ -67,7 +66,7 @@ function runChrome(url, profileDir) {
       "--no-sandbox", "--disable-dev-shm-usage",
       url,
     ];
-    const ch = spawn(CHROME, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const ch = spawnHeadlessChrome(CHROME, args);
     let out = "", err = "";
     ch.stdout.on("data", (d) => { out += d; });
     ch.stderr.on("data", (d) => { err += d; });
@@ -130,11 +129,12 @@ function yAsc(label, ms, mids) {
   const R = {};
   const names = ["emptyColNew", "emptyColLate", "emptyAll", "asyncHeightTail",
                  "settleBound", "settleScrolling", "anchor", "systemAnchor", "foldAffectsOld",
-                 "foldLateSummary", "summarySameTs", "tailAppendPerf", "emptySwitch",
+                 "foldLateSummary", "summaryGluedToFirst", "summarySameTs", "tailAppendPerf", "emptySwitch",
                  "lateBareGreet", "ctxExitToLatest",
                  "resumeMergePos", "resumeMergeSetChanged", "resumeMergeUnread",
                  "ctxBottomUnread", "nearBottomReadTail",
                  "seenMark", "seenMarkAllRead",
+                 "seenMarkFold", "seenMarkFoldToggle", "seenMarkAnchor", "seenMarkCont",
                  "cardVideo", "cardVideoEnhance"];
   let failed = 0;
   try {
@@ -294,6 +294,16 @@ function yAsc(label, ms, mids) {
         `汇总条没有贴在其下一可见块之上: ${JSON.stringify([d.sumPos, d.sumNextTop])}`);
     });
 
+    // ── 断言：展开态汇总条与第一条消息紧挨着（不被对面群高消息打断）──
+    check("summaryGluedToFirst: 展开态汇总条紧贴第一条被折叠消息", () => {
+      const d = R.summaryGluedToFirst; assert(d, "用例未跑");
+      assert.strictEqual(d.summaries, 1, "没有产生汇总条");
+      assert(d.firstPos && d.sumPos, "展开后找不到汇总条或首条消息");
+      assert(d.gap != null && d.gap >= -1 && d.gap <= 24,
+        `汇总条与第一条消息间距过大：${JSON.stringify({ gap: d.gap, sum: d.sumPos, first: d.firstPos, tall: d.tallPos })}`);
+      noOverlap("汇总贴首条", d.overlap);
+    });
+
     // ── 断言：普通尾追加的性能（不做整表重定位） ───────────
     check("tailAppendPerf: 无高度变化的尾追加不走整表重定位且不错位", () => {
       const d = R.tailAppendPerf; assert(d, "用例未跑");
@@ -431,6 +441,7 @@ function yAsc(label, ms, mids) {
     check("seenMark: 已读水位处出现「上次看到这里」，且不占布局", () => {
       const d = R.seenMark; assert(d, "用例未跑");
       assert.strictEqual(d.exists, true, "没有出现「上次看到这里」分割线");
+      assert.strictEqual(d.syncImmediate, true, "重新渲染返回时分割线还没出现（仍在等 rAF/定时器，会先画消息再闪线）");
       assert.strictEqual(d.text, "以下是新消息", `分割线文案不对：${d.text}`);
       assert.strictEqual(d.inList, true, "分割线不在消息列表容器里");
       assert.strictEqual(d.position, "absolute", `分割线参与布局了（position=${d.position}）`);
@@ -439,6 +450,65 @@ function yAsc(label, ms, mids) {
       const refTop = d.groupTop != null ? d.groupTop : d.boundaryTop;
       assert(Math.abs(d.markTop - (refTop - 20)) <= 3,
         `分割线没有贴在第一条未读上方（mark=${d.markTop}, group=${refTop}, boundary=${d.boundaryTop}）`);
+      assert.strictEqual(d.overlapsPrev, false,
+        `分割线文字压到了上一条消息（labelTop=${d.labelTop}, prevBottom=${d.prevBottom}）`);
+      if (d.prevBottom != null && d.labelTop != null) {
+        assert(d.labelTop > d.prevBottom, `线标签顶 ${d.labelTop} 没让开上一条消息底 ${d.prevBottom}`);
+      }
+    });
+    // ── 「以下是新消息」留白：必须是真实 .seen-gap 元素（方案 2），线画在它的几何中心 ──
+    check("seenMarkFold: 折叠汇总条 + 跨栏锚点决定的边界，线不压消息头", () => {
+      const d = R.seenMarkFold; assert(d, "用例未跑");
+      assert(d.mark && d.label && d.bn && d.gap, "缺少线/胶囊/边界消息/gap：" + JSON.stringify(d));
+      assert.strictEqual(d.gapH, 34, "seen-gap 高度必须是 34：" + d.gapH);
+      assert(d.gapNext && d.gapNext.indexOf("msg-run") === 0, "gap 必须紧贴在边界消息的组容器前面：" + d.gapNext);
+      assert(d.label.top >= d.gap.top && d.label.bottom <= d.gap.bottom,
+        `线胶囊必须完全落在 gap 里（label ${d.label.top}~${d.label.bottom}, gap ${d.gap.top}~${d.gap.bottom}）`);
+      assert(d.label.top > d.summary.bottom, `汇总条不能被胶囊压住（summary.bottom=${d.summary.bottom}, label.top=${d.label.top}）`);
+      assert(d.label.bottom <= d.bn.top, `胶囊压进了边界消息（label.bottom=${d.label.bottom}, msg.top=${d.bn.top}）`);
+      assert(d.label.bottom <= d.head.top && d.label.bottom <= d.ptime.top,
+        `线压到了昵称/时间（label.bottom=${d.label.bottom}, head=${d.head.top}, ptime=${d.ptime.top}）`);
+      if (d.prevBottom != null) assert(d.label.top > d.prevBottom, `胶囊压到上一条消息（prev.bottom=${d.prevBottom}, label.top=${d.label.top}）`);
+      const center = Math.round((d.gap.top + d.gap.bottom) / 2 * 10) / 10;
+      assert(Math.abs(parseFloat(d.markTop) - center) <= 1.5, `线不在 gap 中心（markTop=${d.markTop}, center=${center}）`);
+      assert(d.bn.top >= d.gap.bottom - 1, `边界消息顶部不能在 gap 上面（bn=${d.bn.top}, gap.bottom=${d.gap.bottom}）`);
+    });
+    check("seenMarkFoldToggle: 点击展开折叠汇总条重排后，线/空隙仍不压消息", () => {
+      const d = R.seenMarkFoldToggle; assert(d, "用例未跑");
+      assert(d.mark && d.label && d.bn && d.gap, "缺少线/胶囊/边界消息/gap：" + JSON.stringify(d));
+      assert(d.sumText.indexOf("收起") === 0, "汇总条应已展开：" + d.sumText);
+      assert.strictEqual(d.gapCount, 1, "仍应只有一个 seen-gap：" + d.gapCount);
+      assert(d.label.top >= d.gap.top && d.label.bottom <= d.gap.bottom,
+        `线胶囊必须落在 gap 里（label ${d.label.top}~${d.label.bottom}, gap ${d.gap.top}~${d.gap.bottom}）`);
+      assert(d.label.bottom <= d.bn.top, `胶囊压进消息（label.bottom=${d.label.bottom}, msg.top=${d.bn.top}）`);
+      assert(d.label.bottom <= d.bnHead.top && d.label.bottom <= d.bnPtime.top,
+        `线压到昵称/时间（label.bottom=${d.label.bottom}, head=${d.bnHead.top}, ptime=${d.bnPtime.top}）`);
+    });
+    check("seenMarkAnchor: 边界位置由对面栏锚点决定时，gap 仍在消息正上方", () => {
+      const d = R.seenMarkAnchor; assert(d, "用例未跑");
+      assert(d.mark && d.label && d.bn && d.gap, "缺少线/胶囊/边界消息/gap：" + JSON.stringify(d));
+      assert.strictEqual(d.gapCount, 1, "只应有一个 seen-gap：" + d.gapCount);
+      assert(d.gapNext && d.gapNext.indexOf("msg-run") === 0, "gap 必须紧贴在组容器前：" + d.gapNext);
+      assert(d.label.top >= d.gap.top && d.label.bottom <= d.gap.bottom,
+        `线胶囊必须落在 gap 里（label ${d.label.top}~${d.label.bottom}, gap ${d.gap.top}~${d.gap.bottom}）`);
+      assert(d.label.bottom <= d.bn.top, `胶囊压进消息（label.bottom=${d.label.bottom}, msg.top=${d.bn.top}）`);
+      assert(Math.abs(d.bn.top - (d.gap.bottom + 8)) <= 1.5, `边界顶应在 gap 底 + 8（bn=${d.bn.top}, gap.bottom=${d.gap.bottom}）`);
+      const m = /margin-top:\s*(-?[0-9.]+)px/.exec(d.avStyle || "");
+      assert(m && parseFloat(m[1]) >= 3, "组首头像不能再用负 margin 抵扣（avStyle=" + d.avStyle + "）");
+      assert(!/margin-top/.test(d.runStyle || ""), "组容器不应再被塞 marginTop（runStyle=" + d.runStyle + "）");
+    });
+    check("seenMarkCont: 边界是组内续条时，gap 插在组内两条消息之间", () => {
+      const d = R.seenMarkCont; assert(d, "用例未跑");
+      assert(d.mark && d.label && d.bn && d.gap, "缺少线/胶囊/边界消息/gap：" + JSON.stringify(d));
+      assert.strictEqual(d.gapH, 34, "seen-gap 高度必须是 34：" + d.gapH);
+      assert(d.gapParent && d.gapParent.indexOf("msg-run") >= 0, "续条边界：gap 应在组容器内：" + d.gapParent);
+      assert(d.gapNext === "msg" || (d.gapNext || "").indexOf("msg") === 0, "gap 后面应紧跟边界消息：" + d.gapNext);
+      assert(d.gap.top >= d.an.bottom - 0.5, `gap 应在组内上一条消息之后（gap.top=${d.gap.top}, an.bottom=${d.an.bottom}）`);
+      assert(d.label.top >= d.gap.top && d.label.bottom <= d.gap.bottom,
+        `线胶囊必须落在 gap 里（label ${d.label.top}~${d.label.bottom}, gap ${d.gap.top}~${d.gap.bottom}）`);
+      assert(d.label.bottom <= d.bn.top, `胶囊压进消息（label.bottom=${d.label.bottom}, msg.top=${d.bn.top}）`);
+      assert(Math.abs(d.bn.top - d.gap.bottom) <= 1.5, `续条边界顶应贴着 gap 底（bn=${d.bn.top}, gap.bottom=${d.gap.bottom}）`);
+      assert.strictEqual(d.bnGfirst, "0", "续条不应带头像/名字：" + d.bnGfirst);
     });
     check("seenMarkAllRead: 全部已读时不画「上次看到这里」", () => {
       const d = R.seenMarkAllRead; assert(d, "用例未跑");

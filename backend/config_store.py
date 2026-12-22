@@ -20,6 +20,8 @@ import tempfile
 import threading
 from pathlib import Path
 
+_native = None
+
 
 class ConfigStoreError(Exception):
     """配置读取/写入失败；code 供接口层映射为稳定错误码。"""
@@ -104,8 +106,18 @@ def normalize_config_gid_list(value) -> list[int]:
     return out
 
 
-def atomic_write_json(path: Path, data: dict) -> None:
+def atomic_write_json(path: Path, data: dict, *, watched_revision=None) -> None:
     """同目录临时文件 + os.replace：失败不会留下半截配置。"""
+    if _native is not None and watched_revision is not None:
+        try:
+            _native.save_groups(path, data["watched_gids"], watched_revision)
+        except RuntimeError as e:
+            if str(e) == "conflict":
+                raise ConfigStoreError("conflict", "配置已变更，请重新加载后再保存。") from e
+            if str(e) == "write_verify":
+                raise ConfigStoreError("write_verify", "写入后校验失败，请检查目录写权限。", 500) from e
+            raise
+        return
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=str(path.parent))
@@ -188,7 +200,9 @@ def write_watched_gids(path: Path, gids, base_revision: str) -> dict:
         data = dict(snap.data)
         data["watched_gids"] = clean
         try:
-            atomic_write_json(Path(path), data)
+            atomic_write_json(Path(path), data, watched_revision=snap.revision)
+        except ConfigStoreError:
+            raise
         except Exception:
             raise ConfigStoreError(
                 "write_failed",

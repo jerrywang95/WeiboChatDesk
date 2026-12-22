@@ -30,6 +30,7 @@
       sender_id: gid === G1 ? 11 : 22,
       sender_name: gid === G1 ? "甲" : "乙",
       text: text == null ? ("m" + sec) : text,
+      raw_text: text == null ? ("m" + sec) : text,
       own_text: text == null ? ("m" + sec) : text,   // 折叠（打招呼/红包感谢）只认 own_text
       media_type: 0,
       kind: "normal",
@@ -71,13 +72,31 @@
         FIX.readCalls.push({ gid: Number(rb.gid) || 0, ts: Number(rb.ts) || 0 });
         return Promise.resolve(jsonResp({ gid: Number(rb.gid) || 0, ts: Number(rb.ts) || 0 }));
       }
-      if (u.indexOf("/api/linkpreview") === 0) return Promise.resolve(jsonResp(FIX.linkpreview || { ok: false }));
-      if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
+      if (u.indexOf("/api/linkpreview") === 0) {
+        FIX.linkpreviewCalls = (FIX.linkpreviewCalls || 0) + 1;
+        var lq = "";
+        try { lq = decodeURIComponent((/[?&]u=([^&]*)/.exec(u) || [])[1] || ""); } catch (e) {}
+        var lv = typeof FIX.linkpreview === "function" ? FIX.linkpreview(lq) : FIX.linkpreview;
+        return Promise.resolve(jsonResp(lv || { ok: false }));
+      }
+      if (u.indexOf("/api/emotions") === 0) {
+        return Promise.resolve(jsonResp({ items: [{ p: "[太阳]", u: "https://img.t.sinajs.cn/t4/appstyle/expression/ext/normal/70/19_org.png", c: "hot" }] }));
+      }
       if (u.indexOf("/api/profiles") === 0) {
         return Promise.resolve(jsonResp({ items: [], dir: "", exists: false, configured: false }));
       }
       if (u.indexOf("/api/status") === 0) {
         return Promise.resolve(jsonResp({ live: { connected: false, state: "idle" } }));
+      }
+      if (u.indexOf("/api/raw") === 0) {
+        var rq = new URLSearchParams(u.split("?")[1] || "");
+        var rid = String(rq.get("mid") || "");
+        var hit = (FIX.items || []).filter(function (x) { return String(x.mid) === rid; })[0] || {};
+        return Promise.resolve(jsonResp({
+          gid: Number(rq.get("gid") || 0), mid: rid,
+          raw_text: hit.raw_text || hit.text || "",
+          raw_json: hit.raw_json || JSON.stringify({ content: hit.raw_text || hit.text || "", mid: rid }),
+        }));
       }
       return Promise.resolve(jsonResp({}));
     }
@@ -142,6 +161,28 @@
     localStorage.setItem("wcd.gid", "merge");
     localStorage.setItem("wcd.compact", "0");
     localStorage.setItem("wcd.follow", "0");
+    // 新版五档默认把「早安/打招呼」设为折叠；这几个用例专门验证“从关闭到打开折叠”的旧机制，
+    // 先把 greet 显式设为原文（v3），再在用例里 toggleCompact 打开。
+    if (["cardVideo", "cardVideoEnhance", "searchCardRender"].indexOf(SC) >= 0) {
+      // 这些用例专测「优化」档的增强卡片/搜索卡片；默认三档为官方，这里显式切到优化。
+    try {
+      localStorage.setItem("wcd.present", JSON.stringify({
+        v: 4,
+        enhance: { ownerBubble: true, antiRecall: true },
+        optimize: { linkCards: "enhanced", quoteParse: "enhanced", textEnhance: "enhanced", systemTemplate: "enhanced", mediaCards: "enhanced" },
+      }));
+    } catch (e) {}
+    }
+    if (SC === "blacklistTiers") {
+      localStorage.setItem("wcd.blacklist", JSON.stringify({ "111": { mode: "compact", ids: [{ id: 77, name: "黑名单人" }] } }));
+    }
+    if (["foldLateSummary", "foldAffectsOld", "summaryGluedToFirst", "summarySameTs"].indexOf(SC) >= 0) {
+      localStorage.setItem("wcd.present", JSON.stringify({
+        v: 3, reduce: { greet: "raw", night: "raw", "rp:thanks": "raw" },
+        enhance: { ownerBubble: true, antiRecall: true },
+        optimize: { linkCards: true, quoteParse: true, textEnhance: true, systemTemplate: true, mediaCards: true },
+      }));
+    }
     // 合并时间线「回到最新」回归：未读模式 + 固定两栏
     if (SC === "ctxExitToLatest") {
       localStorage.setItem("wcd.posmode", "unread");
@@ -494,7 +535,7 @@
     await booted();
     var out = { overlapBefore: overlaps(), summariesBefore: document.querySelectorAll(".compact-summary").length };
     // 打开折叠：汇总条出现在中间，把后面的消息整体下推
-    document.getElementById("btn-compact").click();   // 按钮自己 toggle S.compact
+    window.__wcd.toggleCompact();   // 精简总开关（已并入消息呈现面板）
     await wait(500);
     out.summariesAfter = document.querySelectorAll(".compact-summary").length;
     out.overlapFolded = overlaps();
@@ -524,12 +565,47 @@
     await wait(900);
     out.overlapFoldedSettled = overlaps();
     // 关掉折叠：汇总条删除 → 也要重新定位，且不留 detached 记录
-    document.getElementById("btn-compact").click();
+    window.__wcd.toggleCompact();
     await wait(900);
     out.summariesOff = document.querySelectorAll(".compact-summary").length;
     out.overlapOff = overlaps();
     out.seqOff = seqInfo();
     out.offPos = metrics([A.mid, B.mid, N.mid, C.mid]);
+    return out;
+  });
+
+  // 8b. 展开态汇总条必须紧贴被它折叠的第一条消息：隔壁群大消息把消息推下去时，
+  //     汇总条也要跟着下去（不能停在上面留出半屏空白）。
+  def("summaryGluedToFirst", async function () {
+    var A = msg(G1, 5, "左栏开头");
+    var B = msg(G2, 6, "右栏开头");
+    var Tall = msg(G1, 20, "长".repeat(900));
+    var G = [msg(G2, 30, "早上好"), msg(G2, 31, "早上好")];
+    FIX.items = [A, B, Tall, G[0], G[1]];
+    await booted();
+    window.__wcd.toggleCompact();
+    await wait(500);
+    var sum = document.querySelector(".compact-summary");
+    var out = { summaries: document.querySelectorAll(".compact-summary").length };
+    if (sum) {
+      sum.click();          // 展开打招呼
+      await wait(900);
+      var firstVis = null;
+      for (var sib = sum.nextElementSibling; sib && !firstVis; sib = sib.nextElementSibling) {
+        var cands = sib.matches(".msg, .msg-system") ? [sib]
+          : Array.prototype.slice.call(sib.querySelectorAll(".msg, .msg-system"));
+        for (var ci = 0; ci < cands.length; ci++) {
+          if (cands[ci].getClientRects().length) { firstVis = cands[ci]; break; }
+        }
+      }
+      out.text = sum.textContent;
+      out.sumPos = css(sum);
+      out.firstMid = firstVis ? firstVis.dataset.mid : null;
+      out.firstPos = firstVis ? css(firstVis) : null;
+      out.tallPos = css(byMid(Tall.mid));
+      out.gap = firstVis ? (css(firstVis).top - css(sum).bottom) : null;
+      out.overlap = overlaps();
+    }
     return out;
   });
 
@@ -543,7 +619,7 @@
     FIX.items = [X, G1m, G2m, B];
     await booted();
     var out = {};
-    document.getElementById("btn-compact").click();   // 打开精简 / 折叠
+    window.__wcd.toggleCompact();   // 打开精简 / 折叠
     await wait(700);
     var sum = document.querySelector('.compact-summary');
     out.hasSum = !!sum;
@@ -624,7 +700,7 @@
     var H = msg(G2, 5, "早上好", { sender_id: 11, sender_name: "甲" });
     FIX.items = [A, B, H];
     await booted();
-    document.getElementById("btn-compact").click();     // 打开精简/折叠
+    window.__wcd.toggleCompact();     // 打开精简/折叠
     await wait(600);
     var out = { sumsBefore: document.querySelectorAll(".compact-summary").length };
     out.forBefore = Array.prototype.map.call(document.querySelectorAll(".compact-summary"),
@@ -699,8 +775,7 @@
     var B = msg(G2, 7, "B7", { sender_id: 1, sender_name: "丙" });
     FIX.items = [A, B];
     await booted();
-    var btn = document.getElementById("btn-compact");
-    if (!st().compact) { btn.click(); await wait(400); }
+    if (!st().compact) { window.__wcd.toggleCompact(); await wait(400); }
     var H = msg(G1, 1, "早上好", { sender_id: 3, sender_name: "丁" });
     var N = msg(G1, 4, "正常消息", { sender_id: 3, sender_name: "丁" });
     live(G1, [H, N]);                                   // 同批补入
@@ -865,6 +940,8 @@
   def("seenMark", async function () {
     var items = [];
     for (var i = 1; i <= 40; i++) items.push(msg(i % 2 ? G1 : G2, i, "看 " + i));
+    // 边界消息换一个发言人：让它是新一组（组首）而不是上一组的续条，覆盖「线压住上一条」的组首路径
+    items[15] = msg(items[15].gid, 16, "看 16", { sender_id: 23, sender_name: "丙" });
     FIX.items = items;
     FIX.bootstrap = groupsFix();
     FIX.bootstrap.read = { 111: BASE + 15000, 222: BASE + 15000 };
@@ -872,6 +949,13 @@
     FIX.bootstrap.groups[1].unread = 5;
     await booted();
     await wait(700);
+    // 重新整表渲染：线和 34px 留白必须在 renderMerge 返回的同一任务里就位（不能等 rAF/timeout 再补，否则会先画再跳）
+    var syncImmediate = false;
+    if (window.__wcd && window.__wcd.renderMerge) {
+      window.__wcd.renderMerge();
+      syncImmediate = !!document.querySelector(".seen-mark");
+    }
+    await wait(400);
     var mark = document.querySelector(".seen-mark");
     var boundary = items[15];                       // 16s，水位 15s 后的第一条
     var bn = byMid(boundary.mid);
@@ -880,19 +964,204 @@
     var bnRun = bn && bn.closest(".msg-run");
     var gr = bnRun ? bnRun.getBoundingClientRect() : null;
     var cs = mark ? getComputedStyle(mark) : null;
+    var label = mark ? mark.querySelector("span") : null;
+    var labelRect = label ? label.getBoundingClientRect() : null;
+    var prevMsg = null;
+    if (bn) {
+      var col = bn.closest(".mg-col");
+      if (col) {
+        var msgs = Array.prototype.slice.call(col.querySelectorAll(".msg"));
+        var idx = msgs.indexOf(bn);
+        for (var j = idx - 1; j >= 0; j--) {
+          if (msgs[j].getClientRects().length) { prevMsg = msgs[j]; break; }
+        }
+      }
+    }
+    var prevRect = prevMsg ? prevMsg.getBoundingClientRect() : null;
     return {
       exists: !!mark,
+      syncImmediate: syncImmediate,
       text: mark ? mark.textContent.trim() : null,
       inList: !!(mark && mark.parentNode === listNode()),
       position: cs ? cs.position : null,
       markTop: mark ? parseFloat(mark.style.top) : null,
       boundaryTop: br ? Math.round((br.top - lr.top) * 10) / 10 : null,
       groupTop: gr ? Math.round((gr.top - lr.top) * 10) / 10 : null,
+      labelTop: labelRect ? Math.round((labelRect.top - lr.top) * 10) / 10 : null,
+      labelBottom: labelRect ? Math.round((labelRect.bottom - lr.top) * 10) / 10 : null,
+      prevBottom: prevRect ? Math.round((prevRect.bottom - lr.top) * 10) / 10 : null,
+      overlapsPrev: !!(labelRect && prevRect && labelRect.top < prevRect.bottom - 1),
       boundaryMid: boundary.mid,
     };
   });
 
   // 20. 全部已读：没有“上次看到这里”分割线。
+  // 19b. 「以下是新消息」线 + 折叠的打招呼 + 边界消息（复现：线压在消息头上）
+  def("seenMarkFold", async function () {
+    var A1 = msg(G1, 1, "左一");
+    var A2 = msg(G1, 3, "左二");
+    var old = msg(G2, 2, "前情", { sender_id: 22, sender_name: "乙" });
+    var B = msg(G2, 20, "饲养员手记20261220.pdf", {
+      sender_id: 77, sender_name: "丙", kind: "file",
+      file: { name: "饲养员手记20261220.pdf", url: "", local: true, size: 2500000 },
+    });
+    var H = msg(G2, 28, "早早w", { sender_id: 77, sender_name: "丙" });
+    FIX.items = [A1, old, A2, B, H];
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 5000, 222: BASE + 5000 };
+    FIX.bootstrap.groups[0].unread = 2;
+    FIX.bootstrap.groups[1].unread = 2;
+    await booted();
+    await wait(1000);
+    function rect(n) {
+      if (!n) return null;
+      var r = n.getBoundingClientRect(), lr = listNode().getBoundingClientRect();
+      return { top: Math.round((r.top - lr.top) * 10) / 10, bottom: Math.round((r.bottom - lr.top) * 10) / 10,
+               left: Math.round(r.left - lr.left), w: Math.round(r.width), h: Math.round(r.height) };
+    }
+    var mark = document.querySelector(".seen-mark");
+    var lbl = mark ? mark.querySelector("span") : null;
+    var bn = byMid(B.mid);
+    var run = bn ? bn.closest(".msg-run") : null;
+    var ptime = bn ? bn.querySelector(".m-ptime") : null;
+    var head = bn ? bn.querySelector(".m-head") : null;
+    var sum = document.querySelector(".compact-summary");
+    var hn = byMid(H.mid);
+    var gap = document.querySelector('.seen-gap[data-gid="222"]');
+    // 边界消息在本栏里的上一条可见消息
+    var prevMsg = null;
+    if (bn) {
+      var col = bn.closest(".mg-col");
+      var msgs = Array.prototype.slice.call(col.querySelectorAll(".msg"));
+      for (var k = msgs.indexOf(bn) - 1; k >= 0; k--) {
+        if (msgs[k].getClientRects().length) { prevMsg = msgs[k]; break; }
+      }
+    }
+    return {
+      mark: rect(mark), label: rect(lbl),
+      bn: rect(bn), run: rect(run), ptime: rect(ptime), head: rect(head),
+      gap: rect(gap), gapH: gap ? Math.round(gap.getBoundingClientRect().height) : null,
+      gapNext: gap && gap.nextElementSibling ? gap.nextElementSibling.className : null,
+      prevBottom: prevMsg ? rect(prevMsg).bottom : null,
+      summary: rect(sum), sumText: sum ? sum.textContent : "",
+      hiddenH: hn ? (hn.getClientRects().length ? "visible" : "none") : null,
+      runCls: run ? run.className : "", bnCls: bn ? bn.className : "",
+      bnGfirst: bn ? bn.dataset.gfirst : null,
+      sumBeforeBn: !!(sum && bn && (sum.compareDocumentPosition(bn) & Node.DOCUMENT_POSITION_FOLLOWING)),
+      markTop: mark ? mark.style.top : null,
+      dom: domDump(),
+      markCount: document.querySelectorAll(".seen-mark").length,
+    };
+  });
+
+  // 19b2. 折叠汇总条点击展开（applyCompaction → 重排）后，线/空隙仍然正确、不压消息
+  def("seenMarkFoldToggle", async function () {
+    var A1 = msg(G1, 1, "左一");
+    var old = msg(G2, 2, "前情", { sender_id: 22, sender_name: "乙" });
+    var B = msg(G2, 20, "饲养员手记20261220.pdf", {
+      sender_id: 77, sender_name: "丙", kind: "file",
+      file: { name: "饲养员手记20261220.pdf", url: "", local: true, size: 2500000 },
+    });
+    var H = msg(G2, 28, "早早w", { sender_id: 77, sender_name: "丙" });
+    FIX.items = [A1, old, B, H];
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 999999, 222: BASE + 5000 };
+    FIX.bootstrap.groups[1].unread = 2;
+    await booted();
+    await wait(800);
+    var sum = document.querySelector(".compact-summary");
+    if (sum) sum.click();
+    await wait(900);
+    function rect(n) {
+      if (!n) return null;
+      var r = n.getBoundingClientRect(), lr = listNode().getBoundingClientRect();
+      return { top: Math.round((r.top - lr.top) * 10) / 10, bottom: Math.round((r.bottom - lr.top) * 10) / 10 };
+    }
+    var mark = document.querySelector(".seen-mark");
+    var lbl = mark ? mark.querySelector("span") : null;
+    var bn = byMid(B.mid);
+    var withText = document.querySelector(".compact-summary");
+    return {
+      mark: rect(mark), label: rect(lbl), bn: rect(bn),
+      gap: rect(document.querySelector('.seen-gap[data-gid="222"]')),
+      sumText: withText ? withText.textContent : "",
+      bnHead: bn ? rect(bn.querySelector(".m-head")) : null,
+      bnPtime: bn ? rect(bn.querySelector(".m-ptime")) : null,
+      gapCount: document.querySelectorAll(".seen-gap").length,
+      overlaps: (window.__wcd && window.__wcd.overlaps) ? "n/a" : "n/a",
+    };
+  });
+
+  // 19c. 边界消息由「对面栏锚点」决定位置（本栏上一条还是老消息）——以前 34px 被 anchor 吞掉，
+  //      组的容器顶跑到消息顶下面，线压消息头。现在留白是真实 .seen-gap，由拉链统一摆位。
+  def("seenMarkAnchor", async function () {
+    var L1 = msg(G1, 1, "左一");
+    var L2 = msg(G1, 10, "左十");
+    var old = msg(G2, 2, "右旧", { sender_id: 22, sender_name: "乙" });
+    var B = msg(G2, 20, "右边界", { sender_id: 77, sender_name: "丙" });
+    FIX.items = [L1, old, L2, B];
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 15000, 222: BASE + 5000 };
+    FIX.bootstrap.groups[1].unread = 1;
+    await booted();
+    await wait(900);
+    function rect(n) {
+      if (!n) return null;
+      var r = n.getBoundingClientRect(), lr = listNode().getBoundingClientRect();
+      return { top: Math.round((r.top - lr.top) * 10) / 10, bottom: Math.round((r.bottom - lr.top) * 10) / 10,
+               left: Math.round(r.left - lr.left), w: Math.round(r.width), h: Math.round(r.height) };
+    }
+    var mark = document.querySelector(".seen-mark");
+    var lbl = mark ? mark.querySelector("span") : null;
+    var bn = byMid(B.mid);
+    var run = bn ? bn.closest(".msg-run") : null;
+    var gap = document.querySelector('.seen-gap[data-gid="222"]');
+    var av = run ? run.querySelector(".run-av") : null;
+    return {
+      mark: rect(mark), label: rect(lbl), bn: rect(bn), run: rect(run),
+      gap: rect(gap), gapNext: gap && gap.nextElementSibling ? gap.nextElementSibling.className : null,
+      gapPrev: gap && gap.previousElementSibling ? gap.previousElementSibling.className : null,
+      av: rect(av), avStyle: av ? av.style.cssText : null,
+      runStyle: run ? run.style.cssText : null,
+      ptime: bn ? rect(bn.querySelector(".m-ptime")) : null,
+      head: bn ? rect(bn.querySelector(".m-head")) : null,
+      gapCount: document.querySelectorAll(".seen-gap").length,
+    };
+  });
+
+  // 19d. 边界消息是组内「续条」（同一人连发中的第二条）——空隙插在组内消息之间
+  def("seenMarkCont", async function () {
+    var X = msg(G1, 1, "左一");
+    var A = msg(G2, 10, "丙的第一条", { sender_id: 77, sender_name: "丙" });
+    var B = msg(G2, 12, "丙的第二条", { sender_id: 77, sender_name: "丙" });
+    FIX.items = [X, A, B];
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 999999, 222: BASE + 10500 };
+    FIX.bootstrap.groups[1].unread = 1;
+    await booted();
+    await wait(900);
+    function rect(n) {
+      if (!n) return null;
+      var r = n.getBoundingClientRect(), lr = listNode().getBoundingClientRect();
+      return { top: Math.round((r.top - lr.top) * 10) / 10, bottom: Math.round((r.bottom - lr.top) * 10) / 10,
+               left: Math.round(r.left - lr.left), w: Math.round(r.width), h: Math.round(r.height) };
+    }
+    var mark = document.querySelector(".seen-mark");
+    var lbl = mark ? mark.querySelector("span") : null;
+    var bn = byMid(B.mid);
+    var an = byMid(A.mid);
+    var run = bn ? bn.closest(".msg-run") : null;
+    var gap = document.querySelector('.seen-gap[data-gid="222"]');
+    return {
+      mark: rect(mark), label: rect(lbl), bn: rect(bn), an: rect(an),
+      gap: rect(gap), gapH: gap ? Math.round(gap.getBoundingClientRect().height) : null,
+      gapParent: gap && gap.parentNode ? gap.parentNode.className : null,
+      gapNext: gap && gap.nextElementSibling ? gap.nextElementSibling.className : null,
+      run: rect(run), bnGfirst: bn ? bn.dataset.gfirst : null,
+      gapCount: document.querySelectorAll(".seen-gap").length,
+    };
+  });
+
   def("seenMarkAllRead", async function () {
     FIX.items = [];
     for (var i = 1; i <= 20; i++) FIX.items.push(msg(i % 2 ? G1 : G2, i, "看 " + i));
@@ -1012,6 +1281,869 @@
       video: videoNow,
       hint: (document.querySelector(".m-card") || {}).className || "",
     };
+  });
+
+  // 三级设置层次回归：设置(1) → 消息呈现(2) → 提醒规则/黑名单(3)，关闭 3 回 2、关闭 2 回 1
+  def("settingsLevels", async function () {
+    FIX.items = [msg(G1, 1, "普通消息")];
+    await booted();
+    function opens() { return [...document.querySelectorAll("dialog[open]")].map((d) => d.id).sort(); }
+    function tab() {
+      var b = document.querySelector("#st-nav .is-active");
+      return b ? (b.dataset.stTab || "") : "";
+    }
+    async function openPresentFromSettings() {
+      document.getElementById("btn-open-settings").click();
+      await wait(60);
+      document.querySelector('#st-nav [data-st-tab="reading"]').click();
+      await wait(40);
+      document.getElementById("st-open-present").click();
+      await wait(100);
+    }
+    var out = {};
+    // A. 设置 → 消息呈现 → 编辑提醒规则
+    await openPresentFromSettings();
+    out.aLevel2 = opens();
+    document.getElementById("pr-tab-enhance").click();
+    await wait(50);
+    document.getElementById("pr-notif-edit").click();
+    await wait(140);
+    out.aLevel3 = opens();
+    document.getElementById("nf-close").click();
+    await wait(180);
+    out.aAfter3 = opens();
+    out.aPresentTab = document.getElementById("pr-pane-enhance").hidden ? "reduce" : "enhance";
+    document.getElementById("pr-done").click();
+    await wait(180);
+    out.aAfter2 = opens();
+    out.aTab = tab();
+    document.getElementById("st-done").click();
+    await wait(140);
+    out.aAfter1 = opens();
+    // B. 设置 → 消息呈现 → 添加/移除黑名单成员
+    await openPresentFromSettings();
+    out.bLevel2 = opens();
+    document.getElementById("pr-blk-manage").click();
+    await wait(160);
+    out.bLevel3 = opens();
+    document.getElementById("blk-cancel").click();
+    await wait(180);
+    out.bAfter3 = opens();
+    document.getElementById("pr-done").click();
+    await wait(180);
+    out.bAfter2 = opens();
+    out.bTab = tab();
+    document.getElementById("st-done").click();
+    await wait(140);
+    out.bAfter1 = opens();
+    return out;
+  });
+
+  // 微博搜索卡片：显示搜索词 + 讨论数，不再只剩「1000+条最新讨论 / weibo.com」
+  def("searchCardRender", async function () {
+    FIX.linkpreviewCalls = 0;
+    FIX.items = [msg(G1, 1, "http://t.cn/AXQOiScC", {
+      kind: "card",
+      cards: [{
+        url: "https://s.weibo.com/weibo?q=%E9%A2%86%E5%AF%BC%E8%A6%81%E6%B1%8243%E7%A7%92",
+        title: "领导要求43秒无删减剪成30秒", desc: "1000+条最新讨论",
+        pic: "", kind: "search", query: "领导要求43秒无删减剪成30秒", platform: "weibo",
+      }],
+    })];
+    await booted();
+    await wait(300);
+    var card = document.querySelector(".m-card.searchcard");
+    var out = { exists: !!card, linkpreviewCalls: FIX.linkpreviewCalls || 0 };
+    if (card) {
+      out.badge = (card.querySelector(".c-badge") || {}).textContent || "";
+      out.title = (card.querySelector(".c-title") || {}).textContent || "";
+      out.desc = (card.querySelector(".c-desc") || {}).textContent || "";
+      out.href = card.getAttribute("href") || "";
+      out.host = (card.querySelector(".c-url") || {}).textContent || "";
+    }
+    return out;
+  });
+
+  // 消息呈现实时预览：五档 / 原文-当前对比 / 展示优化开关 / 黑名单 / 加强开关
+  def("presentPreview", async function () {
+    FIX.items = [msg(G1, 1, "普通消息")];
+    await booted();
+    document.getElementById("btn-present").click();
+    await wait(80);
+    var pv = document.getElementById("pr-preview");
+    function snap() {
+      return {
+        key: pv.dataset.key || "", tab: pv.dataset.tab || "", mode: pv.dataset.mode || "",
+        text: pv.textContent || "",
+        summary: (pv.querySelector(".pr-pv-summary") || {}).textContent || "",
+        hint: (pv.querySelector(".prc-hint") || {}).textContent || "",
+        bubble: (Array.from(pv.querySelectorAll(".pr-pv-bubble")).map(function (x) { return x.textContent || ""; }).join("|")),
+        hidden: !!pv.querySelector(".pr-pv-hidden"),
+        owner: !!pv.querySelector(".pr-pv-bubble.owner"),
+        recalled: !!pv.querySelector(".pr-pv-recalled"),
+        pill: (pv.querySelector(".pr-pv-pill") || {}).textContent || "",
+        caps: Array.from(pv.querySelectorAll(".pr-pv-cap")).map(function (x) { return x.textContent || ""; }),
+      };
+    }
+    var out = { initial: snap(), checks: {} };
+    out.initialMode = pv.dataset.mode || "";
+    var greet = document.querySelector('.pr-track[data-pr-track="greet"]');
+    out.greetOpts = Array.from(greet.querySelectorAll(".pr-track-btn")).map(function (b) { return b.dataset.prVal; });
+    greet.querySelector('[data-pr-val="raw"]').click();
+    await wait(50);
+    out.raw = snap();
+    greet.querySelector('[data-pr-val="capsule"]').click();
+    await wait(50);
+    out.capsule = snap();
+    greet.querySelector('[data-pr-val="compact"]').click();
+    await wait(50);
+    out.compact = snap();
+    greet.querySelector('[data-pr-val="fold"]').click();
+    await wait(50);
+    out.fold = snap();
+    greet.querySelector('[data-pr-val="hide"]').click();
+    await wait(50);
+    out.hide = snap();
+    var fraud = document.querySelector('.pr-track[data-pr-track="sys:fraud"]');
+    fraud.querySelector('[data-pr-val="raw"]').click();
+    await wait(50);
+    out.fraudRaw = snap();
+    // 展示优化三档：切到「原文 / 强化」预览对比
+    var optTrack = document.querySelector('.pr-track[data-pr-opt-track="linkCards"]');
+    if (optTrack) {
+      optTrack.querySelector('[data-pr-val="raw"]').click();
+      await wait(50);
+      out.optRaw = snap();
+      optTrack.querySelector('[data-pr-val="enhanced"]').click();
+      await wait(50);
+      out.optEnhanced = snap();
+      optTrack.querySelector('[data-pr-val="official"]').click();
+      await wait(50);
+      out.optOfficial = snap();
+    }
+    // 黑名单五档
+    var blkTrack = document.querySelector('#pr-blk-body .pr-track[data-blk-mode]');
+    out.blkOpts = blkTrack ? Array.from(blkTrack.querySelectorAll(".pr-track-btn")).map(function (b) { return b.dataset.prVal; }) : [];
+    if (blkTrack) {
+      blkTrack.querySelector('[data-pr-val="capsule"]').click();
+      await wait(50);
+      out.blk = snap();
+    }
+    document.getElementById("pr-tab-enhance").click();
+    await wait(50);
+    out.enhanceOn = snap();
+    document.getElementById("pr-owner-bubble").click();
+    await wait(30);
+    document.getElementById("pr-anti-recall").click();
+    await wait(50);
+    out.enhanceOff = snap();
+    document.getElementById("pr-tab-reduce").click();
+    await wait(50);
+    out.backReduce = snap();
+    return out;
+  });
+
+  // 原文查看 / 五档呈现 / 展示优化开关：真实列表渲染回归
+  def("presentationTiers", async function () {
+    var sys1 = msg(G1, 1, "官方模板：群友 加入了群", { kind: "system", sender_id: 5394206608, sender_name: "粉丝群",
+      raw_text: "{{nick.DATA}} 加入了群", system_text: "官方模板：群友 加入了群",
+      system_template: "{{nick.DATA}} 加入了群", system_data: { nick: { value: "群友" } } });
+    var sys2 = msg(G1, 2, "官方模板：群友2 加入了群", { kind: "system", sender_id: 5394206608, sender_name: "粉丝群",
+      raw_text: "{{nick.DATA}}2 加入了群", system_text: "官方模板：群友2 加入了群" });
+    var ord = msg(G1, 3, "普通[太阳] @群友 https://example.com", { raw_text: "普通[太阳] @群友 https://example.com" });
+    var card = msg(G1, 4, "http://t.cn/A6raw", {
+      kind: "card", media_type: 13, raw_text: "分享微博：http://t.cn/A6raw 标题",
+      cards: [{ url: "https://weibo.com/123/Rno8vauWh", title: "作者", desc: "卡片正文描述", kind: "weibo",
+        author: "作者", author_uid: "123", author_url: "https://weibo.com/u/123",
+        pics: [{ thumb: "/x1.jpg", large: "/x1.jpg" }],
+        rt: { author: "原博作者", text: "原博正文" }, video: null }],
+    });
+    var link = msg(G1, 11, "RK3588高级开发与调试 http://t.cn/A6WX", {
+      raw_text: "RK3588高级开发与调试 http://t.cn/A6WX",
+      links: [{ u: "http://t.cn/A6WX", l: "https://mp.weixin.qq.com/s/abc", p: "wechat" }],
+    });
+    // 纯文本消息里的链接卡片：标题/摘要只来自 /api/linkpreview 的解析结果，不能拿原消息正文当标题
+    FIX.linkpreview = { ok: true, kind: "web", title: "链接解析标题", desc: "链接解析摘要" };
+    var quote = msg(G1, 5, "//@甲：被引用正文内容\n我的回复", {
+      raw_text: "//@甲：被引用正文内容\n我的回复", quote: { text: "被引用正文内容", author: "甲" }, own_text: "我的回复",
+    });
+    var img = msg(G1, 6, "分享图片", { kind: "image", media_type: 1, images: ["/img1.jpg"], raw_text: "分享图片 [图片]" });
+    var fraud = msg(G1, 12, "涉及资金问题请务必提高警惕，谨防诈骗。查看案例", {
+      kind: "system", sender_id: 5394206608, sender_name: "粉丝群",
+      raw_text: "涉及资金问题请务必提高警惕，谨防诈骗。{{cases.DATA}}",
+      system_text: "涉及资金问题请务必提高警惕，谨防诈骗。查看案例",
+      system_template: "涉及资金问题请务必提高警惕，谨防诈骗。{{cases.DATA}}",
+      system_data: { cases: { value: "查看案例", scheme: "https://example.com/case", color: "#507daf" } },
+    });
+    var greet1 = msg(G1, 7, "早安～");
+    var greet2 = msg(G1, 8, "早安～");
+    var greet3 = msg(G1, 9, "早安～");
+    var thanks = msg(G1, 10, "1.23元，@甲 谢谢老板");
+    FIX.items = [sys1, sys2, ord, card, link, quote, img, fraud, greet1, greet2, greet3, thanks];
+    await booted();
+    await wait(160);
+    function node(mid) { return document.querySelector('.msg[data-mid="' + mid + '"], .msg-system[data-mid="' + mid + '"]'); }
+    function txt(n, sel) { var e = n && n.querySelector(sel); return e ? (e.textContent || "") : ""; }
+    function setOpt(k, val) {
+      var tr = document.querySelector('.pr-track[data-pr-opt-track="' + k + '"]');
+      if (!tr) throw new Error("找不到展示优化档位：" + k);
+      var b = tr.querySelector('[data-pr-val="' + val + '"]');
+      if (!b) throw new Error("找不到档位值：" + k + "=" + val);
+      b.click();
+    }
+    var out = {};
+    out.defaults = {
+      sysText: txt(node(sys1.mid), ".sys-inner"),
+      sysClass: node(sys1.mid).className,
+      emoji: node(ord.mid).querySelectorAll(".m-text .emoji").length,
+      mention: node(ord.mid).querySelectorAll(".m-text .mention").length,
+      link: node(ord.mid).querySelectorAll(".m-text a").length,
+      linkText: txt(node(ord.mid), ".m-text"),
+      linkCard: node(link.mid).querySelectorAll(".m-card").length,
+      linkCardText: txt(node(link.mid), ".m-card"),
+      weblink: node(link.mid).querySelectorAll(".m-text a.weblink").length,
+      linkText2: txt(node(link.mid), ".m-text"),
+      cardBasic: !!node(card.mid).querySelector(".m-card.basic"),
+      cardPics: node(card.mid).querySelectorAll(".m-card .c-pics img, .m-card .c-pic").length,
+      cardRt: !!node(card.mid).querySelector(".c-rt"),
+      cardRawBtn: !!node(card.mid).querySelector(".m-raw-btn"),
+      sysRawBtn: !!node(sys1.mid).querySelector(".sys-raw-btn"),
+      quoteBlock: !!node(quote.mid).querySelector(".quote-block"),
+      quoteText: txt(node(quote.mid), ".m-text"),
+      quoteBody: txt(node(quote.mid), ".quote-block .q-text"),
+      quoteJump: node(quote.mid).querySelectorAll(".quote-block .q-jump").length,
+      imgBasic: !!node(img.mid).querySelector(".m-images.basic"),
+      fraudLinks: node(fraud.mid).querySelectorAll(".sys-inner a").length,
+      fraudLinkText: txt(node(fraud.mid), ".sys-inner a"),
+      fraudHref: (node(fraud.mid).querySelector(".sys-inner a") || {}).href || "",
+      summaries: document.querySelectorAll(".compact-summary").length,
+      summaryText: (document.querySelector(".compact-summary") || {}).textContent || "",
+      thanksChip: !!node(thanks.mid).querySelector(".rp-summary"),
+      greetHidden: greet1.mid !== "" && !node(greet1.mid).getClientRects().length,
+    };
+    document.getElementById("btn-present").click();
+    await wait(80);
+    out.optInfo = {
+      tracks: document.querySelectorAll(".pr-track[data-pr-opt-track]").length,
+      btns: Array.prototype.map.call(document.querySelectorAll('.pr-track[data-pr-opt-track="linkCards"] .pr-track-btn'), function (b) { return b.textContent; }),
+      checkboxes: document.querySelectorAll('#pr-opt-sec input[type="checkbox"]').length,
+    };
+    // 链接卡片化：原文 / 官方 / 优化
+    setOpt("linkCards", "raw"); await wait(150);
+    out.linkRaw = {
+      cardCount: node(card.mid).querySelectorAll(".m-card").length,
+      cardText: txt(node(card.mid), ".m-text"),
+      linkText: txt(node(link.mid), ".m-text"),
+      weblink: node(link.mid).querySelectorAll(".m-text a").length,
+    };
+    setOpt("linkCards", "official"); await wait(150);
+    out.linkOfficial = {
+      cardBasic: !!node(card.mid).querySelector(".m-card.basic"),
+      cardPics: node(card.mid).querySelectorAll(".m-card .c-pics img, .m-card .c-pic").length,
+      cardRt: !!node(card.mid).querySelector(".c-rt"),
+      linkCard: node(link.mid).querySelectorAll(".m-card").length,
+      weblink: node(link.mid).querySelectorAll(".m-text a.weblink").length,
+      weblinkHref: (node(link.mid).querySelector(".m-text a.weblink") || {}).href || "",
+      linkText2: txt(node(link.mid), ".m-text"),
+    };
+    setOpt("linkCards", "enhanced"); await wait(180);
+    out.linkEnh = {
+      cardBasic: !!node(card.mid).querySelector(".m-card.basic"),
+      cardPics: node(card.mid).querySelectorAll(".m-card .c-pics img, .m-card .c-pic").length,
+      cardRt: !!node(card.mid).querySelector(".c-rt"),
+      linkCard: node(link.mid).querySelectorAll(".m-card").length,
+      linkCardText: txt(node(link.mid), ".m-card"),
+    };
+    // 文本增强：原文 / 官方 / 优化
+    setOpt("textEnhance", "raw"); await wait(120);
+    out.textRaw = {
+      emoji: node(ord.mid).querySelectorAll(".m-text .emoji").length,
+      mention: node(ord.mid).querySelectorAll(".m-text .mention").length,
+      text: txt(node(ord.mid), ".m-text"),
+    };
+    setOpt("textEnhance", "official"); await wait(120);
+    out.textOfficial = {
+      emoji: node(ord.mid).querySelectorAll(".m-text .emoji").length,
+      mention: node(ord.mid).querySelectorAll(".m-text .mention").length,
+      text: txt(node(ord.mid), ".m-text"),
+    };
+    setOpt("textEnhance", "enhanced"); await wait(120);
+    out.textEnh = {
+      emoji: node(ord.mid).querySelectorAll(".m-text .emoji").length,
+      mention: node(ord.mid).querySelectorAll(".m-text .mention").length,
+    };
+    // 引用解析：原文 / 官方（都不拆引用块）vs 优化（引用块 + 跳转）
+    out.quoteEnh = {
+      block: !!node(quote.mid).querySelector(".quote-block"),
+      jump: node(quote.mid).querySelectorAll(".quote-block .q-jump").length,
+      qtext: txt(node(quote.mid), ".quote-block .q-text"),
+    };
+    setOpt("quoteParse", "raw"); await wait(120);
+    out.quoteRaw = { block: !!node(quote.mid).querySelector(".quote-block"), text: txt(node(quote.mid), ".m-text") };
+    setOpt("quoteParse", "official"); await wait(120);
+    out.quoteOfficial = { block: !!node(quote.mid).querySelector(".quote-block"), jump: node(quote.mid).querySelectorAll(".quote-block .q-jump").length, text: txt(node(quote.mid), ".m-text") };
+    setOpt("quoteParse", "enhanced"); await wait(120);
+    // 系统模板：原文 / 官方 / 优化
+    setOpt("systemTemplate", "raw"); await wait(120);
+    out.sysRawOpt = { text: txt(node(sys1.mid), ".sys-inner"), cls: node(sys1.mid).className };
+    out.fraudRawOpt = { text: txt(node(fraud.mid), ".sys-inner"), links: node(fraud.mid).querySelectorAll(".sys-inner a").length };
+    setOpt("systemTemplate", "official"); await wait(120);
+    out.sysOfficialOpt = {
+      text: txt(node(sys1.mid), ".sys-inner"),
+      links: node(fraud.mid).querySelectorAll(".sys-inner a").length,
+      linkText: txt(node(fraud.mid), ".sys-inner a"),
+      href: (node(fraud.mid).querySelector(".sys-inner a") || {}).href || "",
+    };
+    setOpt("systemTemplate", "enhanced"); await wait(120);
+    out.sysEnhOpt = { text: txt(node(sys1.mid), ".sys-inner"), cls: node(sys1.mid).className };
+    out.fraudEnhOpt = { links: node(fraud.mid).querySelectorAll(".sys-inner a").length };
+    // 媒体卡片化：原文 / 官方 / 优化
+    setOpt("mediaCards", "raw"); await wait(120);
+    out.mediaRaw = {
+      imgs: node(img.mid).querySelectorAll(".m-images img, .m-image").length,
+      text: txt(node(img.mid), ".m-text"),
+      rawOnly: node(img.mid).classList.contains("prc-raw-only"),
+    };
+    setOpt("mediaCards", "official"); await wait(120);
+    out.mediaOfficial = {
+      basic: !!node(img.mid).querySelector(".m-images.basic"),
+      imgs: node(img.mid).querySelectorAll(".m-images img, .m-image").length,
+    };
+    setOpt("mediaCards", "enhanced"); await wait(120);
+    out.mediaEnh = {
+      basic: !!node(img.mid).querySelector(".m-images.basic"),
+      imgs: node(img.mid).querySelectorAll(".m-images img, .m-image").length,
+    };
+    // 系统消息五档
+    function pick(cat, val) { document.querySelector('.pr-track[data-pr-track="' + cat + '"] [data-pr-val="' + val + '"]').click(); }
+    pick("sys:join", "raw"); await wait(140);
+    out.sysRaw = { text: txt(node(sys1.mid), ".sys-inner"), pcat: node(sys1.mid).dataset.pcat };
+    pick("sys:join", "compact"); await wait(140);
+    out.sysCompact = { cls: node(sys1.mid).className, cover: !!node(sys1.mid).querySelector(".prc-cover"), hint: txt(node(sys1.mid), ".prc-hint") };
+    pick("sys:join", "fold"); await wait(140);
+    out.sysFold = {
+      summaries: Array.prototype.map.call(document.querySelectorAll(".compact-summary"), function (n) { return n.textContent || ""; }),
+      hidden: node(sys1.mid).classList.contains("prc-collapsed"),
+    };
+    pick("sys:join", "hide"); await wait(160);
+    out.sysHide = { exists: !!node(sys1.mid) };
+    // 早安五档
+    pick("greet", "raw"); await wait(140);
+    out.greetRaw = { sum: document.querySelectorAll(".compact-summary").length, exists: !!node(greet1.mid), text: txt(node(greet1.mid), ".m-text") };
+    pick("greet", "capsule"); await wait(140);
+    out.greetCapsule = { cls: node(greet1.mid).className, pill: txt(node(greet1.mid), ".prc-pillbtn") };
+    pick("greet", "compact"); await wait(140);
+    out.greetCompact = { cls: node(greet1.mid).className, hint: txt(node(greet1.mid), ".prc-hint") };
+    pick("greet", "fold"); await wait(140);
+    out.greetFold = { summaries: document.querySelectorAll(".compact-summary").length };
+    pick("greet", "hide"); await wait(160);
+    out.greetHide = { exists: !!node(greet1.mid) };
+    return out;
+  });
+
+  // 纯文本消息里的链接卡片：卡面只能呈现链接解析出的内容（标题/摘要/域名），
+  // 不能把原消息正文当标题——用户报「带评论语的 B 站链接，卡片把整段原文又显示了一遍」。
+  def("linkFallbackCard", async function () {
+    var text = "@好友 刚好看到相关一期节目\n【某个视频标题】http://t.cn/AXQjhys4";
+    var hit = msg(G1, 1, text, {
+      raw_text: text, own_text: text,
+      links: [{ u: "http://t.cn/AXQjhys4", l: "https://b23.tv/sUQztK1", p: "bilibili" }],
+    });
+    var miss = msg(G1, 2, "看看这个 http://t.cn/AXQfail", {
+      raw_text: "看看这个 http://t.cn/AXQfail", own_text: "看看这个 http://t.cn/AXQfail",
+      links: [{ u: "http://t.cn/AXQfail", l: "https://b23.tv/fail", p: "bilibili" }],
+    });
+    FIX.items = [hit, miss];
+    FIX.linkpreview = function (u) {
+      if (u.indexOf("fail") >= 0) return { ok: false };
+      return { ok: true, kind: "web", title: "解析出的视频标题", desc: "解析出的视频简介" };
+    };
+    await booted();
+    await wait(300);
+    function node(m) { return document.querySelector('.msg[data-mid="' + m.mid + '"]'); }
+    function card(m) { var n = node(m); return n ? n.querySelector(".m-card") : null; }
+    function tx(n, sel) { var e = n && n.querySelector(sel); return e ? (e.textContent || "") : ""; }
+    var c1 = card(hit), c2 = card(miss);
+    return {
+      hit: c1 ? {
+        badge: tx(c1, ".c-badge"), title: tx(c1, ".c-title"), desc: tx(c1, ".c-desc"),
+        host: tx(c1, ".c-url"), text: c1.textContent || "", href: c1.getAttribute("href") || "",
+        msgText: tx(node(hit), ".m-text"),
+      } : null,
+      miss: c2 ? { title: tx(c2, ".c-title"), desc: tx(c2, ".c-desc"), text: c2.textContent || "", host: tx(c2, ".c-url") } : null,
+      calls: FIX.linkpreviewCalls || 0,
+    };
+  });
+
+  // 抖音链接卡片：徽标「抖音」+ 作者 + 发布时间 + 点赞/评论/转发/收藏 + 正文（来自 /api/linkpreview），
+  // 正文里的 t.cn 也换成「抖音」品牌标签
+  def("douyinCard", async function () {
+    var text = "复制打开抖音，看看【示例作者的作品】 http://t.cn/AXlnGNps";
+    var hit = msg(G1, 1, text, {
+      raw_text: text,
+      links: [{ u: "http://t.cn/AXlnGNps", l: "https://v.douyin.com/Dbkq0FEvNWE/", p: "douyin" }],
+    });
+    FIX.items = [hit];
+    FIX.linkpreview = {
+      ok: true, kind: "douyin", title: "", desc: "标题文案 #话题", text: "标题文案 #话题",
+      author: "Flex27", author_uid: "4219198", created: 1791547859,
+      stats: { like: 202786, comment: 6472, share: 116405, collect: 35579 },
+      duration: 323334, site: "抖音", image: "", url: "https://www.iesdouyin.com/share/video/7694639401728576802/",
+    };
+    await booted();
+    await wait(400);
+    var node = document.querySelector('.msg[data-mid="' + hit.mid + '"]');
+    var c = node ? node.querySelector(".m-card") : null;
+    var tx = function (sel) { var e = c && c.querySelector(sel); return e ? (e.textContent || "") : ""; };
+    var chip = node ? node.querySelector(".lnk-chip") : null;
+    return {
+      chip: chip ? chip.textContent : "",
+      chipCls: chip ? chip.className : "",
+      chipHref: chip ? (chip.getAttribute("href") || "") : "",
+      card: !!c,
+      badge: tx(".c-badge"),
+      badgeCls: (c && c.querySelector(".c-badge")) ? c.querySelector(".c-badge").className : "",
+      byline: tx(".c-byline"), time: tx(".c-time"), title: tx(".c-title"),
+      desc: tx(".c-desc"), stats: tx(".c-stats"), url: tx(".c-url"),
+      msg: (node && node.querySelector(".m-text")) ? node.querySelector(".m-text").textContent : "",
+      linkpreviewCalls: FIX.linkpreviewCalls || 0,
+    };
+  });
+
+  // 微博卡片正文内联链接：官方网页版里博文 HTML 的 <a>（视频页 / 话题搜索）是蓝色可点链接；
+  // 后端 desc 是 clean() 后的纯文本，另给 links:[{text,url}]。这里守：链接渲染成 <a>（href/target/rel/链接色），
+  // 卡片本身不是 <a>（不能嵌套链接），其余正文仍是普通文本，视频仍能挂上。
+  def("cardInlineLink", async function () {
+    var cover = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='9'%3E%3C/svg%3E";
+    var desc = "#助推器捕获成功# Michael Baylor 发布视频：助推器捕获成功。\n\n编译自 X 推文（含视频）：Michael Baylor（@michaelbaylor） Steed的围脖的微博视频";
+    var hit = msg(G1, 1, "http://weibo.com/1649586835/Rx40glTUa", {
+      kind: "card",
+      cards: [{ url: "https://weibo.com/1649586835/Rx40glTUa", author: "Steed的围脖",
+                desc: desc, kind: "weibo", has_video: true, truncated: false }],
+    });
+    FIX.items = [hit];
+    FIX.linkpreview = {
+      ok: true, kind: "weibo", v: 2, author: "Steed的围脖", text: desc,
+      links: [
+        { text: "#助推器捕获成功#", url: "https://s.weibo.com/weibo?q=%23%E5%8A%A9%E6%8E%A8%E5%99%A8%E6%8D%95%E8%8E%B7%E6%88%90%E5%8A%9F%23" },
+        { text: "Steed的围脖的微博视频", url: "https://video.weibo.com/show?fid=1034:5378802067636229" },
+      ],
+      video: { play: "/api/video?oid=1034:5378802067636229", cover: cover, duration: 35,
+               title: "", oid: "1034:5378802067636229" },
+    };
+    FIX.bootstrap = groupsFix();
+    await booted();
+    await wait(900);
+    var node = document.querySelector('.msg[data-mid="' + hit.mid + '"]');
+    var card = node ? node.querySelector(".m-card") : null;
+    var descEl = card ? card.querySelector(".c-desc") : null;
+    var links = card ? Array.prototype.slice.call(card.querySelectorAll(".c-desc a.c-inline-link")) : [];
+    var first = links[0] || null;
+    var last = links[links.length - 1] || null;
+    return {
+      card: !!card,
+      cardTag: card ? card.tagName : "",
+      nestedA: card ? card.querySelectorAll("a a").length : -1,
+      n: links.length,
+      texts: links.map(function (a) { return a.textContent; }),
+      hrefs: links.map(function (a) { return a.getAttribute("href"); }),
+      targets: links.map(function (a) { return a.getAttribute("target"); }),
+      rels: links.map(function (a) { return a.getAttribute("rel"); }),
+      linkColor: first ? getComputedStyle(first).color : "",
+      descColor: descEl ? getComputedStyle(descEl).color : "",
+      linkDecoration: first ? getComputedStyle(first).textDecorationLine : "",
+      hasVideo: !!(card && card.querySelector(".c-video")),
+      descText: descEl ? descEl.textContent : "",
+      mention: !!(descEl && descEl.querySelector(".mention")),
+    };
+  });
+
+  // GitHub 链接：正文里 t.cn 换「GitHub」黑色标签，卡片徽标也是 GitHub（gh 样式）
+  def("githubCard", async function () {
+    var text = "看这个仓库 http://t.cn/A6ghTest";
+    var hit = msg(G1, 1, text, {
+      raw_text: text,
+      links: [{ u: "http://t.cn/A6ghTest", l: "https://github.com/jerrywang95/WeiboChatDesk", p: "github" }],
+    });
+    FIX.items = [hit];
+    FIX.linkpreview = { ok: true, kind: "web", title: "jerrywang95/WeiboChatDesk", desc: "Weibo group chat desk", image: "" };
+    await booted();
+    await wait(400);
+    var node = document.querySelector('.msg[data-mid="' + hit.mid + '"]');
+    var c = node ? node.querySelector(".m-card") : null;
+    var tx = function (sel) { var e = c && c.querySelector(sel); return e ? (e.textContent || "") : ""; };
+    var chip = node ? node.querySelector(".lnk-chip") : null;
+    var badge = c ? c.querySelector(".c-badge") : null;
+    return {
+      chip: chip ? chip.textContent : "", chipCls: chip ? chip.className : "",
+      chipHref: chip ? (chip.getAttribute("href") || "") : "",
+      card: !!c, badge: badge ? badge.textContent : "", badgeCls: badge ? badge.className : "",
+      badgeBg: badge ? getComputedStyle(badge).backgroundColor : "",
+      badgeColor: badge ? getComputedStyle(badge).color : "",
+      title: tx(".c-title"), desc: tx(".c-desc"), url: tx(".c-url"),
+    };
+  });
+
+  // 正文 + 链接卡片同在一个气泡里（与引用回复的气泡内卡片样式一致）；
+  // 一条消息多个链接 → 多张卡片按正文出现顺序依次叠放
+  def("linkBubble", async function () {
+    var text = "【某个视频】http://t.cn/AXQbili1";
+    var one = msg(G1, 1, text, {
+      raw_text: text,
+      links: [{ u: "http://t.cn/AXQbili1", l: "https://b23.tv/one", p: "bilibili" }],
+    });
+    var twoText = "看这两条：http://t.cn/AXQt1 这条好\nhttp://t.cn/AXQt2";
+    var two = msg(G1, 400, twoText, {
+      raw_text: twoText,
+      links: [
+        { u: "http://t.cn/AXQt2", l: "https://weibo.com/1401527553/aaa", p: "weibo" },
+        { u: "http://t.cn/AXQt1", l: "https://weibo.com/1401527553/bbb", p: "weibo" },
+      ],
+    });
+    var pure = msg(G1, 800, "http://t.cn/AXQpure1", {
+      raw_text: "http://t.cn/AXQpure1",
+      links: [{ u: "http://t.cn/AXQpure1", l: "https://b23.tv/pure", p: "bilibili" }],
+    });
+    FIX.items = [one, two, pure];
+    FIX.linkpreview = function (u) {
+      if (u.indexOf("b23.tv/one") >= 0) return { ok: true, kind: "web", title: "视频标题", desc: "视频简介", site: "哔哩哔哩" };
+      if (u.indexOf("b23.tv/pure") >= 0) return { ok: true, kind: "web", title: "纯链接标题", desc: "纯链接简介", site: "哔哩哔哩" };
+      if (u.indexOf("/aaa") >= 0) return { ok: true, kind: "weibo", title: "", text: "第一条链接的博文", author: "甲", created: "Tue Dec 22 10:00:00 +0800 2026" };
+      return { ok: true, kind: "weibo", title: "", text: "第二条链接的博文", author: "乙", created: "Tue Dec 22 09:00:00 +0800 2026" };
+    };
+    await booted();
+    await wait(500);
+    function node(m) { return document.querySelector('.msg[data-mid="' + m.mid + '"]'); }
+    function info(m) {
+      var n = node(m);
+      var bub = n.querySelector(".m-bubble");
+      var cards = n.querySelectorAll(".m-card");
+      return {
+        hasBubble: !!bub,
+        bubbleHasCardCls: !!(bub && bub.classList.contains("has-card")),
+        textInBubble: !!(bub && bub.querySelector(":scope > .m-text")),
+        cardsInBubble: bub ? bub.querySelectorAll(":scope > .m-card").length : 0,
+        cardsTotal: cards.length,
+        titles: Array.prototype.map.call(cards, function (c) { return (c.querySelector(".c-title") || {}).textContent || ""; }),
+        descs: Array.prototype.map.call(cards, function (c) { return (c.querySelector(".c-desc") || {}).textContent || ""; }),
+        textTop: n.querySelector(".m-text") ? Math.round(n.querySelector(".m-text").getBoundingClientRect().top) : 0,
+        cardTop: cards[0] ? Math.round(cards[0].getBoundingClientRect().top) : 0,
+        card2Top: cards[1] ? Math.round(cards[1].getBoundingClientRect().top) : 0,
+        cardBottom: cards.length ? Math.round(cards[cards.length - 1].getBoundingClientRect().bottom) : 0,
+        bubbleTop: bub ? Math.round(bub.getBoundingClientRect().top) : 0,
+        bubbleBottom: bub ? Math.round(bub.getBoundingClientRect().bottom) : 0,
+        cardBg: cards[0] ? getComputedStyle(cards[0]).backgroundColor : "",
+        cardBorderTop: cards[0] ? getComputedStyle(cards[0]).borderTopWidth : "",
+        card2BorderTop: cards[1] ? getComputedStyle(cards[1]).borderTopWidth : "",
+        bubbleBg: bub ? getComputedStyle(bub).backgroundColor : "",
+        msgText: (n.querySelector(".m-text") || {}).textContent || "",
+      };
+    }
+    return { one: info(one), two: info(two), pure: info(pure) };
+  });
+
+  // 多链接展示（msgLinkList）：正文里有几个链接就显示几张卡片（不去重），顺序按正文里出现的先后。
+  // 另测正文品牌标签（linkKey + LINK_PLAT）各自跳自己的链接，不能因为同一路径不同 v= 而串台。
+  def("linkOrder", async function () {
+    function t(u, l, p) { return { u: u, l: l, p: p }; }
+    var text = "①http://t.cn/AXQd1 ②http://t.cn/AXQd2 ③http://t.cn/AXQd3 ④http://t.cn/AXQd4 ⑤http://t.cn/AXQd5 " +
+               "⑥http://t.cn/AXQd6 ⑦http://t.cn/AXQd7 ⑧http://t.cn/AXQd8 ⑨http://t.cn/AXQd9";
+    var urls = {
+      d1: "https://www.youtube.com/watch?v=AbCdEfGhIjK&feature=share",
+      d2: "https://www.youtube.com/watch?v=abcdefghijk",
+      d3: "https://www.youtube.com/watch?v=AbCdEfGhIjK&si=SHARE_TOKEN_9",
+      d4: "https://mp.weixin.qq.com/s?__biz=MzA1&mid=1001&idx=1&sn=aaa111&chksm=xx1&scene=21#wechat_redirect",
+      d5: "https://mp.weixin.qq.com/s?__biz=MzA1&mid=1002&idx=1&sn=bbb222",
+      d6: "https://mp.weixin.qq.com/s?mid=1001&__biz=MzA1&sn=aaa111&idx=1&click_id=26&poc_token=TOK",
+      d7: "https://www.bilibili.com/video/BV1xfUfzmENR/?share_source=copy_web&vd_source=aaa&mid=123",
+      d8: "https://www.bilibili.com/video/BV1xfUfzmENR?spm_id_from=333.337&vd_source=bbb&mid=456",
+      d9: "https://www.bilibili.com/video/BV1XFUFZMENR",
+    };
+    var all = msg(G1, 1, text, {
+      raw_text: text,
+      links: [
+        t("http://t.cn/AXQd9", urls.d9, "bilibili"),
+        t("http://t.cn/AXQd6", urls.d6, "wechat"),
+        t("http://t.cn/AXQd3", urls.d3, "youtube"),
+        t("http://t.cn/AXQd8", urls.d8, "bilibili"),
+        t("http://t.cn/AXQd1", urls.d1, "youtube"),
+        t("http://t.cn/AXQd5", urls.d5, "wechat"),
+        t("http://t.cn/AXQd2", urls.d2, "youtube"),
+        t("http://t.cn/AXQd7", urls.d7, "bilibili"),
+        t("http://t.cn/AXQd4", urls.d4, "wechat"),
+      ],
+    });
+    // 正文里直接贴两条仅大小写不同的 YouTube 链接：品牌标签要各自跳自己的视频（不能都跳到后记住的那条）
+    var chipText = "A https://www.youtube.com/watch?v=AbCdEfGhIjK B https://www.youtube.com/watch?v=abcdefghijk";
+    var chips = msg(G1, 400, chipText, {
+      raw_text: chipText,
+      links: [
+        t("https://www.youtube.com/watch?v=AbCdEfGhIjK", "https://www.youtube.com/watch?v=AbCdEfGhIjK", "youtube"),
+        t("https://www.youtube.com/watch?v=abcdefghijk", "https://www.youtube.com/watch?v=abcdefghijk", "youtube"),
+      ],
+    });
+    FIX.items = [all, chips];
+    FIX.linkpreview = function (u) {
+      var title = "OTHER";
+      if (/[?&]v=AbCdEfGhIjK/.test(u)) title = "YT-A";
+      else if (/[?&]v=abcdefghijk/.test(u)) title = "YT-B";
+      else if (/[?&]mid=1001/.test(u)) title = "WX-A";
+      else if (/[?&]mid=1002/.test(u)) title = "WX-B";
+      else if (u.indexOf("BV1xfUfzmENR") >= 0) title = "BILI-A";
+      else if (u.indexOf("BV1XFUFZMENR") >= 0) title = "BILI-CASE";
+      return { ok: true, kind: "web", title: title, desc: "", site: "测试" };
+    };
+    await booted();
+    await wait(500);
+    var n = document.querySelector('.msg[data-mid="' + all.mid + '"]');
+    var cards = n ? Array.prototype.slice.call(n.querySelectorAll(".m-card")) : [];
+    var cn = document.querySelector('.msg[data-mid="' + chips.mid + '"]');
+    var chipEls = cn ? Array.prototype.slice.call(cn.querySelectorAll(".m-text .lnk-chip")) : [];
+    return {
+      cardCount: cards.length,
+      titles: cards.map(function (c) { return (c.querySelector(".c-title") || {}).textContent || ""; }),
+      hrefs: cards.map(function (c) { return c.getAttribute("href") || ""; }),
+      chipCount: chipEls.length,
+      chipHrefs: chipEls.map(function (a) { return a.getAttribute("href") || ""; }),
+      chipTexts: chipEls.map(function (a) { return a.textContent || ""; }),
+    };
+  });
+
+  // 非微博来源的卡片正文（公众号「来源：抖音@xxx」）不能把 @账号做成跳微博主页的链接；
+  // 微博卡片里的 @用户名 仍然可点（打开微博主页）
+  def("wechatDescMention", async function () {
+    var wxu = "https://mp.weixin.qq.com/s/demo";
+    var wx = msg(G1, 1, "http://t.cn/AXQwx1", {
+      kind: "card", media_type: 11, raw_text: "http://t.cn/AXQwx1",
+      cards: [{ url: wxu, title: "", desc: "", pic: "", kind: "web", platform: "wechat" }],
+    });
+    var wbu = "https://weibo.com/1649586835/Rx40glTUa";
+    var wb = msg(G1, 400, "http://weibo.com/1649586835/Rx40glTUa", {
+      kind: "card", media_type: 14,
+      cards: [{ url: wbu, author: "Steed的围脖", desc: "编译自 X 推文：Michael Baylor（@michaelbaylor）", kind: "weibo", author_uid: "1649586835", author_url: "https://weibo.com/u/1649586835" }],
+    });
+    FIX.items = [wx, wb];
+    FIX.linkpreview = function (u) {
+      if (u.indexOf("weixin") >= 0) {
+        return {
+          ok: true, kind: "wechat", title: "最好别拿厕纸擦嘴巴", desc: "也别给对象擦",
+          text: "咦，那位常偷公司厕纸回家的同事怎么不说话\n来源：抖音@脆皮阿秀✨ 记录美好生活\n看完标题…",
+          site: "微信公众号", account: "深圳卫健委", image: "", created: "", url: wxu,
+        };
+      }
+      return {
+        ok: true, kind: "weibo", v: 2, author: "Steed的围脖", author_uid: "1649586835",
+        author_url: "https://weibo.com/u/1649586835",
+        text: "编译自 X 推文：Michael Baylor（@michaelbaylor）", links: [], video: null, created: "",
+      };
+    };
+    await booted();
+    await wait(400);
+    function pick(m) {
+      var n = document.querySelector('.msg[data-mid="' + m.mid + '"]');
+      var c = n ? n.querySelector(".m-card") : null;
+      var d = c ? c.querySelector(".c-desc") : null;
+      var by = c ? c.querySelector(".c-byline") : null;
+      return {
+        card: !!c,
+        descText: d ? d.textContent : "",
+        mentionCount: d ? d.querySelectorAll(".mention").length : -1,
+        userAttrCount: c ? c.querySelectorAll("[data-user], [data-profile-url]").length : -1,
+        byline: by ? by.textContent : "",
+        bylineIsLink: !!(by && (by.classList.contains("c-user-link") || by.dataset.profileUrl)),
+      };
+    }
+    return { wechat: pick(wx), weibo: pick(wb) };
+  });
+
+  // B 站视频卡片：结构化数据（UP 主 / 发布时间 / 播放·弹幕·点赞·投币·收藏·转发 / 封面 + 时长）
+  def("bilibiliCard", async function () {
+    var cover = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='9'%3E%3C/svg%3E";
+    var text = "【接入Skydive后，真正的豆包手机出现了-哔哩哔哩】 http://t.cn/AXQbili1";
+    var hit = msg(G1, 1, text, {
+      raw_text: text,
+      links: [{ u: "http://t.cn/AXQbili1", l: "https://b23.tv/6huF8AJ", p: "bilibili" }],
+    });
+    FIX.items = [hit];
+    FIX.linkpreview = {
+      ok: true, kind: "bilibili", platform: "bilibili", bvid: "BV1xfUfzmENR",
+      title: "接入Skydive后，真正的豆包手机出现了", desc: "", text: "",
+      author: "小鹤的播客仓库", author_uid: "1495235077", created: 1797840323,
+      duration: 59, stats: { view: 65526, danmaku: 33, like: 2633, coin: 205, favorite: 1903, share: 1986, reply: 373 },
+      site: "哔哩哔哩", image: cover,
+      url: "https://www.bilibili.com/video/BV1xfUfzmENR",
+    };
+    await booted();
+    await wait(500);
+    var n = document.querySelector('.msg[data-mid="' + hit.mid + '"]');
+    var c = n ? n.querySelector(".m-card") : null;
+    var tx = function (sel) { var e = c && c.querySelector(sel); return e ? (e.textContent || "") : ""; };
+    return {
+      card: !!c,
+      bilicard: !!(c && c.classList.contains("bilicard")),
+      badge: tx(".c-badge"),
+      badgeCls: c && c.querySelector(".c-badge") ? c.querySelector(".c-badge").className : "",
+      byline: tx(".c-byline"),
+      bylineLink: !!(c && c.querySelector(".c-byline.c-user-link")),
+      time: tx(".c-time"),
+      title: tx(".c-title"),
+      desc: tx(".c-desc"),
+      stats: c ? Array.prototype.map.call(c.querySelectorAll(".bili-stats .bs-item"), function (x) { return x.textContent.trim(); }) : [],
+      statsIcons: c ? c.querySelectorAll(".bili-stats .bs-item svg").length : 0,
+      statsTitles: c ? Array.prototype.map.call(c.querySelectorAll(".bili-stats .bs-item"), function (x) { return x.getAttribute("title") || ""; }) : [],
+      cover: !!(c && c.querySelector(".c-bili-cover img.c-pic")),
+      dur: tx(".c-bili-dur"),
+      urlText: tx(".c-url"),
+      href: c ? (c.getAttribute("href") || "") : "",
+      inBubble: !!(n && n.querySelector(".m-bubble > .m-card")),
+      bubbleText: !!(n && n.querySelector(".m-bubble > .m-text")),
+      geom: (function () {
+        var bub = n ? n.querySelector(".m-bubble") : null;
+        var top = c ? c.querySelector(".c-top") : null;
+        var by = c ? c.querySelector(".c-byline") : null;
+        var main = c ? c.querySelector(".c-main") : null;
+        var st = c ? c.querySelector(".bili-stats") : null;
+        return {
+          bubCls: bub ? bub.className : "",
+          bubW: bub ? getComputedStyle(bub).width : "",
+          bubbleW: bub ? Math.round(bub.getBoundingClientRect().width) : 0,
+          cardW: c ? Math.round(c.getBoundingClientRect().width) : 0,
+          mainW: main ? Math.round(main.getBoundingClientRect().width) : 0,
+          topW: top ? Math.round(top.getBoundingClientRect().width) : 0,
+          byW: by ? Math.round(by.getBoundingClientRect().width) : 0,
+          bySW: by ? by.scrollWidth : 0,
+          statsH: st ? Math.round(st.getBoundingClientRect().height) : 0,
+        };
+      })(),
+    };
+  });
+
+  // 悬停头像人物档案卡：默认关闭；开关在 设置 → AI 与人物 → 人物档案；打开后悬停才显示
+  def("pfHoverToggle", async function () {
+    FIX.items = [msg(G1, 1, "你好")];
+    await booted();
+    await wait(200);
+    var av = document.querySelector(".run-av .m-avatar") || document.querySelector(".run-av [data-uid]");
+    var card = document.getElementById("pf-card");
+    var out = { hasAvatar: !!av, cardDefaultHidden: card.classList.contains("hidden") };
+    function hover() {
+      av.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false, clientX: 100, clientY: 100 }));
+      av.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 110, clientY: 110 }));
+    }
+    function openAiTab() {
+      document.getElementById("btn-open-settings").click();
+    }
+    if (!av) return out;
+    hover();
+    await wait(260);
+    out.hoverDefaultShows = !card.classList.contains("hidden");
+    openAiTab();
+    await wait(150);
+    var tab = document.querySelector('#st-nav [data-st-tab="ai"]');
+    if (tab) tab.click();
+    await wait(100);
+    var chk = document.getElementById("st-pf-hover");
+    out.hasSwitch = !!chk;
+    out.switchCheckedDefault = !!(chk && chk.checked);
+    if (chk) chk.click();
+    await wait(150);
+    out.stored = localStorage.getItem("wcd.pfhover");
+    var close = document.getElementById("st-close");
+    if (close) close.click();
+    await wait(120);
+    hover();
+    await wait(260);
+    out.hoverAfterOn = !card.classList.contains("hidden");
+    openAiTab();
+    await wait(150);
+    var tab2 = document.querySelector('#st-nav [data-st-tab="ai"]');
+    if (tab2) tab2.click();
+    await wait(100);
+    var chk2 = document.getElementById("st-pf-hover");
+    if (chk2) chk2.click();
+    await wait(150);
+    out.afterOffHidden = card.classList.contains("hidden");
+    out.storedOff = localStorage.getItem("wcd.pfhover");
+    if (close) close.click();
+    return out;
+  });
+
+  def("rawView", async function () {
+    var sys = msg(G1, 1, "官方模板：群友 加入了群", { kind: "system", sender_id: 5394206608, sender_name: "粉丝群",
+      raw_text: "{{nick.DATA}} 加入了群", system_text: "官方模板：群友 加入了群",
+      raw_json: JSON.stringify({ info: { content: "{{nick.DATA}} 加入了群" }, mid: "m-sys" }) });
+    var card = msg(G1, 2, "http://t.cn/A6raw", {
+      kind: "card", media_type: 13, raw_text: "分享微博：http://t.cn/A6raw 标题",
+      raw_json: JSON.stringify({ info: { content: "分享微博：http://t.cn/A6raw 标题" }, extra: 42 }),
+      cards: [{ url: "https://weibo.com/123/Rno8vauWh", title: "作者", desc: "卡片正文描述", kind: "weibo", author: "作者" }],
+    });
+    FIX.items = [sys, card];
+    await booted();
+    await wait(120);
+    var cardNode = document.querySelector('.msg[data-mid="' + card.mid + '"]');
+    var sysNode = document.querySelector('.msg-system[data-mid="' + sys.mid + '"]');
+    var out = { cardBtn: !!cardNode.querySelector(".m-raw-btn"), sysBtn: !!sysNode.querySelector(".sys-raw-btn") };
+    cardNode.querySelector(".m-raw-btn").click();
+    await wait(160);
+    var dlg = document.getElementById("raw-dialog");
+    out.cardOpen = dlg.open;
+    out.cardTitle = document.getElementById("raw-title").textContent;
+    out.cardSub = document.getElementById("raw-sub").textContent;
+    out.cardText = document.getElementById("raw-body").textContent;
+    document.getElementById("raw-tab-json").click();
+    await wait(160);
+    out.cardJson = document.getElementById("raw-body").textContent;
+    out.jsonNote = document.getElementById("raw-note").textContent;
+    document.getElementById("raw-done").click();
+    await wait(80);
+    out.cardClosed = !dlg.open;
+    sysNode.querySelector(".sys-raw-btn").click();
+    await wait(160);
+    out.sysText = document.getElementById("raw-body").textContent;
+    out.sysOpen = dlg.open;
+    document.getElementById("raw-close").click();
+    await wait(60);
+    return out;
+  });
+
+  def("blacklistTiers", async function () {
+    var B = [];
+    for (var i = 1; i <= 3; i++) B.push(msg(G1, i, "黑名单消息" + i, { sender_id: 77, sender_name: "黑名单人" }));
+    var N = msg(G1, 4, "普通人消息", { sender_id: 11, sender_name: "甲" });
+    FIX.items = B.concat([N]);
+    await booted();
+    await wait(150);
+    function bn() { return document.querySelector('.msg[data-mid="' + B[0].mid + '"]'); }
+    function out(snap) { return snap; }
+    var outd = {};
+    outd.defaultMode = bn() ? bn().dataset.blk : "";
+    outd.defaultCls = bn() ? bn().className : "";
+    outd.defaultCover = !!(bn() && bn().querySelector(".prc-cover"));
+    outd.defaultHint = (bn() && bn().querySelector(".prc-hint") || {}).textContent || "";
+    outd.otherHasBlk = document.querySelector('.msg[data-mid="' + N.mid + '"]').classList.contains("prc-compact");
+    document.getElementById("btn-present").click();
+    await wait(80);
+    function pickBlk(v) {
+      document.querySelector('#pr-blk-body .pr-track[data-blk-mode] [data-pr-val="' + v + '"]').click();
+    }
+    pickBlk("raw"); await wait(140);
+    outd.raw = { pcat: bn().dataset.pcat, rawOnly: bn().classList.contains("prc-raw-only"), text: (bn().querySelector(".m-text") || {}).textContent || "" };
+    pickBlk("capsule"); await wait(140);
+    outd.capsule = { cls: bn().className, pill: (bn().querySelector(".prc-pillbtn") || {}).textContent || "" };
+    pickBlk("fold"); await wait(140);
+    outd.fold = {
+      summaries: Array.prototype.map.call(document.querySelectorAll(".compact-summary"), function (n) { return n.textContent || ""; }),
+      hidden: bn().classList.contains("prc-collapsed"),
+    };
+    pickBlk("hide"); await wait(160);
+    outd.hide = { exists: !!bn(), anyMsg: document.querySelectorAll('.msg[data-mid="' + B[0].mid + '"]').length };
+    // 切回精简后，点一下可展开原文
+    pickBlk("compact"); await wait(150);
+    var cov = bn() && bn().querySelector(".prc-cover");
+    if (cov) cov.click();
+    await wait(120);
+    outd.compactOpen = !!(bn() && bn().classList.contains("prc-open"));
+    return outd;
   });
 
   // ── 运行 ─────────────────────────────────────────────────

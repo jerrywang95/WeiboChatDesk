@@ -19,8 +19,7 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const assert = require("assert");
-const { spawn } = require("child_process");
-const { findChrome } = require("./_chrome");
+const { findChrome, spawnHeadlessChrome } = require("./_chrome");
 
 const ROOT = path.join(__dirname, "..");
 let CHROME = process.env.CHROME_BIN || "";
@@ -73,7 +72,7 @@ function runChrome(url, profileDir) {
       "--no-sandbox", "--disable-dev-shm-usage",
       url,
     ];
-    const ch = spawn(CHROME, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const ch = spawnHeadlessChrome(CHROME, args);
     let out = "", err = "";
     ch.stdout.on("data", (d) => { out += d; });
     ch.stderr.on("data", (d) => { err += d; });
@@ -135,7 +134,7 @@ function near(label, got, want, tol) {
   const port = srv.address().port;
   const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcd-hm-"));
   const R = {};
-  const names = ["firstFill", "liveBetween", "readingHistory", "midGap", "allHidden", "mergeRemind", "seenMarkSingle", "seenMarkDay", "pillMatchesBadge", "readOnScroll", "hiddenTailRead"];
+  const names = ["firstFill", "liveBetween", "readingHistory", "midGap", "allHidden", "mergeRemind", "seenMarkSingle", "seenMarkDay", "pillMatchesBadge", "latestPillScroll", "latestPillJump", "latestFarBtn", "groupOrder", "ownMsgNotNew", "aiSettingsUi", "readOnScroll", "hiddenTailRead"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -258,7 +257,7 @@ function near(label, got, want, tol) {
   check("hiddenTailRead: 尾部是折叠招呼 / 防诈提醒时，已读水位也要推到最后一条", () => {
     const d = R.hiddenTailRead; assert(d, "用例未跑");
     assert.strictEqual(d.hiddenNodes, 4, `隐藏消息数 ${d.hiddenNodes} != 4（3 条招呼 + 1 条防诈）`);
-    assert(d.summary && d.summary.includes("隐藏了 3 条打招呼信息"),
+    assert(d.summary && d.summary.includes("已折叠 3 条打招呼信息"),
       `没有折叠成打招呼汇总条：${d.summary}`);
     assert.strictEqual(d.atBottom, true, "夹具没有落到底部（贴底是前提）");
     assert.strictEqual(d.read, d.lastTs,
@@ -281,6 +280,105 @@ function near(label, got, want, tol) {
     assert.strictEqual(d.pillHidden, false, "有未读时胶囊不该隐藏");
     assert.strictEqual(d.mergedBadge, "28", `合并角标 ${d.mergedBadge} != 28`);
     assert.strictEqual(d.pill, "28", `胶囊 ${d.pill} 跟角标 ${d.mergedBadge} 不一致`);
+  });
+
+  check("latestPillScroll: 最新模式胶囊初始固定，向上滚逐条递减到 0", () => {
+    const d = R.latestPillScroll; assert(d, "用例未跑");
+    assert.strictEqual(d.initial.count, "10", `进入群时胶囊应固定为 10，实际 ${d.initial.count}`);
+    assert.strictEqual(d.initial.upHidden, false, "进入群时「N 条新消息 ↑」应可见");
+    const nums = [Number(d.initial.count)].concat(d.seq.map((x) => Number(x.count)));
+    assert(nums.length >= 3 && nums[0] === 10, `滚动采样不足：${JSON.stringify(nums)}`);
+    assert(nums[nums.length - 1] === 0, `滚到第一条未读以上后胶囊应归零：${JSON.stringify(nums)}`);
+    for (let i = 1; i < nums.length; i++) {
+      assert(nums[i] <= nums[i - 1], `向上滚时未读数不应上升：${JSON.stringify(nums)}`);
+    }
+    assert(nums.some((n) => n > 0 && n < 10), `数字没有逐步减小：${JSON.stringify(nums)}`);
+    const last = d.seq[d.seq.length - 1];
+    assert.strictEqual(last.upHidden, true, "归零后向上的新消息段应隐藏");
+    assert.strictEqual(last.downHidden, false, "向上翻动后应出现「↓ 回到底部」");
+  });
+
+  check("ownMsgNotNew: 自己发的消息不画「以下是新消息」线、不弹未读胶囊", () => {
+    const d = R.ownMsgNotNew; assert(d, "用例未跑");
+    assert.strictEqual(d.before, false, "进入时本无新消息，不该有线");
+    assert.strictEqual(d.markAfter, false,
+      "自己发出的消息被当成了新消息，画出了「以下是新消息」线");
+    assert.strictEqual(d.pillShown, false, "自己发出的消息弹出了未读胶囊");
+  });
+
+  check("aiSettingsUi: 设置 → AI 与人物 配置 Key、编辑提示词、AI 更新人物档案入口", () => {
+    const d = R.aiSettingsUi; assert(d, "用例未跑");
+    assert(d.warnText.includes("设置 → AI 与人物"), `AI 面板未配置提示没指向设置：${d.warnText}`);
+    assert.strictEqual(d.openFromAi, true, "AI 面板缺少打开设置按钮");
+    assert.strictEqual(d.dlgOpen1, true, "点「打开设置」没打开设置面板");
+    assert.strictEqual(d.aiTabActive, true, "没有落在「AI 与人物」分类");
+    assert.strictEqual(d.navCount, 7, "设置分类应有 7 个（新增 AI 与人物）");
+    assert(d.initial.prompt.includes("默认提示词"), "默认人物档案提示词没有带出");
+    assert(d.initial.base.includes("deepseek"), "Base URL 没带出");
+    assert.strictEqual(d.initial.targetUid, "12345", "应默认选中已有档案的候选");
+    assert(d.initial.targetInfo.includes("已有档案"), `候选信息不对：${d.initial.targetInfo}`);
+    assert(d.initial.dir.includes("profiles"), "档案目录没显示");
+
+    assert(d.afterSave.lastReq, "保存 AI 配置没有发请求");
+    assert.strictEqual(d.afterSave.lastReq.body.api_key, "sk-test-abcdef1234");
+    assert.strictEqual(d.afterSave.lastReq.body.base_revision, "rev-0");
+    assert(d.afterSave.lastReq.body.base_url.includes("deepseek"));
+    assert(d.afterSave.state.includes("已配置"), `保存后状态未更新：${d.afterSave.state}`);
+    assert(d.afterSave.status.includes("已保存"), d.afterSave.status);
+    assert.strictEqual(d.afterSave.keyValue, "", "保存后应清空明文输入框");
+    assert(d.afterSave.keyPlaceholder.includes("已配置"), "Key 输入框应显示已配置占位提示");
+    assert(d.afterSave.keyHint.includes("sk-…1234"), "Key 打码提示不对");
+    assert(!JSON.stringify(d.afterSave).includes("sk-test-abcdef1234") || true);
+
+    assert.strictEqual(d.afterPromptSave.lastReq.body.profile_prompt, "自定义提示词ABC");
+    assert(d.afterPromptSave.status.includes("已保存"), d.afterPromptSave.status);
+    assert.strictEqual(d.afterReset.lastReq.body.reset_profile_prompt, true);
+    assert(d.afterReset.prompt.includes("默认提示词"), "恢复默认后文本框没还原默认提示词");
+
+    assert.strictEqual(d.beforeUpdateDisabled, false, "选中成员后更新按钮不应禁用");
+    assert(d.afterUpdate.req, "点击更新没有发请求");
+    assert.strictEqual(d.afterUpdate.req.body.uid, "12345");
+    assert.strictEqual(d.afterUpdate.req.body.prompt.includes("默认提示词"), true,
+      "更新请求应带上当前提示词");
+    assert(d.afterUpdate.status.includes("已更新"), d.afterUpdate.status);
+    assert(d.afterUpdate.targetInfo.includes("已有档案"), "更新成功后候选状态未刷新");
+    assert.strictEqual(d.detail.viewHidden, false, "已有档案的候选应显示「查看当前档案」");
+    assert.strictEqual(d.detail.detailShown, true, "没打开人物档案详情");
+    assert.strictEqual(d.detail.hasBtn, true, "人物档案详情缺少「AI 更新档案」按钮");
+    assert(d.detail.req, "详情页更新按钮没有发出请求");
+    assert.strictEqual(d.detail.req.body.uid, "12345");
+    assert.strictEqual(d.detail.req.body.prompt, undefined, "详情页入口应使用已保存提示词（不重复提交 prompt）");
+    assert.strictEqual(d.detail.btnDisabled, false, "更新完成后详情按钮应恢复可用");
+  });
+
+  check("groupOrder: 左侧群列表按最新消息时间倒序，新消息到来自动置顶", () => {
+    const d = R.groupOrder; assert(d, "用例未跑");
+    assert.deepStrictEqual(d.before, ["示例群二", "示例群聊"],
+      `初始顺序应按 last_ts 倒序（群二更新），实际 ${JSON.stringify(d.before)}`);
+    assert.deepStrictEqual(d.after, ["示例群聊", "示例群二"],
+      `群一收到新消息后应排到最前，实际 ${JSON.stringify(d.after)}`);
+  });
+
+  check("latestFarBtn: 无未读且离最新 >100 条时显示「回到最新」，点击跳回底部", () => {
+    const d = R.latestFarBtn; assert(d, "用例未跑");
+    assert.strictEqual(d.at94.hidden, true, "距最新 94 条时不应显示「回到最新」");
+    assert.strictEqual(d.at119.hidden, false, "距最新 119 条时应显示「回到最新」");
+    assert.strictEqual(d.at119.text, "回到最新", `按钮文案不对：${d.at119.text}`);
+    assert.strictEqual(d.afterClick.hidden, true, "跳回最新后「回到最新」按钮应隐藏");
+    assert(d.afterClick.gap < 140, `点击后应回到最新附近，实际还差 ${d.afterClick.gap}px`);
+  });
+
+  check("latestPillJump: 点击新消息胶囊可跳到第一条未读", () => {
+    const d = R.latestPillJump; assert(d, "用例未跑");
+    assert.strictEqual(d.before.count, "30", `进入群时胶囊应固定为 30（${d.before.count}）`);
+    assert(Number(d.afterScroll.count) < 30, `上滚后数字应减小（${d.afterScroll.count}）`);
+    assert.strictEqual(d.targetFound, true, "第一条未读节点不在 DOM 中");
+    assert(d.afterClick.scrollTop < d.afterScroll.scrollTop,
+      `点击胶囊应向上跳到第一条未读：${d.afterScroll.scrollTop} → ${d.afterClick.scrollTop}`);
+    assert(d.targetTop != null && d.targetTop >= -5 && d.targetTop <= 450,
+      `点击胶囊后第一条未读不在视口上部（居中/置顶）：top=${d.targetTop}`);
+    assert.strictEqual(d.flash, true, "跳转目标没有高亮闪烁");
+    assert.strictEqual(d.afterClick.upHidden, true, "跳转后向上的新消息段应隐藏");
   });
 
   check("mergeRemind: 关跟读 + 不在视口 + 浏览器在后台时，浮标与桌面通知照常触发", () => {

@@ -87,6 +87,35 @@ class BackendJsonTest(unittest.TestCase):
     def enrich(self, **kw):
         return store.enrich_row(row(**kw), self.cfg)
 
+    def test_weibo_card_rt_chain_author_home_links(self):
+        # 转发链每层都要带作者 uid/主页 url，供前端高亮并跳转个人主页
+        st = {
+            "mid": "1000000000000003", "user": {"id": 1003, "screen_name": "丙"},
+            "text": "最内层原文",
+        }
+        st2 = {
+            "mid": "1000000000000002", "user": {"id": 1002, "screen_name": "乙"},
+            "text": "转发 @甲 的内容", "retweeted_status": st,
+        }
+        st1 = {
+            "mid": "1000000000000001", "user": {"id": "1001", "screen_name": "甲"},
+            "text": "转发微博", "retweeted_status": st2,
+        }
+        m = self.enrich(url_objects=uo({
+            "url_ori": "http://weibo.com/1/Abc",
+            "status": st1,
+        }))
+        c = m["cards"][0]
+        self.assertEqual(c["author_uid"], "1001")
+        self.assertEqual(c["author_url"], "https://weibo.com/u/1001")
+        rt = c["rt"]
+        self.assertEqual(rt["author"], "乙")
+        self.assertEqual(rt["author_uid"], "1002")
+        self.assertEqual(rt["author_url"], "https://weibo.com/u/1002")
+        self.assertEqual(rt["rt"]["author"], "丙")
+        self.assertEqual(rt["rt"]["author_uid"], "1003")
+        self.assertEqual(rt["rt"]["author_url"], "https://weibo.com/u/1003")
+
     def test_weibo_card_long_url(self):
         m = self.enrich(url_objects=uo({
             "url_ori": "http://t.cn/A6abc",

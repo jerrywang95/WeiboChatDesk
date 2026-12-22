@@ -82,4 +82,15 @@ function findChrome() {
     "   3) 安装 Chrome/Edge 并确保其在标准安装目录或 PATH 中");
 }
 
-module.exports = { findChrome };
+// findChrome 也可能返回桌面版 Edge / Chrome，所有测试都必须显式无头启动。
+function spawnHeadlessChrome(executable, args) {
+  if (!args.some(arg => arg.startsWith("--user-data-dir=") && arg.length > 16)) {
+    throw new Error("浏览器回归测试必须指定独立的用户数据目录");
+  }
+  return require("child_process").spawn(executable, ["--headless", ...args], {
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+module.exports = { findChrome, spawnHeadlessChrome };

@@ -1470,6 +1470,10 @@ function makeMergeCtx() {
     sc: { scrollTop: 0, scrollHeight: 1000, getBoundingClientRect: () => ({ top: 0, bottom: 600 }) },
     blkDropped: () => false,
     window: {},
+    // 已读空隙 .seen-gap 的同步/序列（这些用例不测它；真实几何由 merge_layout.browser 覆盖）
+    seenRead: null,
+    mgSyncSeenGaps: () => 0,
+    mgSeenGapSeq: () => [],
     placed: [], settleMs: [], renderCalls: 0, lateMids: [], mgRelocN: 0,
     el: (tag, cls, html) => { const e = new FakeEl(tag, cls); if (html != null) e._text = String(html); return e; },
     renderMsg: (m, first) => {
@@ -1600,6 +1604,22 @@ test("appendMergeCols：同批迟到+新消息全部并入 S.mgSeq，各 mid 恰
   const placed = c.placed[c.placed.length - 1];
   assert.deepStrictEqual([...placed.filter((s) => !s.isSep).map((s) => String(s.m.mid)).sort()],
                          ["a0", "a1", "a2", "a3"], "本轮布局必须拿到全部 4 条");
+});
+
+test("appendMergeCols：底部查看时迟到历史批次继续贴底，不会被锚点带到别处", () => {
+  const c = makeMergeCtx();
+  const T = new Date(2026, 10, 27, 12, 0, 0).getTime();
+  const a1 = mmsg(111, T, "b1"), a2 = mmsg(111, T + 1000, "b2"), a0 = mmsg(111, T - 500, "b0");
+  seedMerge(c, [a1, a2]);
+  c.S.follow = false;                  // 默认不自动跟读
+  c.S.userAwayBottom = false;
+  c.nearBottom = () => true;           // 用户/首屏就在底部
+  c.sc.scrollTop = 100; c.sc.scrollHeight = 1400;
+  c.S.items = [a0, a1, a2];
+  const ret = c.appendMergeCols([a0]);
+  assert.strictEqual(ret, true, "迟到历史批次应走迟到分支");
+  assert.strictEqual(c.sc.scrollTop, c.sc.scrollHeight,
+                     "在底部时补入更早历史必须继续贴底，不能按视口顶部锚点把另一栏顶走");
 });
 
 test("appendMergeCols：迟到+新消息跨天补日期分隔，折叠汇总条只进序列一次", () => {
@@ -1765,22 +1785,25 @@ test("posLanding：三种切群落点（默认回上次位置）", () => {
 
 test("unreadSnapshot：按已读水位算未读，角标更大时以角标为准", () => {
   const ctx = vm.createContext({
-    S: { current: 1, read: { 1: 100 } },
+    S: { current: 1, read: { 1: 100 }, send: { own_uid: 7 } },
     groupById: (gid) => ({ unread: gid === 1 ? 5 : 0 }),
   });
+  vm.runInContext(extract("isOwnMsg"), ctx);
   vm.runInContext(extract("unreadSnapshot"), ctx);
   const snap = ctx.unreadSnapshot([
     { mid: "a", gid: 1, ts: 90 },
     { mid: "b", gid: 1, ts: 110 },
+    { mid: "own", gid: 1, ts: 130, sender_id: 7 },
     { mid: "c", gid: 1, ts: 120 },
   ], [1]);
-  assert.strictEqual(snap.items.length, 2);
+  assert.strictEqual(snap.items.length, 2, "自己发的消息不算未读");
   assert.strictEqual(snap.first.mid, "b");
   assert.strictEqual(snap.n, 5, "角标 5 > 窗口内 2，取大值");
 });
 
 test("unreadSince：胶囊只收晚于本地已读水位的消息（补抓的历史不算）", () => {
-  const ctx = vm.createContext({});
+  const ctx = vm.createContext({ S: { send: { own_uid: 7 } } });
+  vm.runInContext(extract("isOwnMsg"), ctx);
   vm.runInContext(extract("unreadSince"), ctx);
   const read = { 111: 1000, 222: 5000 };
   assert.strictEqual(ctx.unreadSince({ gid: 111, ts: 1001 }, read), true);
@@ -1790,6 +1813,8 @@ test("unreadSince：胶囊只收晚于本地已读水位的消息（补抓的历
   assert.strictEqual(ctx.unreadSince({ ts: 6000 }, read, 222), true, "缺 gid 时按当前群判");
   assert.strictEqual(ctx.unreadSince({ ts: 10 }, read, 222), false);
   assert.strictEqual(ctx.unreadSince(null, read), false);
+  assert.strictEqual(ctx.unreadSince({ gid: 111, ts: 2000, sender_id: 7 }, read), false,
+    "自己发出的消息不算未读");
 });
 
 test("syncUnread：向服务端重新 COUNT 校准角标，并同步别处推进的已读水位", async () => {
@@ -2128,50 +2153,57 @@ function makeBlkCtx(rules) {
   const ctx = vm.createContext({
     S: { blacklist: rules || {} },
     BLK_IDX: new Map(),
+    BLK_TIERS: ["raw", "capsule", "compact", "fold", "hide"],
+    PRESENT_TREAT_LABEL: { raw: "原文", capsule: "胶囊", compact: "精简", fold: "折叠", hide: "隐藏" },
   });
-  ["blkNormalize", "blkRuleFor", "blkInvalidate", "blkIndexFor"]
+  ["blkNormMode", "blkNormalize", "blkRuleFor", "blkInvalidate", "blkIndexFor", "blkEffectiveMode"]
     .forEach((n) => vm.runInContext(extract(n), ctx));
   return ctx;
 }
 
-test("黑名单：归一化（默认打码、支持完全不显示、去重、丢掉坏 id）", () => {
+test("黑名单：归一化（默认隐藏、五档、兼容旧值、去重、丢掉坏 id）", () => {
   const c = makeBlkCtx();
-  assert.strictEqual(JSON.stringify(c.blkNormalize(null)), '{"mode":"blur","ids":[]}');
-  assert.strictEqual(c.blkNormalize({ mode: "hide", ids: [] }).mode, "hide");
-  assert.strictEqual(c.blkNormalize({ mode: "drop", ids: [] }).mode, "drop");
-  assert.strictEqual(c.blkNormalize({ mode: "xxx" }).mode, "blur");
-  const r = c.blkNormalize({ ids: [{ id: 7, name: "张三" }, { id: 7, name: "张三" }, 8, 0, -1, "x", { id: "9" }] });
-  assert.strictEqual(JSON.stringify(r.ids), JSON.stringify([{ id: 7, name: "张三" }, { id: 8, name: "" }, { id: 9, name: "" }]));
+  assert.strictEqual(JSON.stringify(c.blkNormalize(null)), '{"mode":"hide","ids":[]}');
+  assert.strictEqual(c.blkNormalize({ mode: "raw", ids: [] }).mode, "raw");
+  assert.strictEqual(c.blkNormalize({ mode: "capsule", ids: [] }).mode, "capsule");
+  assert.strictEqual(c.blkNormalize({ mode: "compact", ids: [] }).mode, "compact");
+  assert.strictEqual(c.blkNormalize({ mode: "fold", ids: [] }).mode, "fold");
+  assert.strictEqual(c.blkNormalize({ mode: "blur", ids: [] }).mode, "compact", "旧打码迁为精简");
+  assert.strictEqual(c.blkNormalize({ mode: "drop", ids: [] }).mode, "hide", "旧隐藏迁为隐藏");
+  assert.strictEqual(c.blkNormalize({ mode: "xxx" }).mode, "hide");
+  const r = c.blkNormalize({ ids: [{ id: 7, name: "张三" }, { id: 7, name: "张三" }, 8, 0, -1, "x", { id: "9", mode: "fold" }] });
+  assert.strictEqual(JSON.stringify(r.ids), JSON.stringify([{ id: 7, name: "张三" }, { id: 8, name: "" }, { id: 9, name: "", mode: "fold" }]));
 });
 
-test("黑名单：按 gid 取规则（字符串 key），默认 blur", () => {
-  const c = makeBlkCtx({ "111": { mode: "hide", ids: [{ id: 7, name: "张三" }] } });
+test("黑名单：按 gid 取规则（字符串 key），默认隐藏", () => {
+  const c = makeBlkCtx({ "111": { mode: "fold", ids: [{ id: 7, name: "张三" }] } });
   const r = c.blkRuleFor(111);
-  assert.strictEqual(r.mode, "hide");
+  assert.strictEqual(r.mode, "fold");
   assert.strictEqual(r.ids.length, 1);
   assert.strictEqual(r.ids[0].id, 7);
-  assert.strictEqual(JSON.stringify(c.blkRuleFor(222)), '{"mode":"blur","ids":[]}');
+  assert.strictEqual(JSON.stringify(c.blkRuleFor(222)), '{"mode":"hide","ids":[]}');
 });
 
 test("黑名单：渲染索引按群缓存，保存后 invalidate 才刷新", () => {
-  const c = makeBlkCtx({ "111": { mode: "blur", ids: [7, 8] } });
+  const c = makeBlkCtx({ "111": { mode: "compact", ids: [7, 8] } });
   assert.strictEqual(c.blkIndexFor(111).set.has(7), true);
   assert.strictEqual(c.blkIndexFor(111).set.has(8), true);
   assert.strictEqual(c.blkIndexFor(111).set.has(9), false);
-  c.S.blacklist = { "111": { mode: "hide", ids: [9] } };
-  assert.strictEqual(c.blkIndexFor(111).mode, "blur");        // 未失效：仍是旧快照
+  c.S.blacklist = { "111": { mode: "fold", ids: [9] } };
+  assert.strictEqual(c.blkIndexFor(111).mode, "compact");        // 未失效：仍是旧快照
   c.blkInvalidate();
   const fresh = c.blkIndexFor(111);
-  assert.strictEqual(fresh.mode, "hide");
+  assert.strictEqual(fresh.mode, "fold");
   assert.deepStrictEqual([...fresh.set], [9]);
 });
 
-test("黑名单：完全不显示只命中名单成员，系统胶囊豁免、其他群不串", () => {
+test("黑名单：隐藏只命中名单成员，系统胶囊豁免、其他群不串", () => {
   const ctx = vm.createContext({
-    S: { blacklist: { "111": { mode: "drop", ids: [7] } } },
+    S: { blacklist: { "111": { mode: "hide", ids: [7] } } },
     BLK_IDX: new Map(), SC_STATIC: false,
+    BLK_TIERS: ["raw", "capsule", "compact", "fold", "hide"],
   });
-  ["blkNormalize", "blkInvalidate", "blkIndexFor", "blkDropped"]
+  ["blkNormMode", "blkNormalize", "blkInvalidate", "blkIndexFor", "blkEffectiveMode", "blkDropped"]
     .forEach((n) => vm.runInContext(extract(n), ctx));
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "normal" }), true);
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 8, kind: "normal" }), false);
@@ -2179,8 +2211,9 @@ test("黑名单：完全不显示只命中名单成员，系统胶囊豁免、�
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "system" }), false);
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "recall" }), false);
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "redpacket" }), false);
+  assert.strictEqual(ctx.blkEffectiveMode({ gid: 111, sender_id: 7, kind: "card" }), "", "分享卡片不套用");
   ctx.SC_STATIC = true;
-  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "normal" }), false, "分享卡片不套用");
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "normal" }), false);
 });
 
 // ── @ 联想 / 主页链接 / 表态辅助 ─────────────────────────
@@ -2385,7 +2418,7 @@ test("@ 联想连续按键：Ctrl+Enter 换行后旧候选关闭，紧接着 Ent
     { open: MN.open, items: MN.items }), "send", "下一次 Enter 应走发送，而不是选旧候选");
 });
 
-test("表情分类：热门 / 其他 / 系列 / 表情包 / 官方收藏 / 收藏，且旧数据无 c 时归到其他", () => {
+test("表情分类：热门 / 其他 / 系列 / 官方收藏 / 我的收藏（表情包已合并进我的收藏），且旧数据无 c 时归到其他", () => {
   const c = makeCtx({ fns: ["cpEmojiGroups", "cpEmojiItems"] });
   c.S.emojiItems = [
     { p: "[热门1]", u: "u1", c: "", hot: true },
@@ -2397,11 +2430,11 @@ test("表情分类：热门 / 其他 / 系列 / 表情包 / 官方收藏 / 收�
   ];
   // vm 里生成的数组跨 realm，deepStrictEqual 会因原型不同失败；统一拼字符串比较。
   const groups = Array.from(c.cpEmojiGroups(), (g) => g.key).join("|");
-  assert.strictEqual(groups, "hot|cat:复仇者联盟|cat:其他|cat:小黄人|sticker|official|fav");
+  assert.strictEqual(groups, "hot|cat:复仇者联盟|cat:其他|cat:小黄人|official|fav");
   const empty = makeCtx({ fns: ["cpEmojiGroups"] });
   empty.S.emojiItems = [];
   assert.strictEqual(Array.from(empty.cpEmojiGroups(), (g) => g.key).join("|"),
-    "hot|sticker|official|fav", "表情表还没加载时也要有表情包 / 官方收藏页");
+    "hot|official|fav", "表情表还没加载时也要有官方收藏 / 我的收藏页");
   assert.strictEqual(Array.from(c.cpEmojiItems("hot"), (x) => x.p).join("|"), "[热门1]");
   assert.strictEqual(Array.from(c.cpEmojiItems("cat:其他"), (x) => x.p).join("|"), "[旧数据]|[其他1]");
   assert.strictEqual(Array.from(c.cpEmojiItems("cat:复仇者联盟"), (x) => x.p).join("|"), "[复仇1]|[复仇2]");
@@ -2524,6 +2557,87 @@ test("发送键：长按 Enter 的自动重复不产生第二次发送", () => {
   assert.strictEqual(c.cpKeyAction({ key: "Enter", repeat: true }, {}), "repeat");
   assert.strictEqual(c.cpKeyAction({ key: "Enter" }, {}), "send");
   assert.strictEqual(c.cpKeyAction({ key: "Enter", isComposing: true }, {}), "ime");
+});
+
+test("消息呈现：v5 五档默认值、直读与展示优化三档默认优化", () => {
+  const sections = [{ rows: [
+    ["greet", "", ""], ["night", "", ""], ["rp:thanks", "", ""],
+    ["sys:fraud", "", ""], ["redpacket", "", ""], ["rp:got", "", ""],
+  ] }];
+  const optDefs = [
+    ["linkCards", "", ""], ["quoteParse", "", ""], ["textEnhance", "", ""],
+    ["systemTemplate", "", ""], ["mediaCards", "", ""],
+  ];
+  function mk(store) {
+    const ls = Object.assign({}, store);
+    const ctx = vm.createContext({
+      Math, Number, Object, JSON,
+      PRESENT_LS: "wcd.present", PRESENT_SECTIONS: sections,
+      PRESENT_TREATS: ["raw", "capsule", "compact", "fold", "hide"],
+      PRESENT_OPT_MODES: ["raw", "official", "enhanced"],
+      PRESENT_OPT_LABEL: { raw: "原文", official: "官方", enhanced: "优化" },
+      PRESENT_OPT_DEFS: optDefs,
+      localStorage: { getItem: (k) => (k in ls ? ls[k] : null), setItem: (k, v) => { ls[k] = String(v); } },
+      S: { hideFraud: true },
+    });
+    for (const n of ["presentLabelOf", "presentDefaultTier", "presentDefaults", "presentAllowedMap",
+                     "readPresent", "writePresent", "presentTreat", "presentLowActive", "presentOpt"]) {
+      vm.runInContext(extract(n), ctx);
+    }
+    return ctx;
+  }
+  // 全新用户默认：系统消息/红包/撤回=胶囊，红包感谢语=精简，早安/晚安=折叠，展示优化三档默认优化
+  let c = mk({});
+  c.S.present = c.readPresent();
+  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.reduce["sys:fraud"], "capsule");
+  assert.strictEqual(c.S.present.reduce.redpacket, "capsule");
+  assert.strictEqual(c.S.present.reduce["rp:got"], "capsule");
+  assert.strictEqual(c.S.present.reduce["rp:thanks"], "compact");
+  assert.strictEqual(c.S.present.reduce.greet, "fold");
+  assert.strictEqual(c.S.present.reduce.night, "fold");
+  assert.strictEqual(c.presentTreat("greet"), "fold");
+  assert.strictEqual(c.presentTreat("rp:thanks"), "compact");
+  assert.strictEqual(c.presentTreat("sys:fraud"), "capsule");
+  optDefs.forEach(([k]) => assert.strictEqual(c.presentOpt(k), "enhanced", "展示优化默认应为优化：" + k));
+  // v5 直读：保存过的三档值保留，缺省字段补优化
+  c = mk({ "wcd.present": JSON.stringify({ v: 5, reduce: { greet: "raw", "rp:thanks": "fold" },
+    optimize: { linkCards: "official", quoteParse: "raw" } }) });
+  c.S.present = c.readPresent();
+  assert.strictEqual(c.S.present.reduce.greet, "raw");
+  assert.strictEqual(c.S.present.reduce["rp:thanks"], "fold");
+  assert.strictEqual(c.S.present.reduce.night, "fold");
+  assert.strictEqual(c.presentOpt("linkCards"), "official");
+  assert.strictEqual(c.presentOpt("quoteParse"), "raw");
+  assert.strictEqual(c.presentOpt("textEnhance"), "enhanced");
+  // v4（上一版默认官方）升级：五档/加强保留，展示优化统一回到默认优化
+  c = mk({ "wcd.present": JSON.stringify({ v: 4, reduce: { greet: "raw", "rp:thanks": "fold" },
+    enhance: { ownerBubble: false, antiRecall: true },
+    optimize: { linkCards: "official", quoteParse: "raw" } }) });
+  c.S.present = c.readPresent();
+  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.reduce.greet, "raw");
+  assert.strictEqual(c.S.present.enhance.ownerBubble, false);
+  assert.strictEqual(c.presentOpt("linkCards"), "enhanced");
+  assert.strictEqual(c.presentOpt("quoteParse"), "enhanced");
+  // v3 旧布尔开关升级：五档保留；显式关掉的走官方，其余走优化
+  c = mk({ "wcd.present": JSON.stringify({ v: 3, reduce: { greet: "raw", "rp:thanks": "fold" },
+    optimize: { linkCards: true, mediaCards: false } }) });
+  c.S.present = c.readPresent();
+  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.reduce.greet, "raw");
+  assert.strictEqual(c.presentOpt("linkCards"), "enhanced");
+  assert.strictEqual(c.presentOpt("mediaCards"), "official");
+  // 旧版 v2/v1 设置（重做版未发布，无旧用户迁移）：直接回到 v5 默认
+  c = mk({ "wcd.compact": "0", "wcd.present": JSON.stringify({ v: 2, reduce: { greet: "normal", "rp:thanks": "fold" } }) });
+  c.S.present = c.readPresent();
+  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.reduce.greet, "fold");
+  assert.strictEqual(c.S.present.reduce["rp:thanks"], "compact");
+  assert.strictEqual(c.presentTreat("sys:fraud"), "capsule");
+  // 渲染层不再依赖 S.compact
+  c.S.compact = false;
+  assert.strictEqual(c.presentTreat("greet"), "fold");
 });
 
 (async () => {

@@ -19,10 +19,14 @@
 <footer><b>把群聊，留在手边。</b><p>双群时间线 · 本地归档 · 消息搜索</p></footer>
 </aside>
 <main>
-<section id="welcome">
+<section id="welcome" hidden>
 <div class="eyebrow">桌面版 <span> / </span> 0.6 预览</div>
 <h1>欢迎使用</h1>
 <p>使用微博账号登录，选择想要关注的群聊。<br>聊天记录按账号保存在这台电脑上。</p>
+<div id="accounts" hidden>
+<div class="accounts-title">已保存的账号</div>
+<div id="accounts-list"></div>
+</div>
 <button id="login" class="primary"><svg width="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M2 12h20"/></svg>微博扫码登录</button>
 <button id="demo">体验示例群聊</button>
 <small>扫码由微博官方页面完成。如已登录，可直接选择群聊。</small>
@@ -33,7 +37,7 @@
 <section id="groups" hidden><div class="eyebrow" id="account"></div><h1>选择群聊</h1>
 <input id="query" aria-label="搜索群聊" placeholder="搜索群名或群号" type="search">
 <div id="list"></div><button class="primary" id="enter">进入聊天</button><button id="back" class="link">返回</button></section>
-<section id="busy" hidden><div class="pulse"></div><h1 id="progress">正在启动</h1><p>请稍候…</p></section>
+<section id="busy"><div class="pulse"></div><h1 id="progress">正在恢复会话</h1><p>请稍候…</p><button id="skip" class="link" hidden>取消恢复，返回登录页</button></section>
 <div id="error" role="alert"></div>
-<div class="bottom"><button class="link" id="forget">清除微博登录状态</button><span id="info" role="status">独立客户端 · 非微博官方</span></div>
+<div class="bottom"><button class="link" id="forget">清除已保存的账号登录状态</button><span id="info" role="status">独立客户端 · 非微博官方</span></div>
 </main></body></html>

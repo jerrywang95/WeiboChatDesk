@@ -5,26 +5,35 @@ import os
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import requests
 import websocket
-from desktop.service import identify, select
 
 ROOT = Path(__file__).resolve().parent
-APP = ROOT / "out" / "WeiboChatDesk"
+APP = ROOT / "out" / ("compact" if os.environ.get("WCD_TEST_COMPACT") == "1" else "") / "WeiboChatDesk"
 
 
 class DesktopTest(unittest.TestCase):
-    def test_selection(self):
-        with patch("backend.weibo_groups.validate_cookie", return_value=("123", "test")), \
-             patch("backend.weibo_groups.fetch_joined_groups", return_value=[{"id": 101}]):
-            uid, _, groups = identify("not-a-real-session")
-        self.assertEqual(uid, "123")
-        self.assertEqual(select(groups, ["101", "101"]), [{"id": 101}])
-        for ids in ([], ["102"], ["101", "102"]):
-            with self.assertRaises(ValueError):
-                select(groups, ids)
+    def test_native_read_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            subprocess.run([APP / "runtime/python.exe", "-I", "-B", "-c", """
+from concurrent.futures import ThreadPoolExecutor
+import pathlib, sys, wcd_core
+sys.path.insert(0, str(pathlib.Path.cwd()))
+from backend import readstate as state
+path = pathlib.Path(sys.argv[1]) / "旧库.db"
+state._db_path = lambda: path
+state.init()
+state.mark_read(100, 55)
+state._native = wcd_core
+state.init()
+assert state.get_all() == {100: 55}
+assert state.mark_read(100, 12) == 55
+with ThreadPoolExecutor(6) as pool:
+    list(pool.map(lambda ts: state.mark_read(101, ts), reversed(range(40))))
+state._native = None
+assert state.get_all() == {100: 55, 101: 39}
+""", temp], cwd=APP, check=True, timeout=45)
 
     def test_packaged_account(self):
         self.exercise_package(False)
@@ -46,9 +55,6 @@ class DesktopTest(unittest.TestCase):
 import sys, pathlib
 sys.path.insert(0, str(pathlib.Path.cwd()))
 from desktop import service
-from backend import weibo_groups
-weibo_groups.validate_cookie = lambda c: ('123','示例用户')
-weibo_groups.fetch_joined_groups = lambda c: [{'id':111,'name':'示例群','private':'never-export'}]
 def offline(event,args):
     if event=='socket.connect' and args[1][0]!='127.0.0.1':
         raise RuntimeError('offline test')
@@ -60,14 +66,7 @@ service.run()
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     env={**os.environ, "WEIBOCHATDESK_DB_PATH": str(Path(temp)/"outside.db")})
             try:
-                if not demo:
-                    proc.stdin.write(b'{"action":"identify","cookie":"SUB=fake-ticket"}\n')
-                    proc.stdin.flush()
-                    session = json.loads(proc.stdout.readline())
-                    self.assertEqual(session["groups"][0]["id"], "111")
-                    self.assertNotIn("never-export", str(session))
-                    self.assertNotIn("fake-ticket", str(session))
-                proc.stdin.write(b'{"action":"demo"}\n' if demo else b'{"action":"enter","ids":["111"]}\n')
+                proc.stdin.write(b'{"action":"demo"}\n' if demo else b'{"action":"enter","uid":"123","cookie":"SUB=fake-ticket","picked":[{"id":111,"name":"test"}]}\n')
                 proc.stdin.flush()
                 msg = json.loads(proc.stdout.readline())
                 url = msg["url"]
@@ -78,6 +77,18 @@ service.run()
                 r.raise_for_status()
                 self.assertEqual(r.json()["demo"], demo)
                 self.assertEqual(len(r.json()["groups"]), 2 if demo else 1)
+                if demo:
+                    gid = r.json()["groups"][0]["gid"]
+                    def items(route, **params):
+                        res = s.get(base + "/api/" + route, params={"gid":gid, **params}, timeout=5)
+                        res.raise_for_status()
+                        return res.json()["items"]
+                    page = items("messages", limit=5)
+                    self.assertEqual(len(page), 5)
+                    anchor = page[2]
+                    self.assertEqual(items("around", mid=anchor["mid"], before=2, after=2), page)
+                    self.assertEqual(items("newer", after_ts=anchor["ts"], after_id=anchor["id"]), page[3:])
+                    self.assertEqual(items("messages", before_ts=anchor["ts"], before_id=anchor["id"], limit=2), page[:2])
                 if not demo:
                     self.assertEqual(msg["profile"], "account-123")
                     for f in [sandbox/"config.json", *sandbox.glob("messages.db*")]:

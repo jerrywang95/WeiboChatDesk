@@ -73,7 +73,7 @@ for (const s of [
 // 3. 正文链接：实际生成的 <a href> 是 HTTPS，显示文本仍是原文
 const richCtx = vm.createContext({ URL, console });
 vm.runInContext(constSource("SHARE_HTTPS_HOSTS"), richCtx);
-for (const name of ["LINK_PLAT", "LINK_PLAT_MAX", "LINK_BADGE"]) {
+for (const name of ["LINK_PLAT", "LINK_PLAT_MAX", "LINK_BADGE", "LINK_TRACK_PARAM", "LINK_TRACK_HOST"]) {
   vm.runInContext(constSource(name), richCtx);
 }
 for (const name of ["shareHttpsUrl", "esc", "linkKey", "linkBadgeOf", "richText"]) {

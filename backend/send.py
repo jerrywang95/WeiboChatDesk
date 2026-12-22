@@ -33,6 +33,7 @@ import requests
 from . import settings
 
 log = logging.getLogger("weibochatdesk.send")
+_native = None
 
 API = "https://api.weibo.com"
 SOURCE = "209678993"
@@ -336,9 +337,21 @@ def detect_kind(path: str) -> str:
 # ── 上传 ────────────────────────────────────────────────────
 
 
+def _desktop_upload(sess, gid, path, name, video=None):
+    try:
+        return _native.upload_file(sess.headers["Cookie"], int(gid), path,
+                                   name or os.path.basename(path), detect_kind(path) == "image", video)
+    except RuntimeError as exc:
+        if str(exc) == "expired":
+            raise CookieExpiredError("微博登录已过期，请重新扫码登录") from exc
+        raise SendError(str(exc)) from exc
+
+
 def _upload_attachment(sess: requests.Session, rid: int, is_group: bool,
                        path: str, name: str | None = None) -> str:
     """图片/文件：init → 分片 uploadx → fid。"""
+    if _native is not None and is_group:
+        return _desktop_upload(sess, rid, path, name)
     size = os.path.getsize(path)
     md5 = _md5_file(path)
     name = name or os.path.basename(path)
@@ -392,50 +405,53 @@ def _upload_video(sess: requests.Session, gid: int, path: str,
                   workdir: str, name: str | None = None) -> tuple[str, str]:
     """视频：返回 (video_fid, cover_fid)。cover_fid 可能为空。"""
     size = os.path.getsize(path)
-    md5 = _md5_file(path)
     w, h, dur = probe_video(path)
     if dur > MAX_VIDEO_SECS + 1:
         raise SendError(f"视频不能超过 5 分钟（这条 {dur/60:.1f} 分钟）")
-    props = {
-        "raw_md5": md5, "video_type": "dm_video", "screenshot": 0,
-        "width": w or 640, "height": h or 360, "duration": int(round(dur)) or 1,
-        "dm_video_props": {"togid": gid, "touid": 0, "gid": 0},
-    }
-    init = _post(sess, f"{API}/webim/2/multimedia/init.json", {
-        "extprops": json.dumps({"uploadType": 3, "recipientId": gid}, separators=(",", ":")),
-        "length": str(size), "name": name or os.path.basename(path),
-        "type": "dm_attachment_video", "md5": md5, "check": md5,
-        "mediaprops": json.dumps(props, separators=(",", ":")),
-        "source": SOURCE,
-    }, what="初始化视频上传")
-    auth = str(init.get("auth") or "")
-    token = str(init.get("fileToken") or "")
-    if not auth or not token:
-        raise SendError("初始化视频上传失败", detail=str(init)[:200])
-    chunk = max(64, int(init.get("length") or 4096)) * 1024
+    if _native is not None:
+        fid = _desktop_upload(sess, gid, path, name, (w or 640, h or 360, int(round(dur)) or 1))
+    else:
+        md5 = _md5_file(path)
+        props = {
+            "raw_md5": md5, "video_type": "dm_video", "screenshot": 0,
+            "width": w or 640, "height": h or 360, "duration": int(round(dur)) or 1,
+            "dm_video_props": {"togid": gid, "touid": 0, "gid": 0},
+        }
+        init = _post(sess, f"{API}/webim/2/multimedia/init.json", {
+            "extprops": json.dumps({"uploadType": 3, "recipientId": gid}, separators=(",", ":")),
+            "length": str(size), "name": name or os.path.basename(path),
+            "type": "dm_attachment_video", "md5": md5, "check": md5,
+            "mediaprops": json.dumps(props, separators=(",", ":")),
+            "source": SOURCE,
+        }, what="初始化视频上传")
+        auth = str(init.get("auth") or "")
+        token = str(init.get("fileToken") or "")
+        if not auth or not token:
+            raise SendError("初始化视频上传失败", detail=str(init)[:200])
+        chunk = max(64, int(init.get("length") or 4096)) * 1024
 
-    start, fid = 0, ""
-    with open(path, "rb") as f:
-        while start < size:
-            blob = f.read(chunk)
-            params = {"source": SOURCE, "filelength": str(size), "filecheck": md5,
-                      "filetoken": token, "startloc": str(start),
-                      "selectId": str(gid),
-                      "percent": str(int(100 * (start + len(blob)) / max(size, 1))),
-                      "check": md5, "sectioncheck": hashlib.md5(blob).hexdigest()}
-            try:
-                r = sess.post(VIDEO_UPLOAD_URL, params=params, data=blob,
-                              headers={"X-Up-Auth": auth,
-                                       "Content-Type": "application/octet-stream"},
-                              timeout=300)
-            except requests.RequestException as e:
-                raise SendError(f"视频分片上传失败：{type(e).__name__}", detail=str(e)[:200])
-            data = _json_or_error(r, "视频分片上传")
-            if data.get("fid"):
-                fid = str(data["fid"])
-            start += len(blob)
-    if not fid:
-        raise SendError("视频上传完成但没有拿到 fid")
+        start, fid = 0, ""
+        with open(path, "rb") as f:
+            while start < size:
+                blob = f.read(chunk)
+                params = {"source": SOURCE, "filelength": str(size), "filecheck": md5,
+                          "filetoken": token, "startloc": str(start),
+                          "selectId": str(gid),
+                          "percent": str(int(100 * (start + len(blob)) / max(size, 1))),
+                          "check": md5, "sectioncheck": hashlib.md5(blob).hexdigest()}
+                try:
+                    r = sess.post(VIDEO_UPLOAD_URL, params=params, data=blob,
+                                  headers={"X-Up-Auth": auth,
+                                           "Content-Type": "application/octet-stream"},
+                                  timeout=300)
+                except requests.RequestException as e:
+                    raise SendError(f"视频分片上传失败：{type(e).__name__}", detail=str(e)[:200])
+                data = _json_or_error(r, "视频分片上传")
+                if data.get("fid"):
+                    fid = str(data["fid"])
+                start += len(blob)
+        if not fid:
+            raise SendError("视频上传完成但没有拿到 fid")
 
     cover = ""
     shot = os.path.join(workdir, "cover.jpg")
@@ -450,7 +466,28 @@ def _upload_video(sess: requests.Session, gid: int, path: str,
 # ── 发送 ────────────────────────────────────────────────────
 
 
+def _desktop_write(action, sess, gid, payload):
+    state, body = _native.write_group(action, sess.headers["Cookie"], int(gid),
+                                      {k: str(v) for k, v in payload.items()})
+    data = json.loads(body)
+    if state == "ok":
+        return data
+    if state == "expired":
+        raise CookieExpiredError("微博登录已过期，请重新扫码登录")
+    if state == "unconfirmed":
+        raise SendUnconfirmed("发送结果未确认，请先到群里核对，确认未发出后再重发。")
+    data = data if isinstance(data, dict) else {}
+    reason = data.get("error") or data.get("error_code") or "微博未确认，请检查网络"
+    if action == "recall":
+        raise RecallError(_recall_error_text(data) if data else "撤回失败，请检查网络")
+    if action == "attitude":
+        raise AttitudeError(f"表态失败：{reason}")
+    raise SendError(f"发送消息失败：{reason}")
+
+
 def _send_group(sess: requests.Session, gid: int, payload: dict) -> dict:
+    if _native is not None:
+        return _desktop_write("send", sess, gid, payload)
     data = dict(payload)
     data.update({"id": str(gid), "source": SOURCE, "t": str(int(time.time() * 1000))})
     resp = _post(sess, f"{API}/webim/groupchat/send_message.json", data,
@@ -524,6 +561,8 @@ def recall_group_message(gid: int, mid: str, cookie: str | None = None) -> dict:
     if not mid.isdigit():
         raise RecallError("消息 ID 不合法")
     sess = _session(cookie)
+    if _native is not None:
+        return _desktop_write("recall", sess, gid, {"mid": mid})
     try:
         r = sess.post(f"{API}/webim/groupchat/recall.json",
                       data={"gid": str(gid), "mid": mid, "source": SOURCE},
@@ -582,6 +621,8 @@ def send_group_attitude(gid: int, mid: str, attitude: str, type_: int = 1,
     if type_ not in (1, 2):
         raise AttitudeError("表态类型不合法")
     sess = _session(cookie)
+    if _native is not None:
+        return _desktop_write("attitude", sess, gid, {"mid": mid, "attitude": name, "type": type_})
     try:
         r = sess.post(f"{API}/webim/groupchat/attitude.json",
                       data={"gid": str(gid), "mid": mid, "attitude": name,

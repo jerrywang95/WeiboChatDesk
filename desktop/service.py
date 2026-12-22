@@ -39,21 +39,6 @@ def guarded(app, port, ticket):
     return gate
 
 
-def identify(cookie):
-    from backend.weibo_groups import validate_cookie, fetch_joined_groups
-    uid, name = validate_cookie(cookie)
-    if not uid.isdecimal() or int(uid) <= 0:
-        raise ValueError("invalid account")
-    groups = fetch_joined_groups(cookie)
-    return uid, name, {str(int(g["id"])): g for g in groups}
-
-
-def select(groups, ids):
-    if not ids or any(k not in groups for k in ids):
-        raise ValueError("invalid selection")
-    return [groups[k] for k in dict.fromkeys(ids)]
-
-
 def run():
     out = sys.stdout
     sys.stdout = sys.stderr
@@ -65,6 +50,9 @@ def run():
         if key.startswith("WEIBOCHATDESK_"):
             os.environ.pop(key)
     home = Path(sys.argv[1]).resolve()
+    media = ROOT / "runtime" / "media"
+    if (media / "ffmpeg.exe").is_file():
+        os.environ["PATH"] = str(media) + os.pathsep + os.environ.get("PATH", "")
     request = json.loads(sys.stdin.readline())
     demo = request["action"] == "demo"
     cookie = ""
@@ -73,25 +61,13 @@ def run():
         cfg = json.loads((ROOT / "demo-config.json").read_text("utf8"))
     else:
         cookie = request["cookie"]
-        from backend.weibo_groups import GroupApiError
-        try:
-            uid, name, groups = identify(cookie)
-        except GroupApiError as exc:
-            if exc.code == "cookie_expired":
-                reply(waiting=True)
-            else:
-                reply(error="微博暂时无法验证账号，请检查网络或重新登录。")
-            return
-        except Exception:
-            reply(error="微博登录验证或群列表获取失败，请检查网络并重新登录。")
-            return
+        uid, picked = request["uid"], request["picked"]
+        if (request["action"] != "enter" or not uid.isascii() or not uid.isdecimal()
+                or int(uid) <= 0 or not picked or not cookie):
+            raise ValueError("invalid native session")
         folder = home / ("account-" + uid)
         cfgfile = folder / "config.json"
         cfg = json.loads(cfgfile.read_text("utf8")) if cfgfile.exists() else {}
-        reply(name=name, account=uid, groups=[
-            dict(id=k, name=g.get("name") or k, count=g.get("member_count") or 0,
-                 selected=int(k) in cfg.get("watched_gids", [])) for k, g in groups.items()])
-        picked = select(groups, json.loads(sys.stdin.readline())["ids"])
         cfg.update(watched_gids=[int(g["id"]) for g in picked], send_enabled=True)
     folder.mkdir(parents=True, exist_ok=True)
     os.chdir(folder)
@@ -115,8 +91,20 @@ def run():
     tmp.replace(config)
     os.environ["WEIBOCHATDESK_CONFIG"] = str(config)
     from backend import settings
+    read_native = (ROOT / "runtime/python.exe").is_file()
+    if read_native:
+        import wcd_core
+        from backend import readstate, store, send, live, profiles, quoting, group_settings, config_store
+        group_settings._native = config_store._native = wcd_core
+        profiles._native = quoting._native = wcd_core
+        readstate._native = store._native = send._native = live._native = wcd_core
     settings.DATA_DIR = folder
     wdb = settings.import_weibo()
+    if read_native:
+        from weibo_im import parser, crawler
+        from backend import pipeline
+        pipeline._native = wcd_core
+        crawler._native = parser._native = wdb._native = wcd_core
     if not demo:
         # Use the WebView session in memory. Do not copy cookies into SQLite.
         wdb.get_cookie = lambda: cookie

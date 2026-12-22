@@ -60,6 +60,15 @@ class LinkPlatformTest(unittest.TestCase):
         )
         self.assertEqual([x["p"] for x in m["links"]], ["xiaohongshu"])
 
+    def test_douyin_share_host_is_douyin(self):
+        # url_long 常是 www.iesdouyin.com/share/…（旧白名单没收这个 host → 认不出抖音平台）
+        m = self.enrich(
+            text="复制打开抖音，看看…… http://t.cn/AXTsJR6A",
+            url_objects=uo({"url_ori": "http://t.cn/AXTsJR6A",
+                            "info": {"url_long": "https://www.iesdouyin.com/share/video/7645494243225875449?x=1"}}),
+        )
+        self.assertEqual([x["p"] for x in m["links"]], ["douyin"])
+
     def test_unrelated_host_not_marked(self):
         # 普通外链不参与品牌标记（前端照旧显示蓝色链接）
         m = self.enrich(

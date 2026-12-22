@@ -140,19 +140,19 @@ const near = (a, b, eps) => Math.abs(a - b) <= (eps === undefined ? 1e-6 : eps);
   vm.runInContext(extract("clickWithin"), ctx);
   const clickWithin = vm.runInContext("clickWithin", ctx);
 
-  const videoBox = { nodeType: 1, matches: (s) => s === ".c-video" };
+  const videoBox = { nodeType: 1, matches: (s) => String(s).includes(".m-video-card") };
   const cardEl = { nodeType: 1, matches: (s) => s === ".m-card" };
   // 目标已被 startVideo() 换掉：closest 找不到任何东西（真实现场）
   const detached = { nodeType: 1, matches: () => false, closest: () => null };
   const ev = { target: detached, composedPath: () => [detached, videoBox, cardEl] };
-  ok(clickWithin(ev, ".c-video"), "composedPath 里有 .c-video 时必须命中（目标已脱离文档也是）");
+  ok(clickWithin(ev, ".m-video-card"), "composedPath 里有 .m-video-card 时必须命中（目标已脱离文档也是）");
 
   const ev2 = { target: detached, composedPath: () => [detached, cardEl] };
-  ok(!clickWithin(ev2, ".c-video"), "路径里没有 .c-video 时不能误判");
+  ok(!clickWithin(ev2, ".m-video-card"), "路径里没有 .m-video-card 时不能误判");
 
   // 老浏览器没有 composedPath：退回 closest
-  const live = { nodeType: 1, matches: (s) => s === ".c-video", closest: () => videoBox };
-  ok(clickWithin({ target: live }, ".c-video"), "没有 composedPath 时应退回 closest()");
+  const live = { nodeType: 1, matches: (s) => s === ".m-video-card", closest: () => videoBox };
+  ok(clickWithin({ target: live }, ".m-video-card"), "没有 composedPath 时应退回 closest()");
 }
 
 // ── 6. cardElFor 端到端：点视频区不开链接，点正文开链接 ─────
@@ -174,7 +174,7 @@ const near = (a, b, eps) => Math.abs(a - b) <= (eps === undefined ? 1e-6 : eps);
   const click = card._on.click && card._on.click[0];
   ok(!!click, "视频卡片应当挂了点击处理");
 
-  const videoBox = { nodeType: 1, matches: (s) => s === ".c-video" };
+  const videoBox = { nodeType: 1, matches: (s) => String(s).includes(".m-video-card") };
   const detached = { nodeType: 1, matches: () => false, closest: () => null };
   click({ target: detached, composedPath: () => [detached, videoBox, card] });
   ok(opened.length === 0, "点视频缩略图不该打开微博原文，却打开了：" + opened.join(","));
@@ -192,6 +192,92 @@ const near = (a, b, eps) => Math.abs(a - b) <= (eps === undefined ? 1e-6 : eps);
   // 必须在真正调用 startVideo(d, v, m) 之前截断（注释里提到函数名不算）
   ok(clickPart.indexOf("e.stopPropagation()") < clickPart.indexOf("startVideo(d, v, m)"),
     "截断冒泡要发生在 startVideo 之前（它会把事件目标整块换掉）");
+}
+
+// ── 8. 长图灯箱：单击/双击与普通图一致 ────────────────────────
+{
+  const calls = [];
+  const ctx = vm.createContext({
+    window: { innerWidth: 1200, innerHeight: 800 },
+    lbzZoomTo: function (s1) { calls.push(s1); },
+    lbzActive: () => true,
+    lbz: { long: true, s: 1, fit: 1, zoomMax: 2 },
+  });
+  vm.runInContext(extract("lbzToggle100"), ctx);
+  const toggle = vm.runInContext("lbzToggle100", ctx);
+
+  toggle();
+  ok(calls[0] === 2, "长图 fit 已满时双击应放大到 2 倍，实得 " + calls[0]);
+  vm.runInContext("lbz.s = 2", ctx);
+  toggle();
+  ok(calls[1] === 1, "长图放大后再次双击应还原 fit，实得 " + calls[1]);
+  vm.runInContext("lbz.fit = 0.5; lbz.s = 0.5", ctx);
+  toggle();
+  ok(calls[2] === 1, "长图 fit<1 时双击应放大到原图像素 1:1，实得 " + calls[2]);
+
+  // 源码级：长图单击不能直接 return；放大状态也不再拦截单击，单击一律关闭（双击仍只缩放）
+  const clickStart = SRC.indexOf('$("lightbox").addEventListener("click"');
+  const clickBlock = SRC.slice(clickStart, clickStart + 1200);
+  ok(clickBlock.indexOf("if (lbz.long) return;") < 0, "长图单击不能直接 return（应和普通图一样可单击关闭）");
+  ok(clickBlock.indexOf("lbzViewZoomed") < 0 && clickBlock.indexOf("if (lbzZoomed()) return;") < 0,
+    "放大状态不能再拦截单击，单击图片应关闭灯箱");
+  ok(clickBlock.indexOf("lbCloseTimer = setTimeout(closeLightbox, 230)") >= 0,
+    "单击处理器应延迟关闭灯箱以区分双击");
+
+  // 长图也要显示缩放工具条（＋ / － / 百分比）
+  const zEl = { hidden: true, classList: { toggle(c, h) { zEl.hidden = h; } } };
+  const hEl = { hidden: true, classList: { toggle(c, h) { hEl.hidden = h; } } };
+  const rzEl = { title: "" };
+  const zctx = vm.createContext({
+    $: (id) => id === "lb-zoom" ? zEl : id === "lb-hint" ? hEl : id === "lb-zoom-reset" ? rzEl : null,
+    lbz: { long: true },
+    lbzImg: { classList: { remove() {} }, style: {} },
+    lbzWcDrop() {},
+  });
+  vm.runInContext(extract("lbzShow"), zctx);
+  vm.runInContext("lbzShow(true)", zctx);
+  ok(zEl.hidden === false, "长图模式下应显示缩放工具条");
+  ok(/适应宽度/.test(rzEl.title), "长图工具条百分比按钮应使用长图说明");
+
+  // Ctrl+滚轮缩放：长图普通滚轮不拦截，Ctrl/Meta 才缩放
+  const wheelStart = SRC.indexOf('$("lightbox").addEventListener("wheel"');
+  const wheelBlock = SRC.slice(wheelStart, wheelStart + 600);
+  ok(/lbz\.long\s*&&\s*!\(e\.ctrlKey\s*\|\|\s*e\.metaKey\)/.test(wheelBlock),
+    "长图普通滚轮应放行，只有 Ctrl/⌘+滚轮才缩放");
+}
+
+// ── 9. 长图灯箱也走 FLIP 打开/关闭动画（不再只淡背景）────────
+{
+  // 静止态：长图已经是实际布局宽度，transform 必须回到恒等（不能再用 lbz.s 缩一次）
+  const ctx = vm.createContext({});
+  vm.runInContext("var lbzImg = { tag: 'img' }; var lbz = { long: true, s: 0.75, tx: 12, ty: 34 };", ctx);
+  vm.runInContext(extract("lbRestT"), ctx);
+  const restT = vm.runInContext("lbRestT", ctx);
+  const img = vm.runInContext("lbzImg", ctx);
+  const s = restT(img, false);
+  ok(s === "translate3d(0px,0px,0) scale(1,1)", "长图静止态应为恒等 transform，实得 " + s);
+
+  // 基准矩形：长图按真实布局矩形（含滚动偏移）取中心，不能再用视口中心
+  const node = { offsetWidth: 900, offsetHeight: 10000,
+    getBoundingClientRect: () => ({ left: 150, top: -120, width: 900, height: 10000 }) };
+  const bctx = vm.createContext({ window: { innerWidth: 1200, innerHeight: 800 },
+    lbzImg: node, lbz: { long: true } });
+  vm.runInContext(extract("lbBaseOf"), bctx);
+  const b = vm.runInContext("lbBaseOf", bctx)(node, false);
+  ok(b && near(b.w, 900) && near(b.h, 10000), "长图基座尺寸应取实际布局矩形");
+  ok(near(b.cx, 600), "长图基座中心 x 应为 600，实得 " + b.cx);
+  ok(near(b.cy, 4880), "长图基座中心 y 应按滚动后真实矩形算得 4880，实得 " + b.cy);
+
+  // 打开/关闭路径不能再跳过长图
+  const play = extract("lbPlayIn");
+  ok(play.indexOf("if (lbz.long ||") < 0 && play.indexOf("if (lbz.long)") < 0,
+    "lbPlayIn 不应再跳过长图飞入动画");
+  ok(play.indexOf("lbFlyIn(lbzImg, from, false)") >= 0, "lbPlayIn 必须让长图也走 lbFlyIn");
+  const out = extract("lbFlyOut");
+  ok(out.indexOf("!lbz.long &&") < 0 && out.indexOf("!lbz.long&&") < 0,
+    "lbFlyOut 不应再把长图排除在节点选择外");
+  ok(/const node = v \|\| \(!lbzImg\.classList\.contains\("hidden"\)/.test(out),
+    "lbFlyOut 应在长图模式下也选择 lbzImg");
 }
 
 console.log(`lightboxMotion: ${n} 项全部通过`);

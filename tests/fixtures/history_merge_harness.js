@@ -44,6 +44,7 @@
 
   // ── 假后端 ───────────────────────────────────────────────
   var FIX = { items: [], bootstrap: null };
+  var AIREQS = [];
   var READS = [];                 // /api/read 调用记录（断言「滚动会推进已读水位」）
   function jsonResp(obj) {
     var copy = obj == null ? obj : JSON.parse(JSON.stringify(obj));
@@ -70,6 +71,61 @@
       if (u.indexOf("/api/emotions") === 0) return Promise.resolve(jsonResp({ items: [] }));
       if (u.indexOf("/api/profiles") === 0) {
         return Promise.resolve(jsonResp({ items: [], dir: "", exists: false, configured: false }));
+      }
+      if (u.indexOf("/api/profile?") === 0) {
+        return Promise.resolve(jsonResp(FIX.profile || {
+          uid: "12345", name: "甲", intro: "旧简介", last_update: "2026-12-01",
+          total: 3, created: "2026-01-01", highlights: ["坐标：北京"],
+          sections: [{ title: "档案卡", body: "- 坐标：北京" }], conc: { total: 0, items: [] },
+        }));
+      }
+      if (u.indexOf("/api/ai/settings") === 0) {
+        var aiopts = opts || {};
+        if (String(aiopts.method || "GET").toUpperCase() === "POST") {
+          var ab = {};
+          try { ab = JSON.parse(aiopts.body || "{}"); } catch (e) {}
+          AIREQS.push({ kind: "settings", body: ab });
+          var ai = FIX.aiInfo || {};
+          if (ab.base_url != null) ai.base_url = ab.base_url;
+          if (ab.model != null) ai.model = ab.model;
+          if (ab.http_proxy != null) ai.http_proxy = ab.http_proxy;
+          if (ab.api_key) { ai.api_key_configured = true; ai.api_key_source = "config"; ai.api_key_hint = "sk-…" + String(ab.api_key).slice(-4); }
+          if (ab.clear_api_key) { ai.api_key_configured = false; ai.api_key_source = "none"; ai.api_key_hint = ""; }
+          if (ab.tavily_api_key) { ai.tavily_configured = true; ai.tavily_source = "config"; ai.tavily_hint = "tv-…" + String(ab.tavily_api_key).slice(-4); }
+          if (ab.clear_tavily_key) { ai.tavily_configured = false; ai.tavily_source = "none"; ai.tavily_hint = ""; }
+          if (ab.profile_prompt) { ai.profile_prompt = String(ab.profile_prompt).trim(); ai.profile_prompt_is_default = false; }
+          if (ab.reset_profile_prompt) { ai.profile_prompt = ai.default_profile_prompt; ai.profile_prompt_is_default = true; }
+          ai.configured = !!(ai.api_key_configured && (ai.enabled !== false) && ai.base_url && ai.model);
+          ai.revision = "rev-" + AIREQS.length;
+          ai.saved = true;
+          FIX.aiInfo = ai;
+          return Promise.resolve(jsonResp(ai));
+        }
+        return Promise.resolve(jsonResp(FIX.aiInfo || {
+          ok: true, demo: false, can_edit: true, revision: "rev-0", message: "",
+          configured: false, enabled: true, base_url: "https://api.deepseek.com/v1",
+          model: "deepseek-flash", api_key_configured: false, api_key_hint: "",
+          api_key_source: "none", tavily_configured: false, tavily_hint: "",
+          tavily_source: "none", http_proxy: "", max_tokens: 2000,
+          profile_prompt: "默认提示词内容：请输出人物档案 Markdown。",
+          profile_prompt_is_default: true,
+          default_profile_prompt: "默认提示词内容：请输出人物档案 Markdown。",
+          profiles_dir: "D:/data/profiles", profiles_dir_exists: true, profiles_count: 1,
+        }));
+      }
+      if (u.indexOf("/api/profile-ai/candidates") === 0) {
+        return Promise.resolve(jsonResp(FIX.aiCandidates || { ok: true, items: [], total: 0 }));
+      }
+      if (u.indexOf("/api/profile-ai/update") === 0) {
+        var ub = {};
+        try { ub = JSON.parse((opts || {}).body || "{}"); } catch (e) {}
+        AIREQS.push({ kind: "update", body: ub });
+        var up = FIX.aiUpdateResult || {
+          ok: true, uid: String(ub.uid || "12345"), name: "甲",
+          message: "已更新 甲 的人物档案（旧版已备份）", backup: "12345-20261220-000000.md",
+          ai_revision: "rev-update", profile: { uid: String(ub.uid || "12345"), name: "甲", last_update: "2026-12-20", intro: "更新后" },
+        };
+        return Promise.resolve(jsonResp(up));
       }
       if (u.indexOf("/api/status") === 0) {
         return Promise.resolve(jsonResp({ live: { connected: false, state: "idle" } }));
@@ -137,9 +193,8 @@
         JSON.stringify({ "111": { mode: "drop", ids: [{ id: 11, name: "甲" }] } }));
     }
     if (SC === "hiddenTailRead") {
-      // 打开精简折叠：末尾的打招呼会被折叠、防诈提醒会被隐藏
-      localStorage.setItem("wcd.compact", "1");
-      localStorage.setItem("wcd.hidefraud", "1");
+      // 末尾的打招呼默认折叠；这里把防诈提醒显式设为隐藏（v3）
+      localStorage.setItem("wcd.present", JSON.stringify({ v: 3, reduce: { "sys:fraud": "hide" } }));
     }
   } catch (e) {}
 
@@ -608,6 +663,325 @@
       boundaryTop: br ? Math.round((br.top - lr.top) * 10) / 10 : null,
       boundaryMid: boundary.mid,
       msgCount: listNode().querySelectorAll(".msg").length,
+    };
+  });
+
+  // 阅读位置=最新：胶囊初始固定，向上滚时按阅读进度逐条递减，滑到第一条未读以上后归零
+  function latestPillFix(unreadN) {
+    var nUnread = unreadN || 10;
+    var items = [];
+    for (var s = 0; s <= 39; s++) items.push(mkMsg(s, "第 " + s + " 条测试消息，用来撑出滚动高度。"));
+    FIX.items = items;
+    var b = groupsFix();
+    b.read = { 111: BASE + (39 - nUnread) * 1000, 222: 0 };
+    b.groups[0].unread = nUnread;
+    b.groups[0].total = 40;
+    FIX.bootstrap = b;
+    return items;
+  }
+  function pillSnap() {
+    var p = document.getElementById("new-pill");
+    var n = document.getElementById("new-pill-n");
+    var up = document.getElementById("new-pill-first");
+    var dn = document.getElementById("new-pill-latest");
+    var sc = scNode();
+    return {
+      count: n ? n.textContent : null,
+      hidden: p ? p.classList.contains("hidden") : null,
+      upHidden: up ? up.classList.contains("hidden") : null,
+      downHidden: dn ? dn.classList.contains("hidden") : null,
+      scrollTop: Math.round(sc.scrollTop),
+      atBottom: sc.scrollHeight - sc.scrollTop - sc.clientHeight < 3,
+    };
+  }
+  def("latestPillScroll", async function () {
+    latestPillFix();
+    await booted();
+    await uiSettled();
+    var sc = scNode();
+    var out = { initial: pillSnap(), seq: [] };
+    for (var k = 0; k < 24; k++) {
+      sc.scrollTop = Math.max(0, sc.scrollTop - 70);
+      sc.dispatchEvent(new Event("scroll"));
+      window.__wcd.pillRefresh();        // 夹具环境 RAF 不跑：直接同步刷新（真实页面由 scroll→RAF 触发）
+      await wait(60);
+      out.seq.push(pillSnap());
+      if (out.seq[out.seq.length - 1].count === "0") break;
+    }
+    return out;
+  });
+  // 8b. 左侧群列表排序：按最新消息时间倒序；同时间保持原配置顺序；收到最新消息后立刻重排
+  def("groupOrder", async function () {
+    var items = [mkMsg(1, "旧消息")];
+    FIX.items = items;
+    var b = groupsFix();
+    b.groups[0].last_ts = BASE + 1000;
+    b.groups[0].preview = "旧消息";
+    b.groups[1].last_ts = BASE + 5000;
+    b.groups[1].preview = "群二最新";
+    b.read = { 111: BASE + 999999, 222: BASE + 999999 };
+    FIX.bootstrap = b;
+    await booted();
+    await uiSettled();
+    function names() {
+      return Array.prototype.map.call(
+        document.querySelectorAll(".group-item:not(.merged-item) .g-name"),
+        function (n) { return n.textContent.trim(); });
+    }
+    var before = names();
+    push(G1, [mkMsg(20, "群一新消息")]);
+    await wait(350);
+    var after = names();
+    return { before: before, after: after };
+  });
+
+  // 8c. 自己发出的消息不算新消息：不弹「以下是新消息」线/未读胶囊
+  def("ownMsgNotNew", async function () {
+    var items = buildMsgs(0, 5);
+    FIX.items = items;
+    var b = groupsFix();
+    b.groups[0].last_ts = BASE + 5000;
+    b.groups[0].preview = "第 5 条测试消息";
+    b.groups[0].unread = 0;
+    b.read = { 111: BASE + 5000, 222: BASE + 999999 };
+    b.send = { enabled: true, own_uid: 77, own_name: "我" };
+    FIX.bootstrap = b;
+    await booted();
+    await uiSettled();
+    var before = !!listNode().querySelector(".seen-mark");
+    push(G1, [mkMsg(20, "我自己发的消息", { sender_id: 77, sender_name: "我" })]);
+    await wait(500);
+    var markAfter = !!listNode().querySelector(".seen-mark");
+    var pill = document.getElementById("new-pill");
+    var pillShown = !!(pill && !pill.classList.contains("hidden") &&
+      getComputedStyle(pill).display !== "none");
+    var dbg = window.__wcd && window.__wcd.pillDbg ? window.__wcd.pillDbg() : null;
+    return { before: before, markAfter: markAfter, pillShown: pillShown, pillDbg: dbg };
+  });
+
+  // 8d. 设置 → AI 与人物：AI Key 配置、说明、提示词编辑、选择成员用 AI 更新档案
+  def("aiSettingsUi", async function () {
+    FIX.items = [mkMsg(1, "旧消息")];
+    var b = groupsFix();
+    b.groups[0].last_ts = BASE + 1000;
+    b.ai = { configured: false, tavily: false, model: "" };
+    FIX.bootstrap = b;
+    await booted();
+    await uiSettled();
+    // 1) AI 面板未配置提示 → 打开设置对应分类
+    var aiBtn = document.getElementById("btn-ai");
+    if (aiBtn) aiBtn.click();
+    await wait(300);
+    var warn = document.querySelector("#ai-chat .ai-warn");
+    var openFromAi = document.getElementById("ai-open-ai-settings");
+    var warnText = warn ? warn.textContent : "";
+    if (openFromAi) openFromAi.click();
+    await wait(300);
+    var dlg = document.getElementById("settings-dialog");
+    var dlgOpen1 = !!(dlg && dlg.open);
+    var aiTabActive = !!document.querySelector('#st-nav [data-st-tab="ai"].is-active');
+    // 等 AI 配置与候选加载
+    for (var i = 0; i < 40; i++) {
+      var sel = document.getElementById("st-pf-target");
+      if (sel && sel.options.length > 1) break;
+      await wait(50);
+    }
+    FIX.aiInfo = FIX.aiInfo || {
+      ok: true, demo: false, can_edit: true, revision: "rev-0", message: "",
+      configured: false, enabled: true, base_url: "https://api.deepseek.com/v1",
+      model: "deepseek-flash", api_key_configured: false, api_key_hint: "",
+      api_key_source: "none", tavily_configured: false, tavily_hint: "",
+      tavily_source: "none", http_proxy: "", max_tokens: 2000,
+      profile_prompt: "默认提示词内容：请输出人物档案 Markdown。",
+      profile_prompt_is_default: true,
+      default_profile_prompt: "默认提示词内容：请输出人物档案 Markdown。",
+      profiles_dir: "D:/data/profiles", profiles_dir_exists: true, profiles_count: 1,
+    };
+    FIX.aiCandidates = FIX.aiCandidates || {
+      ok: true, total: 2, profiles_dir: "D:/data/profiles", profiles_dir_exists: true,
+      items: [
+        { uid: "12345", name: "甲", total: 3, last_ts: 1, groups: [{ gid: 111, name: "示例群聊", count: 3 }], has_profile: true, profile_last_update: "2026-12-01" },
+        { uid: "22222", name: "乙", total: 100, last_ts: 2, groups: [{ gid: 111, name: "示例群聊", count: 100 }], has_profile: false },
+      ],
+    };
+    // 重新打开设置以加载上面填的假数据（真实环境打开时接口直接返回）
+    var closeBtn = document.getElementById("st-close");
+    if (closeBtn) closeBtn.click();
+    await wait(100);
+    var openBtn = document.getElementById("btn-open-settings");
+    if (openBtn) openBtn.click();
+    await wait(200);
+    var nav = document.querySelector('#st-nav [data-st-tab="ai"]');
+    if (nav) nav.click();
+    for (var j = 0; j < 60; j++) {
+      var pv = document.querySelector('#st-pf-prompt');
+      if (pv && pv.value && pv.value.indexOf("默认提示词") >= 0) break;
+      await wait(50);
+    }
+    var promptEl = document.getElementById("st-pf-prompt");
+    var selEl = document.getElementById("st-pf-target");
+    var initial = {
+      dialogOpen: !!(dlg && dlg.open),
+      state: (document.getElementById("st-ai-state") || {}).textContent || "",
+      base: (document.getElementById("st-ai-base") || {}).value || "",
+      model: (document.getElementById("st-ai-model") || {}).value || "",
+      prompt: promptEl ? promptEl.value : "",
+      targetInfo: (document.getElementById("st-pf-target-info") || {}).textContent || "",
+      targetUid: selEl ? selEl.value : "",
+      dir: (document.getElementById("st-pf-dir") || {}).textContent || "",
+    };
+    // 2) 填写 API Key 并保存
+    var keyEl = document.getElementById("st-ai-key");
+    if (keyEl) keyEl.value = "sk-test-abcdef1234";
+    var saveBtn = document.getElementById("st-ai-save");
+    if (saveBtn) saveBtn.click();
+    for (var k = 0; k < 40; k++) {
+      if (AIREQS.some(function (r) { return r.kind === "settings"; })) break;
+      await wait(50);
+    }
+    await wait(150);
+    var afterSave = {
+      status: (document.getElementById("st-ai-save-status") || {}).textContent || "",
+      state: (document.getElementById("st-ai-state") || {}).textContent || "",
+      keyValue: (document.getElementById("st-ai-key") || {}).value || "",
+      keyPlaceholder: (document.getElementById("st-ai-key") || {}).placeholder || "",
+      keyHint: (document.getElementById("st-ai-key-hint") || {}).textContent || "",
+      lastReq: AIREQS.filter(function (r) { return r.kind === "settings"; }).pop() || null,
+    };
+    // 3) 修改提示词并保存，再恢复默认
+    if (promptEl) promptEl.value = "自定义提示词ABC";
+    var psBtn = document.getElementById("st-pf-prompt-save");
+    if (psBtn) psBtn.click();
+    await wait(200);
+    var afterPromptSave = {
+      status: (document.getElementById("st-pf-prompt-status") || {}).textContent || "",
+      lastReq: AIREQS.filter(function (r) { return r.kind === "settings"; }).pop() || null,
+    };
+    var prBtn = document.getElementById("st-pf-prompt-reset");
+    if (prBtn) prBtn.click();
+    await wait(200);
+    var afterReset = {
+      prompt: promptEl ? promptEl.value : "",
+      status: (document.getElementById("st-pf-prompt-status") || {}).textContent || "",
+      lastReq: AIREQS.filter(function (r) { return r.kind === "settings"; }).pop() || null,
+    };
+    // 4) 选择候选并用 AI 更新档案
+    if (selEl) {
+      selEl.value = "12345";
+      selEl.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await wait(80);
+    var updBtn = document.getElementById("st-pf-update");
+    var beforeUpdateDisabled = updBtn ? updBtn.disabled : null;
+    if (updBtn) updBtn.click();
+    for (var m = 0; m < 60; m++) {
+      if (AIREQS.some(function (r) { return r.kind === "update"; })) break;
+      await wait(50);
+    }
+    await wait(250);
+    var afterUpdate = {
+      status: (document.getElementById("st-pf-update-status") || {}).textContent || "",
+      targetInfo: (document.getElementById("st-pf-target-info") || {}).textContent || "",
+      req: AIREQS.filter(function (r) { return r.kind === "update"; }).pop() || null,
+      disabled: updBtn ? updBtn.disabled : null,
+    };
+    // 5) 从设置进入人物档案详情，点详情页「AI 更新档案」入口（不传 prompt，用已保存提示词）
+    var viewBtn = document.getElementById("st-pf-view");
+    var viewHidden = viewBtn ? viewBtn.hidden : null;
+    if (viewBtn && !viewBtn.hidden) viewBtn.click();
+    await wait(350);
+    var detailEl = document.getElementById("pf-detail");
+    var detailShown = !!(detailEl && !detailEl.classList.contains("hidden") && detailEl.textContent.includes("甲"));
+    var detailAiBtn = document.getElementById("pf-ai-update");
+    var prevUpdates = AIREQS.filter(function (r) { return r.kind === "update"; }).length;
+    if (detailAiBtn) detailAiBtn.click();
+    for (var n = 0; n < 60; n++) {
+      if (AIREQS.filter(function (r) { return r.kind === "update"; }).length > prevUpdates) break;
+      await wait(50);
+    }
+    await wait(300);
+    var detailUpdateReq = AIREQS.filter(function (r) { return r.kind === "update"; }).pop() || null;
+    var detailAfter = {
+      viewHidden: viewHidden,
+      detailShown: detailShown,
+      hasBtn: !!detailAiBtn,
+      req: detailUpdateReq,
+      btnText: (document.getElementById("pf-ai-update") || {}).textContent || "",
+      btnDisabled: (document.getElementById("pf-ai-update") || {}).disabled,
+    };
+    return {
+      warnText: warnText, openFromAi: !!openFromAi,
+      dlgOpen1: dlgOpen1, aiTabActive: aiTabActive,
+      navCount: document.querySelectorAll("#st-nav [data-st-tab]").length,
+      initial: initial, afterSave: afterSave, afterPromptSave: afterPromptSave,
+      afterReset: afterReset, beforeUpdateDisabled: beforeUpdateDisabled, afterUpdate: afterUpdate,
+      detail: detailAfter,
+    };
+  });
+
+  def("latestFarBtn", async function () {
+    var items = [], s;
+    for (s = 0; s <= 139; s++) items.push(mkMsg(s, "第 " + s + " 条测试消息，用来撑出滚动高度。"));
+    FIX.items = items;
+    var b = groupsFix();
+    b.read = { 111: BASE + 999999, 222: 0 };
+    b.groups[0].unread = 0;
+    b.groups[0].total = 140;
+    FIX.bootstrap = b;
+    await booted();
+    await uiSettled();
+    var sc = scNode();
+    var btn = document.getElementById("latest-btn");
+    function snap() {
+      return {
+        hidden: !btn || btn.classList.contains("hidden"),
+        text: btn ? btn.textContent.trim() : null,
+        gap: scGap(),
+      };
+    }
+    function scrollToIndex(i) {
+      var m = st().items[i];
+      var n = listNode().querySelector('.msg[data-mid="' + m.mid + '"]');
+      if (!n) return;
+      var sr = sc.getBoundingClientRect(), nr = n.getBoundingClientRect();
+      sc.scrollTop += Math.round(nr.top - sr.top);
+      sc.dispatchEvent(new Event("scroll"));
+    }
+    scrollToIndex(45);            // 距最新 139-45=94 条，未超过 100
+    await wait(450);
+    var at94 = snap();
+    scrollToIndex(20);            // 距最新 139-20=119 条
+    await wait(450);
+    var at119 = snap();
+    if (btn) btn.click();
+    await wait(1100);
+    var afterClick = snap();
+    return { at94: at94, at119: at119, afterClick: afterClick };
+  });
+
+  def("latestPillJump", async function () {
+    var items = latestPillFix(30);
+    await booted();
+    await uiSettled();
+    var sc = scNode();
+    var before = pillSnap();
+    sc.scrollTop = Math.max(0, sc.scrollTop - 120);
+    sc.dispatchEvent(new Event("scroll"));
+    window.__wcd.pillRefresh();
+    await wait(120);
+    var afterScroll = pillSnap();
+    var btn = document.getElementById("new-pill-first");
+    if (btn) btn.click();
+    await wait(600);
+    var first = items[10];
+    var fn = listNode().querySelector('.msg[data-mid="' + first.mid + '"]');
+    var sr = scNode().getBoundingClientRect();
+    var fr = fn ? fn.getBoundingClientRect() : null;
+    return {
+      before: before, afterScroll: afterScroll, afterClick: pillSnap(),
+      firstMid: first.mid, targetFound: !!fn,
+      targetTop: fr ? Math.round((fr.top - sr.top) * 10) / 10 : null,
+      flash: fn ? fn.classList.contains("flash") : null,
     };
   });
 

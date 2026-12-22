@@ -37,9 +37,10 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import (aihelper, config_store, favorites, group_settings, linkpreview,
-               official_stickers, profiles, quoting, readstate, send, settings,
+from . import (aihelper, ai_settings, config_store, favorites, group_settings, linkpreview,
+               official_stickers, profile_ai, profiles, quoting, readstate, send, settings,
                stickers, store, update, version, videofix, weibo_groups)
+from . import storage as storage_mod
 from .imaging import heic_to_jpeg, is_heif
 from weibo_im import crawler as bundled_crawler
 from .live import LiveClient
@@ -50,6 +51,9 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     datefmt="%H:%M:%S")
 log = logging.getLogger("weibochatdesk")
+
+# 上次在设置里修改了归档位置：在打开任何数据库连接之前完成迁移
+storage_mod.migrate_pending()
 
 CFG = settings.get()
 DEMO = bool(CFG.get("demo_mode"))
@@ -467,6 +471,7 @@ async def _startup_catchup():
         return
     now_ms = int(time.time() * 1000)
     snap = STARTUP_SNAP or {}
+    todo: list[int] = []
     for gid in CFG["watched_gids"]:
         try:
             stale_ms = int(CFG.get("catchup_stale_seconds") or 30) * 1000
@@ -485,14 +490,29 @@ async def _startup_catchup():
                 log.info("startup catch-up 跳过 gid=%s（%s）", gid, why)
                 continue
             log.info("startup catch-up gid=%s（%s）", gid, why)
+            todo.append(int(gid))
+        except Exception as e:
+            log.warning("startup catch-up gid=%s: %s", gid, e)
+    # 多群：先把每个群最新一页都入库/推送（`on_new` 会广播 messages），
+    # 再逐群翻旧历史；否则合并视图的第 2 个群最新消息要等第 1 个群翻完才出现。
+    prefetched: dict[int, int] = {}
+    if len(todo) > 1:
+        try:
+            fn = getattr(PIPELINE, "prefetch_newest", None)
+            if fn:
+                prefetched = await run_in_threadpool(fn, todo) or {}
+        except Exception as e:
+            log.debug("startup prefetch_newest: %s", e)
+    for gid in todo:
+        try:
             res = await run_in_threadpool(PIPELINE.catch_up, gid, 20)
+            extra = int(prefetched.get(int(gid)) or 0)
+            total_new = int(res.get("new") or 0) + extra
             log.info("startup catch-up gid=%s new=%s status=%s",
-                     gid, res.get("new"), res.get("status"))
-            # 补抓只写库、不经过实时推送，已打开的页面看不到这些消息（首次安装时
-            # 页面几乎是空的）。这里主动广播一次，前端据此重新加载当前视图。
-            n = int(res.get("new") or 0)
-            if n:
-                _emit_threadsafe({"type": "sync", "gid": gid, "new": n,
+                     gid, total_new, res.get("status"))
+            # 补抓写库会经 on_new 增量推送 messages；sync 事件仍按原逻辑广播给页面做校准/提示
+            if total_new:
+                _emit_threadsafe({"type": "sync", "gid": gid, "new": total_new,
                                   "status": res.get("status") or "ok",
                                   "auto": True, "boot": True})
         except Exception as e:
@@ -695,6 +715,10 @@ _GROUP_ROLES: dict = {}          # gid -> (ts, {owner, admins, guests})
 _GROUP_ROLES_TTL = 6 * 3600
 _GROUP_MEMBERS: dict = {}        # gid -> (ts, 全量成员)
 _GROUP_MEMBERS_TTL = 600
+_GROUP_NICKS: dict = {}          # gid -> (ts, {uid: 群昵称})
+_GROUP_NICKS_TTL = 600
+_GROUP_TITLES: dict = {}         # gid -> (ts, {uid: [头衔]})
+_GROUP_TITLES_TTL = 30
 _GROUP_LOCK = threading.Lock()
 
 
@@ -711,6 +735,8 @@ def _id_list(v) -> list[int]:
 
 
 def _parse_group_roles(d: dict) -> dict:
+    if group_settings._native is not None:
+        return json.loads(group_settings._native.directory(json.dumps(d, ensure_ascii=False), "roles"))
     return {
         "owner": int(d.get("owner") or 0),
         "admins": _id_list(d.get("admins")),
@@ -719,6 +745,8 @@ def _parse_group_roles(d: dict) -> dict:
 
 
 def _parse_group_members(d: dict) -> dict:
+    if group_settings._native is not None:
+        return json.loads(group_settings._native.directory(json.dumps(d, ensure_ascii=False), "members"))
     roles = _parse_group_roles(d)
     owner = roles["owner"]
     admins = set(roles["admins"])
@@ -831,6 +859,53 @@ def _group_roles_get() -> tuple[dict, dict, dict]:
     return owners, admins, guests
 
 
+def _fetch_group_nicks(gid: int) -> dict:
+    cookie, _src = settings.read_cookie()
+    if not cookie:
+        raise RuntimeError("cookie missing")
+    session = bundled_crawler.make_session(cookie)
+    raw = bundled_crawler.fetch_group_nicks(session, gid)
+    out = {}
+    for x in (raw.get("nick_infos") or []):
+        try:
+            uid = int(x.get("uid") or 0)
+        except (TypeError, ValueError):
+            continue
+        nick = str(x.get("nick") or "").strip()
+        if uid and nick:
+            out[str(uid)] = nick[:40]
+    return out
+
+
+def _group_meta_get(gid: int) -> dict:
+    """群昵称 + 当前佩戴中的头衔（供消息署名旁显示）。"""
+    key = str(gid)
+    now = time.time()
+    with _GROUP_LOCK:
+        hit = _GROUP_NICKS.get(key)
+        nicks = hit[1] if hit and now - hit[0] < _GROUP_NICKS_TTL else None
+    if nicks is None:
+        try:
+            nicks = _fetch_group_nicks(gid)
+            with _GROUP_LOCK:
+                _GROUP_NICKS[key] = (time.time(), nicks)
+        except Exception as e:
+            log.debug("group nicks %s: %s", gid, e)
+            nicks = (hit[1] if hit else {}) or {}
+    with _GROUP_LOCK:
+        th = _GROUP_TITLES.get(key)
+        titles = th[1] if th and now - th[0] < _GROUP_TITLES_TTL else None
+    if titles is None:
+        try:
+            titles = store.active_titles(gid)
+            with _GROUP_LOCK:
+                _GROUP_TITLES[key] = (time.time(), titles)
+        except Exception as e:
+            log.debug("group titles %s: %s", gid, e)
+            titles = (th[1] if th else {}) or {}
+    return {"gid": gid, "nicks": nicks, "titles": titles}
+
+
 def _group_members_get(gid: int, fallback: bool = True):
     """群成员全量（官方 API，10 分钟缓存）；失败时可选回落到本地发言人。"""
     key = str(gid)
@@ -875,6 +950,93 @@ def _group_members_get(gid: int, fallback: bool = True):
     return data
 
 
+_VIEW_STATE_LOCK = threading.Lock()
+
+
+def _view_state_path() -> Path:
+    try:
+        dbp = CFG.get("db_path") or settings.get().get("db_path") or ""
+        if dbp:
+            return Path(dbp).parent / "view_state.json"
+    except Exception:
+        pass
+    return settings.TOOL_ROOT / "data" / "view_state.json"
+
+
+def _view_state_read() -> dict:
+    try:
+        obj = json.loads(_view_state_path().read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) and not isinstance(obj, list) else {}
+    except Exception:
+        return {}
+
+
+def _view_state_write(mapping: dict, last: str = "", last_ts: int = 0) -> None:
+    if not isinstance(mapping, dict):
+        raise ValueError("posmap must be an object")
+    if len(mapping) > 200:
+        raise ValueError("too many entries")
+    doc = {"v": 1, "posmap": mapping, "last": str(last or "")[:32],
+           "last_ts": int(last_ts or 0)}
+    data = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+    if len(data) > 256 * 1024:
+        raise ValueError("view state too large")
+    path = _view_state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _VIEW_STATE_LOCK:
+        fd, tmp = tempfile.mkstemp(prefix=".view_state.", dir=str(path.parent))
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+            os.close(fd)
+            os.replace(tmp, str(path))
+        except Exception:
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+            raise
+
+
+async def api_view_state(request):
+    """阅读位置 + 当前视图跨重启文件（与桌面 Rust 版同口径；localStorage 的兜底备份）。
+
+    GET  -> {"view_state": {...}}
+    POST -> body {"posmap": {...}, "last": "<gid|merge>", "last_ts": ms}
+            原子写入数据目录 view_state.json
+    放在服务端文件里，不再依赖 WebView2 localStorage 在进程被退出时是否来得及刷盘。
+    """
+    if request.method == "GET":
+        return JSONResponse({"view_state": await run_in_threadpool(_view_state_read)},
+                            headers={"Cache-Control": "no-store"})
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict) or not isinstance(body.get("posmap"), dict):
+        return JSONResponse({"error": "posmap 必须是 JSON 对象", "code": "bad_request"},
+                            status_code=400)
+    last_raw = body.get("last")
+    if last_raw is not None and not isinstance(last_raw, str):
+        return JSONResponse({"error": "last 必须是字符串", "code": "bad_request"}, status_code=400)
+    try:
+        last_ts = int(body.get("last_ts") or 0)
+    except Exception:
+        last_ts = 0
+    try:
+        await run_in_threadpool(_view_state_write, body["posmap"], last_raw or "", last_ts)
+    except ValueError as e:
+        return JSONResponse({"error": str(e), "code": "bad_request"}, status_code=400)
+    except Exception as e:
+        log.warning("view_state write: %s", e)
+        return JSONResponse({"error": "保存阅读位置失败"}, status_code=500)
+    return JSONResponse({"ok": True})
+
+
 async def api_bootstrap(request):
     read = readstate.get_all()
     groups = []
@@ -913,6 +1075,8 @@ async def api_bootstrap(request):
         "update": None if DEMO else update.cached(),
         "server_time": int(time.time() * 1000), "started_at": _STARTED_AT,
         "instance": INSTANCE_ID,
+        # 阅读位置（存在数据目录 view_state.json；比 localStorage 更耐异常退出）
+        "view_state": await run_in_threadpool(_view_state_read),
     })
 
 
@@ -945,6 +1109,26 @@ async def api_bymids(request):
     mids = [m.strip() for m in (p.get("mids") or "").split(",") if m.strip()]
     items = await run_in_threadpool(store.by_mids, mids) if mids else []
     return JSONResponse({"items": items})
+
+async def api_raw(request):
+    """取单条消息的接口原文与原始 JSON（「查看原文」弹窗用，只读）。"""
+    p = request.query_params
+    try:
+        gid = int(p.get("gid") or 0)
+    except Exception:
+        gid = 0
+    mid = str(p.get("mid") or "").strip()
+    if not gid or not mid or len(mid) > 64:
+        return JSONResponse({"error": "gid and mid required"}, status_code=400)
+    rows = await run_in_threadpool(store.raw_by_mids, gid, [mid])
+    if not rows:
+        return JSONResponse({"error": "message not found"}, status_code=404)
+    row = rows[0]
+    return JSONResponse({
+        "gid": gid, "mid": str(row.get("mid") or mid),
+        "raw_text": store.raw_text_of(row),
+        "raw_json": str(row.get("raw_json") or ""),
+    })
 
 
 async def api_internal_shutdown(request):
@@ -1158,6 +1342,15 @@ async def api_group_members(request):
     return JSONResponse(data)
 
 
+async def api_group_meta(request):
+    """群昵称 + 当前佩戴中的头衔（轻量接口，供消息署名旁显示）。"""
+    gid = _int(request.query_params, "gid")
+    if not gid:
+        return JSONResponse({"error": "gid required"}, status_code=400)
+    data = await run_in_threadpool(_group_meta_get, gid)
+    return JSONResponse(data)
+
+
 async def api_stats(request):
     gid = _int(request.query_params, "gid")
     if not gid:
@@ -1310,15 +1503,29 @@ async def api_sync(request):
     except Exception:
         pass
     results = []
+    # 多群：先抓一遍每个群的最新一页，让所有群的最新消息尽快上屏/推送，
+    # 再逐群做深度补抓（与桌面 Rust 版 prefetch_newest 同口径；单群跳过，减少一次重复请求）。
+    prefetched: dict[int, int] = {}
+    if len(gids) > 1:
+        try:
+            fn = getattr(PIPELINE, "prefetch_newest", None)
+            if fn:
+                prefetched = await run_in_threadpool(fn, gids) or {}
+        except Exception as e:
+            log.debug("sync prefetch_newest: %s", e)
     for gid in gids:
+        extra = int(prefetched.get(int(gid)) or 0)
         try:
             res = await run_in_threadpool(PIPELINE.catch_up, gid, 50)
+            if extra:
+                res = dict(res)
+                res["new"] = int(res.get("new") or 0) + extra
             results.append(res)
         except CookieExpiredError as e:
-            results.append({"gid": gid, "new": 0, "status": "error",
+            results.append({"gid": gid, "new": extra, "status": "error",
                             "partial": False, "error": str(e)})
         except Exception as e:
-            results.append({"gid": gid, "new": 0, "status": "error",
+            results.append({"gid": gid, "new": extra, "status": "error",
                             "partial": False, "error": f"{type(e).__name__}: {e}"})
     return JSONResponse({
         "results": results,
@@ -1462,6 +1669,128 @@ def _gs_drift(snap) -> str:
         return ""
     return ("磁盘配置里的凭证来源、数据库路径、抓取项目目录、演示模式或证书校验"
             "已与当前运行配置不同。请先重启服务，让新配置生效后再编辑监控群。")
+
+
+async def api_storage(request):
+    """GET 查看归档路径；POST {path} 修改归档保存位置（重启后迁移生效）。"""
+    if not _gs_request_ok(request):
+        return _gs_error("forbidden", "forbidden", 403)
+    if request.method == "GET":
+        try:
+            return _gs_json(await run_in_threadpool(storage_mod.info))
+        except Exception as e:
+            log.warning("读取归档位置失败：%s", type(e).__name__)
+            return _gs_error("storage_unavailable", "读取归档位置失败，请检查配置。", 500)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        res = await run_in_threadpool(storage_mod.save_path, body.get("path"))
+    except storage_mod.StorageError as e:
+        return _gs_error(e.code, str(e), e.status)
+    except Exception as e:
+        log.warning("保存归档位置失败：%s", type(e).__name__)
+        return _gs_error("storage_unavailable", "保存归档位置失败，请检查目录权限或配置。", 500)
+    return _gs_json(res)
+
+
+async def api_storage_pick(request):
+    """POST {current}：弹出系统文件夹选择框，返回自动拼好默认文件名的完整路径。"""
+    if not _gs_request_ok(request):
+        return _gs_error("forbidden", "forbidden", 403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    try:
+        res = await run_in_threadpool(storage_mod.pick_directory, body.get("current"))
+    except storage_mod.StorageError as e:
+        return _gs_error(e.code, str(e), e.status)
+    except Exception as e:
+        log.warning("选择归档目录失败：%s", type(e).__name__)
+        return _gs_error("pick_failed", "无法打开文件夹选择窗口，请稍后重试。", 500)
+    return _gs_json(res)
+
+
+async def api_ai_settings(request):
+    """GET：AI 配置状态（Key 只回打码提示）；POST：保存 AI 配置 / 人物档案提示词。"""
+    if not _gs_request_ok(request):
+        return _gs_error("forbidden", "forbidden", 403)
+    if request.method == "GET":
+        try:
+            res = await run_in_threadpool(ai_settings.info)
+        except Exception as e:
+            log.warning("读取 AI 配置失败：%s", type(e).__name__)
+            return _gs_error("ai_settings_error", "读取 AI 配置失败。", 500)
+        return _gs_json(res)
+    try:
+        body = await request.json()
+    except Exception:
+        return _gs_error("bad_request", "请求体必须是 JSON 对象", 400)
+    if not isinstance(body, dict):
+        return _gs_error("bad_request", "请求体必须是 JSON 对象", 400)
+    base_rev = str(body.get("base_revision") or "")
+    try:
+        res = await run_in_threadpool(ai_settings.save_fields, body, base_revision=base_rev)
+    except ai_settings.AISettingsError as e:
+        return _gs_error(e.code, str(e), e.status)
+    except Exception as e:
+        log.warning("保存 AI 配置失败：%s", type(e).__name__)
+        return _gs_error("write_failed", "AI 配置写入失败，请稍后重试。", 500)
+    return _gs_json(res)
+
+
+async def api_profile_ai_candidates(request):
+    if not _gs_request_ok(request):
+        return _gs_error("forbidden", "forbidden", 403)
+    try:
+        res = await run_in_threadpool(profile_ai.candidates)
+    except Exception as e:
+        log.warning("读取人物档案候选失败：%s", type(e).__name__)
+        return _gs_error("candidates_failed", "读取人物列表失败。", 500)
+    return _gs_json(res)
+
+
+async def api_profile_ai_update(request):
+    """POST {uid, prompt?}：用已配置的 AI 服务与提示词更新人物档案。"""
+    if not _gs_request_ok(request):
+        return _gs_error("forbidden", "forbidden", 403)
+    try:
+        body = await request.json()
+    except Exception:
+        return _gs_error("bad_request", "请求体必须是 JSON 对象", 400)
+    if not isinstance(body, dict):
+        return _gs_error("bad_request", "请求体必须是 JSON 对象", 400)
+    uid = str(body.get("uid") or "").strip()
+    if not (uid.isdigit() and len(uid) >= 5):
+        return _gs_error("bad_uid", "请先选择要更新的人物。", 400)
+    prompt = body.get("prompt")
+    if prompt is not None and not isinstance(prompt, str):
+        return _gs_error("invalid_prompt", "提示词必须是文本。", 400)
+    prompt = str(prompt or "").strip()
+    saved_ai = None
+    if prompt:
+        try:
+            saved_ai = await run_in_threadpool(
+                ai_settings.save_fields, {"profile_prompt": prompt},
+                base_revision=str(body.get("base_revision") or ""))
+        except ai_settings.AISettingsError as e:
+            return _gs_error(e.code, str(e), e.status)
+    try:
+        res = await run_in_threadpool(profile_ai.update_profile, uid, prompt or None)
+    except profile_ai.ProfileAIError as e:
+        return _gs_error(e.code, str(e), e.status)
+    except Exception as e:
+        log.warning("AI 更新人物档案失败：%s", type(e).__name__)
+        return _gs_error("profile_ai_failed", "AI 更新人物档案失败，请稍后重试。", 500)
+    if saved_ai and saved_ai.get("revision"):
+        res["ai_revision"] = saved_ai.get("revision")
+    return _gs_json(res)
 
 
 async def api_group_settings(request):
@@ -2492,7 +2821,8 @@ async def media_file(request):
 
 _PROXY_ALLOW = ("sinaimg.cn", "sina.com.cn", "sina.com", "weibo.com", "weibo.cn",
                 "sinajs.cn", "weibocdn.com", "image.storage.weibo.com",
-                "qpic.cn")   # 微信公众号文章封面/配图（mmbiz.qpic.cn）
+                "qpic.cn",    # 微信公众号文章封面/配图（mmbiz.qpic.cn）
+                "hdslb.com")  # B 站封面图（i0/i1/i2.hdslb.com）
 
 # 需要、也有权收到微博 Cookie 的主机（接口 + 聊天媒体）。图床/CDN
 # （sinaimg / sinajs / weibocdn / qpic）不需要登录态，带上就等于把 Cookie
@@ -3073,7 +3403,16 @@ async def api_linkpreview(request):
                                  or linkpreview.is_youtube_url(str(cached.get("url") or ""))))
                 # v2 起微博预览带视频 page_info；旧缓存没有 video，按新解析器重抓一次
                 stale_wb = cached.get("kind") == "weibo" and cached.get("v", 0) < 2
-                if not stale_yt and not stale_wb:
+                # X/Twitter：旧解析会把 JS 壳页面（标题只有 "X"）缓存下来，按新 oEmbed 解析器重抓
+                stale_x = (linkpreview.is_twitter_url(u)
+                           and (cached.get("title") == "X"
+                                or "JavaScript is disabled" in str(cached.get("text") or "")))
+                # 抖音：旧解析拿到的是空卡片（桌面 UA 被打回 SPA 壳），按新的分享页解析重抓
+                stale_dy = (linkpreview.is_douyin_url(u) and cached.get("kind") != "douyin"
+                            and not (cached.get("title") or cached.get("desc")))
+                # B 站：旧解析只有 og 标签里那串拼接文案（播放量 25325、弹幕量 17…），按结构化接口重抓
+                stale_bili = (linkpreview.is_bilibili_url(u) and cached.get("kind") != "bilibili")
+                if not stale_yt and not stale_wb and not stale_x and not stale_dy and not stale_bili:
                     return JSONResponse(cached)
         except Exception:
             pass
@@ -4163,6 +4502,7 @@ routes = [
     Route("/api/search/facets", api_search_facets),
     Route("/api/members", api_members),
     Route("/api/group_members", api_group_members),
+    Route("/api/group_meta", api_group_meta),
     Route("/api/stats", api_stats),
     Route("/api/profiles", api_profiles),
     Route("/api/profile", api_profile),
@@ -4172,6 +4512,11 @@ routes = [
     Route("/api/sync", api_sync, methods=["POST"]),
     Route("/api/groups/settings", api_group_settings, methods=["GET"]),
     Route("/api/groups/settings", api_group_settings_save, methods=["POST"]),
+    Route("/api/storage", api_storage, methods=["GET", "POST"]),
+    Route("/api/storage/pick", api_storage_pick, methods=["POST"]),
+    Route("/api/ai/settings", api_ai_settings, methods=["GET", "POST"]),
+    Route("/api/profile-ai/candidates", api_profile_ai_candidates),
+    Route("/api/profile-ai/update", api_profile_ai_update, methods=["POST"]),
     Route("/api/send", api_send_text, methods=["POST"]),
     Route("/api/send/upload", api_send_upload, methods=["POST"]),
     Route("/api/send/info", api_send_info),
@@ -4189,7 +4534,9 @@ routes = [
     Route("/api/profile-card", api_profile_card),
     Route("/api/rtvideo", api_rtvideo),
     Route("/api/bymids", api_bymids),
+    Route("/api/raw", api_raw),
     Route("/api/ws_kick", api_ws_kick, methods=["POST"]),
+    Route("/api/view_state", api_view_state, methods=["GET", "POST"]),
     # 后台控制器的正常退出通道（只有后台模式带 token，否则 404）
     Route("/api/internal/shutdown", api_internal_shutdown, methods=["POST"]),
     Route("/api/quote_resolve", api_quote_resolve, methods=["POST"]),

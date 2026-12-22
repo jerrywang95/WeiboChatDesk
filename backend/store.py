@@ -11,7 +11,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote as _urlquote, urlparse
+from urllib.parse import parse_qs, quote as _urlquote, urlparse
 
 from . import settings
 from .quoting import parse_message_text
@@ -19,6 +19,7 @@ from .shareurls import share_https_url
 
 log = logging.getLogger("weibochatdesk.store")
 
+_native = None
 TZ = timezone(timedelta(hours=8))
 
 # 微博官方「粉丝群」助手 (sid=5394206608)：其消息本质是系统通知
@@ -199,6 +200,8 @@ def _media_abs_to_url(cfg: dict, abs_path: str) -> str:
 # Content-Disposition 命名）。不处理的话卡片和下载名会显示成「分享文件」
 # 或一串 fid，用户看不出这是什么。
 _FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+# 以文件消息（media_type=5）发送、但本身是图片的附件：官方客户端直接按图片消息展示。
+_IMAGE_FILE_RE = re.compile(r"\.(png|jpe?g|gif|webp|bmp)$", re.I)
 _FID_SUFFIX_RE = re.compile(r"\.\d{10,}(?=\.[^.]+$)")
 _GENERIC_FILE_NAMES = {"分享文件", "文件消息", "文件", "群文件", "下载文件", "未命名文件"}
 
@@ -312,6 +315,8 @@ def extract_attitudes(d: dict) -> list[dict]:
         （空列表 = 明确清除，不能回退到 raw_json 的旧数据）；
       * 旧库或普通消息保留原有 raw_json 优先、attitude_data 兜底的顺序。
     """
+    if _native is not None:
+        return json.loads(_native.attitudes(d.get("raw_json") or "", d.get("attitude_data") or ""))
     ad = {}
     # 1) 本地实时更新写入的权威列优先（显式空列表也要压过 raw_json 旧值）
     try:
@@ -610,11 +615,17 @@ def resolve_quote_origin(gid: int, text: str, before_ts: int,
     此时不可能存在"整文精确"，前缀命中就该接受；clipped=False 则先在所有时间窗里
     找整文精确，找不到才退回最近的前缀/包含命中——否则"1 天内同开头、结尾不同"的
     近处消息会抢在"几天前的真正原文"前面。
+
+    媒体占位引用（「图片」「文件」等）原始消息里没有精确 mid：不做任何时间邻近推测，
+    直接返回 None（前端不会显示跳转/作者）。
     """
     frag = (text or "").strip()
     if len(frag) < 4:
         return None
     exclude_mid = str(exclude_mid) if exclude_mid else None
+    if _native is not None:
+        return json.loads(_native.resolve_quote(settings.get()["db_path"], int(gid), frag,
+                                                int(before_ts), exclude_mid or "", bool(clipped)))
     # 长片段从近到远逐窗扫描；较短片段仅作降级兜底、只扫大窗。
     pieces: list = []
     for n in (64, 24, 12):
@@ -701,12 +712,42 @@ def resolve_quote_origin(gid: int, text: str, before_ts: int,
 def _clean_post_text(s) -> str:
     """微博博文 HTML → 纯文本（去标签/实体/零宽字符，保留换行）。"""
     t = re.sub(r"(?i)<br\s*/?>", "\n", str(s or ""))
-    t = re.sub(r"(?is)<span class=\"expand\">.*?</span>", "", t)
+    t = re.sub(r'(?is)<span class="expand">.*?</span>', "", t)
     t = re.sub(r"<[^>]+>", "", t)
     t = html_mod.unescape(t)
     t = re.sub(r"[\u200b\u200c\u200d]+", "", t)
     t = re.sub(r"[ \t]+", " ", t)
     return "\n".join(line.strip() for line in t.splitlines()).strip()
+
+
+_ANCHOR_RE = re.compile(r"(?is)<a\b([^>]*)>(.*?)</a>")
+_HREF_RE = re.compile(r"""(?i)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+
+
+def inline_links(html) -> list:
+    """博文 HTML 里可点的内联链接 → [{"text", "url"}]。
+
+    `_clean_post_text` 会把 <a> 标签剥掉，正文里只剩「Steed的围脖的微博视频」这种死文字；
+    官方网页版这里是蓝色可点链接。把（文字，目标）结构化带出，前端按文字匹配后渲染。
+    只收 http/https 绝对地址（站内 /n/ 提及由前端 @mention 处理；javascript: 丢弃）。
+    """
+    out = []
+    for m in _ANCHOR_RE.finditer(str(html or "")):
+        if len(out) >= 8:
+            break
+        hm = _HREF_RE.search(m.group(1))
+        href = next((g for g in hm.groups() if g), "") if hm else ""
+        href = html_mod.unescape(href).strip()
+        if not href.startswith(("http://", "https://")):
+            continue
+        text = " ".join(_clean_post_text(m.group(2)).split())
+        if not text or len(text) > 160:
+            continue
+        href = share_https_url(href)
+        if any(x["text"] == text and x["url"] == href for x in out):
+            continue
+        out.append({"text": text, "url": href})
+    return out
 
 
 def _flag_one(value) -> bool:
@@ -1053,19 +1094,24 @@ def _status_url(st: dict) -> str:
     return ("https://m.weibo.cn/status/" + smid) if smid.isdigit() else ""
 
 
-def _status_brief(st: dict) -> dict:
-    """博文摘要：作者 / 正文 / 配图 / 视频 / 时间 / 原文链接 / 是否截断。"""
-    stext = _clean_post_text(st.get("longTextContent") or "") or \
-        _clean_post_text(st.get("text") or "")
+def _status_brief(st: dict, depth: int = 0) -> dict:
+    """博文摘要：作者 / 正文 / 配图 / 视频 / 时间 / 原文链接 / 是否截断 / 正文内联链接。"""
+    raw_html = st.get("longTextContent") or st.get("text") or ""
+    stext = _clean_post_text(raw_html)
+    links = inline_links(raw_html)
     user = st.get("user") if isinstance(st.get("user"), dict) else {}
+    uid = str(user.get("id") or user.get("idstr") or "").strip()
+    author_url = ("https://weibo.com/u/%s" % uid) if uid.isdigit() else ""
     vid = weibo_page_video(st.get("page_info"))
     try:
         biz_ids = st.get("biz_ids") if isinstance(st.get("biz_ids"), list) else []
         page_type = int(st.get("page_type") or 0)
     except Exception:
         biz_ids, page_type = [], 0
-    return {
+    out = {
         "author": str(user.get("screen_name") or ""),
+        "author_uid": uid if uid.isdigit() else "",
+        "author_url": author_url,
         "text": stext[:600],
         "pics": _status_pics(st),
         "video": vid,
@@ -1075,6 +1121,89 @@ def _status_brief(st: dict) -> dict:
         "truncated": (bool(st.get("isLongText"))
                       or bool(st.get("truncated"))
                       or stext.endswith("...")),
+    }
+    if links:
+        out["links"] = links
+    # 转发链：把被转发原博逐层带上（每层带作者 uid/url），前端才能把每个用户名渲染成主页链接
+    if depth < 4:
+        rt = st.get("retweeted_status")
+        if isinstance(rt, dict):
+            rb = _status_brief(rt, depth + 1)
+            if rb["text"] or rb["author"]:
+                out["rt"] = rb
+    return out
+
+
+def _search_card_from_url_object(obj: dict, info: dict) -> dict | None:
+    """微博「搜索」分享（media_type=13 的 url_object）：把搜索词与讨论数展示出来。
+
+    这类对象的 info.url_long 是旧的 weibo.com/p/230958type=1&q=... 形式，
+    title/description 为空，真正可读的信息在 object.object.display_name（搜索词）、
+    object.object.summary（如「1000+条最新讨论」）和 target_url（s.weibo.com/weibo?q=...）。
+    """
+    outer = obj.get("object") if isinstance(obj.get("object"), dict) else {}
+    inner = outer.get("object") if isinstance(outer.get("object"), dict) else {}
+    links = inner.get("links") if isinstance(inner.get("links"), dict) else {}
+    actions = inner.get("action") if isinstance(inner.get("action"), list) else []
+    outer_actions = outer.get("actions") if isinstance(outer.get("actions"), list) else []
+    def _is_search_url(u: str) -> bool:
+        try:
+            pu = urlparse(u)
+        except Exception:
+            return False
+        host = (pu.hostname or "").lower()
+        return host == "s.weibo.com" and bool(parse_qs(pu.query).get("q"))
+    is_search = any(str(a).lower() == "search" for a in actions)
+    if not is_search:
+        for a in outer_actions:
+            if not isinstance(a, dict):
+                continue
+            params = a.get("params") if isinstance(a.get("params"), dict) else {}
+            scheme = str(params.get("scheme") or "")
+            if str(a.get("name") or "") == "搜索" or "searchall" in scheme or "s.weibo.com" in scheme:
+                is_search = True
+                break
+    raw_targets = [
+        inner.get("target_url"), links.get("url"), inner.get("url"),
+        info.get("url_long") if isinstance(info, dict) else None,
+        obj.get("url_ori"),
+    ]
+    targets = [str(u).strip() for u in raw_targets
+               if isinstance(u, str) and u.strip().startswith(("http://", "https://"))]
+    if not is_search and not any(_is_search_url(u) for u in targets):
+        return None
+    search_url = next((u for u in targets if _is_search_url(u)), "")
+    query = ""
+    for v in (inner.get("display_name"), links.get("display_name")):
+        if isinstance(v, str) and v.strip():
+            query = v.strip()
+            break
+    if not query:
+        for u in ([search_url] if search_url else []) + targets:
+            try:
+                qv = (parse_qs(urlparse(u).query).get("q") or [""])[0].strip()
+            except Exception:
+                qv = ""
+            if qv:
+                query = qv
+                break
+    if not query:
+        return None
+    if not search_url:
+        search_url = "https://s.weibo.com/weibo?q=" + _urlquote(query, safe="")
+    summary = inner.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        summary = outer.get("summary") if isinstance(outer.get("summary"), str) else ""
+    summary = summary.strip()
+    if summary == query:
+        summary = ""
+    return {
+        "url": share_https_url(search_url),
+        "title": query[:200],
+        "desc": summary[:300],
+        "pic": "",
+        "kind": "search",
+        "query": query[:200],
     }
 
 
@@ -1106,17 +1235,23 @@ def _cards_from_url_objects(uo_json: str) -> list[dict]:
                     "video": brief.get("video"),
                     "has_video": bool(brief.get("has_video")),
                     "kind": "weibo", "author": brief["author"],
+                    "author_uid": brief.get("author_uid", ""),
+                    "author_url": brief.get("author_url", ""),
                     "created": brief["created"],
                     "truncated": brief["truncated"],
                 }
-                # 转发微博：status.retweeted_status 里带原博（作者/正文/配图），一并下发
-                rt = status.get("retweeted_status")
-                if isinstance(rt, dict):
-                    rb = _status_brief(rt)
-                    if rb["text"] or rb["author"]:
-                        card["rt"] = rb
+                # 转发微博：status.retweeted_status 里带原博（作者/正文/配图/更内层转发链），一并下发
+                rb = brief.get("rt")
+                if isinstance(rb, dict) and (rb.get("text") or rb.get("author")):
+                    card["rt"] = rb
                 cards.append(card)
                 continue
+
+        # 微博搜索分享：从 object.object 的 display_name / summary / target_url 提取搜索词
+        sc = _search_card_from_url_object(obj, info if isinstance(info, dict) else {})
+        if sc:
+            cards.append(sc)
+            continue
 
         # 其他链接：info 字段 + 浅层 walk 兜底
 
@@ -1178,6 +1313,38 @@ def _links_from_url_objects(uo_json: str) -> list[dict]:
     return out
 
 
+def raw_text_of(d) -> str:
+    """接口原始报文里的消息正文（不加工：保留 [表情] 码 / 原始 @ / URL / 引用拼接文本 /
+    模板占位符）。优先取 raw_json 中的原始 content，其次 recall_text / template，最后退回库内 text。
+    供「消息呈现 · 原文」档位与「查看原文」弹窗使用；Python fallback 与 Rust message::raw_text 同口径。
+    """
+    raw = _jload((d.get("raw_json") if isinstance(d, dict) else "") or "", None)
+    def pick(obj):
+        if not isinstance(obj, dict):
+            return ""
+        v = obj.get("content")
+        if isinstance(v, str) and v.strip():
+            return v
+        info = obj.get("info")
+        if isinstance(info, dict):
+            v = info.get("content")
+            if isinstance(v, str) and v.strip():
+                return v
+            for k in ("recall_text", "template"):
+                v = info.get(k)
+                if isinstance(v, str) and v.strip():
+                    return v
+        for k in ("recall_text", "template"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                return v
+        return ""
+    txt = pick(raw) if isinstance(raw, dict) else ""
+    if not txt:
+        txt = str((d.get("text") if isinstance(d, dict) else "") or "")
+    return txt.strip()
+
+
 def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
     """DB 行 → 前端消息对象。任何异常都退化为最基础字段。"""
     cfg = cfg or settings.get()
@@ -1185,6 +1352,16 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
     text = d.get("text") or ""
     mtype = int(d.get("media_type") or 0)
     mstype = int(d.get("msg_type") or 321)
+
+    if _native is not None:
+        path = d.get("media_local_path") or ""
+        local = _media_abs_to_url(cfg, path) if mtype in (1, 5) else ""
+        size = _file_size(d.get("fid") or "", path) if mtype == 5 else 0
+        note = _recall_note_text(d) if mstype in (331, 344) else ""
+        by = recall_map(d.get("gid")).get(str(d.get("mid")))
+        result = _native.display_message(json.dumps(d, ensure_ascii=False), local, size, note, by)
+        if result is not None:
+            return json.loads(result)
 
     try:
         q = parse_message_text(text)
@@ -1203,6 +1380,7 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
         "msg_type_name": d.get("msg_type_name") or "",
         "media_type": mtype,
         "text": text,
+        "raw_text": raw_text_of(d),
         "own_text": q.get("own") if q.get("quote") else text,
         "quote": q.get("quote"),
         "kind": "normal",
@@ -1265,6 +1443,10 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
                             break
         except Exception:
             pass
+        tmpl, tdat = _raw_template(d)
+        if tmpl:
+            out["system_template"] = tmpl
+            out["system_data"] = tdat if isinstance(tdat, dict) else {}
         return out
 
     # 模板消息（管理操作 / 成就 / 解除禁言 …）：raw 里带非空 `template` 字段就是微博
@@ -1281,6 +1463,8 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
         if not st or "{{" in st:      # 原文未渲染（模板占位符还在）时按 raw.data 渲染
             st = _render_template(tmpl, tdat) or st
         out["system_text"] = st or tmpl
+        out["system_template"] = tmpl
+        out["system_data"] = tdat if isinstance(tdat, dict) else {}
         return out
 
     # 媒体
@@ -1309,17 +1493,22 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
             out["kind"] = "voice"
             out["voice"] = _voice_payload(d)
         elif mtype == 5:
-            out["kind"] = "file"
             name = _file_display_name(text, d.get("media_local_path") or "",
                                       d.get("media_orig_url") or "")
             url = local_url or proxy_url
-            if url:
-                # name 让服务端回 Content-Disposition（原名、正确的下载/内联方式），
-                # 否则浏览器会拿 /media 下的落盘名或代理 URL 当文件名。
-                url += ("&" if "?" in url else "?") + "name=" + _urlquote(name, safe="")
-            out["file"] = {"name": name, "url": url, "local": bool(local_url),
-                           "size": _file_size(d.get("fid") or "",
-                                              d.get("media_local_path") or "")}
+            if url and _IMAGE_FILE_RE.search(name):
+                # 图片附件（.png/.jpg/...）：官方客户端显示为图片消息，这里保持同样口径。
+                out["kind"] = "image"
+                out["images"] = [url]
+            else:
+                out["kind"] = "file"
+                if url:
+                    # name 让服务端回 Content-Disposition（原名、正确的下载/内联方式），
+                    # 否则浏览器会拿 /media 下的落盘名或代理 URL 当文件名。
+                    url += ("&" if "?" in url else "?") + "name=" + _urlquote(name, safe="")
+                out["file"] = {"name": name, "url": url, "local": bool(local_url),
+                               "size": _file_size(d.get("fid") or "",
+                                                  d.get("media_local_path") or "")}
         elif mtype == 14:
             out["kind"] = "card"
             out["cards"] = _cards_from_url_objects(d.get("url_objects") or "[]")
@@ -1516,6 +1705,8 @@ def _fetch_rows(gids, ids: list[int]) -> list[dict]:
         return []
     cfg = settings.get()
     gsql, gparam = _gids_clause(gids)
+    if _native is not None:
+        return [enrich_row(r, cfg) for r in _native.fetch(cfg["db_path"], gparam, ids)]
     conn = connect_ro()
     try:
         marks = ",".join("?" * len(ids))
@@ -1549,6 +1740,8 @@ def unread_counts(gids, read_map: dict | None = None) -> dict[int, int]:
             raise ValueError(f"群号无效：{gid!r}")
         if g not in wanted:
             wanted.append(g)
+    if _native is not None:
+        return _native.unread(settings.get()["db_path"], {g: int(read_map.get(g) or 0) for g in wanted})
     conn = connect_ro()
     try:
         out: dict[int, int] = {}
@@ -1566,6 +1759,11 @@ def page(gids, before_ts: int | None = None, before_id: int | None = None,
          limit: int = 60) -> list[dict]:
     """按时间倒序翻页取更早消息；返回按时间正序的结果。gids 可为单群或列表（合并视图）。"""
     gsql, gparam = _gids_clause(gids)
+    if _native is not None:
+        cfg = settings.get()
+        cursor = None if before_ts is None else (int(before_ts), int(before_id or 0))
+        rows = _native.page(cfg["db_path"], gparam, False, limit, cursor)
+        return [enrich_row(r, cfg) for r in rows]
     hint = _time_hint(gids)
     conn = connect_ro()
     try:
@@ -1596,6 +1794,11 @@ def newer_than(gids, after_ts: int, limit: int = 200,
     after_id 与 page() 的向前翻页用同一套复合游标。
     """
     gsql, gparam = _gids_clause(gids)
+    if _native is not None:
+        cfg = settings.get()
+        cursor = None if after_ts is None else (int(after_ts), int(after_id or 0))
+        rows = _native.page(cfg["db_path"], gparam, True, limit, cursor)
+        return [enrich_row(r, cfg) for r in rows]
     hint = _time_hint(gids)
     conn = connect_ro()
     try:
@@ -1618,6 +1821,10 @@ def newer_than(gids, after_ts: int, limit: int = 200,
 
 def around(gids, mid: str, before: int = 30, after: int = 30) -> dict:
     gsql, gparam = _gids_clause(gids)
+    if _native is not None:
+        cfg = settings.get()
+        rows = _native.around(cfg["db_path"], gparam, str(mid), before, after)
+        return {"items": [enrich_row(r, cfg) for r in rows], "mid": str(mid)}
     hint = _time_hint(gids)
     conn = connect_ro()
     try:
@@ -1649,6 +1856,11 @@ def day(gids, date_str: str, limit: int = 500) -> dict:
     ts0 = int(dt.timestamp() * 1000)
     ts1 = ts0 + 86400000
     gsql, gparam = _gids_clause(gids)
+    if _native is not None:
+        cfg = settings.get()
+        rows, total = _native.day(cfg["db_path"], gparam, ts0, limit)
+        return {"items": [enrich_row(r, cfg) for r in rows], "total": total, "date": date_str,
+                "day_ts": ts0}
     hint = _time_hint(gids)
     conn = connect_ro()
     try:
@@ -1669,6 +1881,11 @@ def day(gids, date_str: str, limit: int = 500) -> dict:
 
 def latest_ts(gid: int) -> int:
     """该群库内最新消息时间戳（毫秒）；无数据返回 0。"""
+    if _native is not None:
+        try:
+            return _native.latest(settings.get()["db_path"], int(gid))
+        except RuntimeError:
+            return 0
     conn = connect_ro()
     try:
         row = _q(conn,
@@ -1687,12 +1904,15 @@ def by_mids(mids: list) -> list[dict]:
     if not mids:
         return []
     marks = ",".join("?" * len(mids))
-    conn = connect_ro()
-    try:
-        rows = _message_query(conn,
-            f"SELECT {_COLS} FROM messages WHERE mid IN ({marks})", mids).fetchall()
-    finally:
-        conn.close()
+    if _native is not None:
+        rows = _native.by_mids(settings.get()["db_path"], [str(m) for m in mids], None)
+    else:
+        conn = connect_ro()
+        try:
+            rows = _message_query(conn,
+                f"SELECT {_COLS} FROM messages WHERE mid IN ({marks})", mids).fetchall()
+        finally:
+            conn.close()
     out = []
     for d in rows:
         try:
@@ -1948,6 +2168,16 @@ def search(gid: int | None, q: str, sender_id: int | None = None,
                  ("kinds", "flags", "ext", "domain", "platform", "hours", "exclude"))
     if not q and not sender_id and not ts_from and not ts_to and not active:
         return []
+    if _native is not None and gid:
+        cfg = settings.get()
+        options = dict(q=q, sender_id=sender_id, ts_from=ts_from, ts_to=ts_to,
+                       order=order, cursor_ts=cursor_ts, cursor_id=cursor_id,
+                       limit=limit, filters=f)
+        rows = _native.search(cfg["db_path"], _gids_clause(gid)[1], json.dumps(options))
+        out = [enrich_row(r, cfg) for r in rows]
+        if f.get("platform") or f.get("domain"):
+            out = [m for m in out if m.get("kind") != "redpacket"]
+        return out
     # 「平台 / 域名」筛选先用 link_host 索引取候选。红包
     # （mt=13/16 + raw_json.is_redenvelope=1）也带微博域名链接，SQL 里排除它得逐行读
     # raw_json，需要对候选回表读取。先按 rowid 取出当前一批
@@ -2051,7 +2281,8 @@ PLATFORMS = {
                             "live.bilibili.com", "b23.tv", "bilibili.tv")),
     "zhihu": ("知乎", ("zhihu.com", "zhuanlan.zhihu.com", "s.zhihu.com", "link.zhihu.com")),
     "xiaohongshu": ("小红书", ("xiaohongshu.com", "www.xiaohongshu.com", "xhslink.com")),
-    "douyin": ("抖音", ("douyin.com", "v.douyin.com", "www.douyin.com", "live.douyin.com")),
+    "douyin": ("抖音", ("douyin.com", "v.douyin.com", "www.douyin.com", "live.douyin.com",
+                       "iesdouyin.com", "www.iesdouyin.com")),
     "github": ("GitHub", ("github.com", "gist.github.com", "raw.githubusercontent.com")),
     "youtube": ("YouTube", ("youtube.com", "m.youtube.com", "www.youtube.com", "youtu.be")),
     "twitter": ("X / Twitter", ("x.com", "twitter.com", "help.x.com")),
@@ -2110,6 +2341,18 @@ def search_facets(gids) -> dict:
         hit = _facet_cache.get(key)
         if hit and now - hit[0] < _FACET_TTL:
             return hit[1]
+    if _native is not None and gids:
+        out = json.loads(_native.facets(settings.get()["db_path"], _gids_clause(gids)[1]))
+    else:
+        out = _web_facets(gids)
+    with _cache_lock:
+        _facet_cache[key] = (now, out)
+        if len(_facet_cache) > 32:
+            _facet_cache.clear()
+    return out
+
+
+def _web_facets(gids):
     exts: dict[str, int] = {}
     domains: dict[str, int] = {}
     conn = connect_ro()
@@ -2158,10 +2401,6 @@ def search_facets(gids) -> dict:
         "platforms": [{"key": k, "label": PLATFORMS[k][0], "count": v}
                       for k, v in sorted(plat_count.items(), key=lambda x: -x[1])],
     }
-    with _cache_lock:
-        _facet_cache[key] = (now, out)
-        if len(_facet_cache) > 32:
-            _facet_cache.clear()
     return out
 
 
@@ -2170,14 +2409,17 @@ def fetch_by_mids(gid: int, mids: list[str]) -> list[dict]:
     if not mids:
         return []
     cfg = settings.get()
-    conn = connect_ro()
-    try:
-        marks = ",".join("?" * len(mids))
-        rows = _message_query(conn,
-            f"SELECT {_COLS} FROM messages WHERE gid=? AND mid IN ({marks})",
-            (gid, *[str(m) for m in mids])).fetchall()
-    finally:
-        conn.close()
+    if _native is not None:
+        rows = _native.by_mids(settings.get()["db_path"], [str(m) for m in mids], int(gid))
+    else:
+        conn = connect_ro()
+        try:
+            marks = ",".join("?" * len(mids))
+            rows = _message_query(conn,
+                f"SELECT {_COLS} FROM messages WHERE gid=? AND mid IN ({marks})",
+                (gid, *[str(m) for m in mids])).fetchall()
+        finally:
+            conn.close()
     out = [enrich_row(r, cfg) for r in rows]
     out.sort(key=lambda m: (m["ts"], m["id"] or 0))
     return out
@@ -2192,14 +2434,17 @@ def raw_by_mids(gid: int, mids: list[str]) -> list[dict]:
     mids = [str(m).strip() for m in (mids or []) if str(m).strip()][:30]
     if not mids:
         return []
-    conn = connect_ro()
-    try:
-        marks = ",".join("?" * len(mids))
-        rows = _message_query(conn,
-            f"SELECT {_COLS} FROM messages WHERE gid=? AND mid IN ({marks})",
-            (int(gid), *mids)).fetchall()
-    finally:
-        conn.close()
+    if _native is not None:
+        rows = _native.by_mids(settings.get()["db_path"], [str(m) for m in mids], int(gid))
+    else:
+        conn = connect_ro()
+        try:
+            marks = ",".join("?" * len(mids))
+            rows = _message_query(conn,
+                f"SELECT {_COLS} FROM messages WHERE gid=? AND mid IN ({marks})",
+                (int(gid), *mids)).fetchall()
+        finally:
+            conn.close()
     return [dict(r) for r in rows]
 
 
@@ -2311,6 +2556,79 @@ def _preview_of(m: dict) -> str:
     return _EE_TOK_RE.sub("[表情]", _preview_of_raw(m))
 
 
+# 粉丝群头衔：获得通知是系统消息（data.title.value + icon）。
+# 佩戴时长：普通头衔 1 天，龙王 1 周（用户口径，按获得通知时间起算）。
+TITLE_ICON_FALLBACK = {
+    "早鸟": "https://mu1.sinaimg.cn/original/weiyinyue.music.sina.com.cn/weibo_media_admin/admin/phpQAjIpj1608878595.png",
+    "夜猫": "https://mu1.sinaimg.cn/original/weiyinyue.music.sina.com.cn/weibo_media_admin/admin/phpGR7ezR1618913781.png",
+    "锦鲤": "https://mu1.sinaimg.cn/original/weiyinyue.music.sina.com.cn/weibo_media_admin/admin/phpdjS3lm1640852290.png",
+    "百灵": "https://mu1.sinaimg.cn/original/weiyinyue.music.sina.com.cn/weibo_media_admin/admin/phpGgkggI1641885451.png",
+    "龙王": "https://d.sinaimg.cn/prd/100/2062/2026/12/04/45_45.png",
+}
+TITLE_DAY_MS = 86400 * 1000
+_TITLE_UID_RE = re.compile(r"[?&]uid=(\d+)")
+
+
+def active_titles(gid: int, now_ms: int | None = None) -> dict:
+    """当前仍在佩戴期内的头衔：uid(str) -> [{name, icon, since, until}, ...]。
+
+    从本地系统通知「恭喜 X 获得/蝉联/本期获得 “Y” 标识」推算：
+    - 每层只按获得时间起算：普通 1 天、龙王 7 天；
+    - 同一人同一头衔取最近一次通知；过期的不返回。
+    """
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    cutoff = now_ms - 8 * TITLE_DAY_MS
+    conn = None
+    try:
+        conn = connect_ro()
+        rows = conn.execute(
+            "SELECT created_at, raw_json FROM messages "
+            "WHERE gid=? AND created_at>=? AND raw_json LIKE '%identifierList%' "
+            "ORDER BY created_at DESC",
+            (int(gid), cutoff),
+        ).fetchall()
+    except Exception as e:
+        log.debug("active_titles %s: %s", gid, e)
+        return {}
+    finally:
+        try:
+            conn and conn.close()
+        except Exception:
+            pass
+    out: dict[str, list[dict]] = {}
+    seen: set[tuple[str, str]] = set()
+    for r in rows:
+        try:
+            raw = json.loads(r["raw_json"] or "{}")
+        except Exception:
+            continue
+        info = raw.get("info") if isinstance(raw.get("info"), dict) else {}
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else info.get("data")
+        data = data if isinstance(data, dict) else {}
+        nick = data.get("nick") if isinstance(data.get("nick"), dict) else {}
+        title = data.get("title") if isinstance(data.get("title"), dict) else {}
+        name = str(title.get("value") or "").strip()
+        scheme = str(nick.get("scheme") or "")
+        m = _TITLE_UID_RE.search(scheme)
+        if not name or not m:
+            continue
+        uid = m.group(1)
+        if (uid, name) in seen:
+            continue
+        seen.add((uid, name))
+        created = int(r["created_at"] or 0)
+        dur = (7 * TITLE_DAY_MS) if name == "龙王" else TITLE_DAY_MS
+        if created <= 0 or now_ms - created >= dur or now_ms < created - 60000:
+            continue
+        icon = str(raw.get("icon") or info.get("icon") or "").strip()
+        if not icon.startswith("https://"):
+            icon = TITLE_ICON_FALLBACK.get(name, "")
+        out.setdefault(uid, []).append({
+            "name": name, "icon": icon, "since": created, "until": created + dur,
+        })
+    return out
+
+
 def members(gid: int, limit: int = 400) -> list[dict]:
     """发言成员（按条数倒序）：来自 group_senders 汇总表，毫秒级。
 
@@ -2324,32 +2642,35 @@ def members(gid: int, limit: int = 400) -> list[dict]:
         hit = _members_cache.get(key)
         if hit and now - hit[0] < 600:
             return hit[1]
-    conn = connect_ro()
-    try:
+    if _native is not None:
+        out = json.loads(_native.senders(settings.get()["db_path"], gid, limit, False))
+    else:
+        conn = connect_ro()
         try:
-            rows = conn.execute(
-                f"""SELECT sender_id, name, cnt, last_ts FROM group_senders
-                   WHERE gid=? AND sender_id != 0
-                   AND sender_id NOT IN ({_SYS_SENDER_SQL})
-                   ORDER BY cnt DESC, last_ts DESC LIMIT ?""",
-                (gid, limit)).fetchall()
-            out = [{"sender_id": r["sender_id"], "sender_name": r["name"] or "",
-                    "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
-            if not out:
-                raise sqlite3.OperationalError("group_senders empty")
-        except sqlite3.OperationalError:
-            # 汇总表还没建/还没回填（老库、全新库）→ 临时退回旧写法
-            rows = conn.execute(
-                f"""SELECT sender_id, MAX(sender_name) name, COUNT(*) cnt, MAX(created_at) last_ts
-                   FROM messages WHERE gid=? AND sender_id != 0
-                   AND sender_id NOT IN ({_SYS_SENDER_SQL})
-                   GROUP BY sender_id
-                   ORDER BY cnt DESC LIMIT ?""",
-                (gid, limit)).fetchall()
-            out = [{"sender_id": r["sender_id"], "sender_name": r["name"],
-                    "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
-    finally:
-        conn.close()
+            try:
+                rows = conn.execute(
+                    f"""SELECT sender_id, name, cnt, last_ts FROM group_senders
+                       WHERE gid=? AND sender_id != 0
+                       AND sender_id NOT IN ({_SYS_SENDER_SQL})
+                       ORDER BY cnt DESC, last_ts DESC LIMIT ?""",
+                    (gid, limit)).fetchall()
+                out = [{"sender_id": r["sender_id"], "sender_name": r["name"] or "",
+                        "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
+                if not out:
+                    raise sqlite3.OperationalError("group_senders empty")
+            except sqlite3.OperationalError:
+                # 汇总表还没建/还没回填（老库、全新库）→ 临时退回旧写法
+                rows = conn.execute(
+                    f"""SELECT sender_id, MAX(sender_name) name, COUNT(*) cnt, MAX(created_at) last_ts
+                       FROM messages WHERE gid=? AND sender_id != 0
+                       AND sender_id NOT IN ({_SYS_SENDER_SQL})
+                       GROUP BY sender_id
+                       ORDER BY cnt DESC LIMIT ?""",
+                    (gid, limit)).fetchall()
+                out = [{"sender_id": r["sender_id"], "sender_name": r["name"],
+                        "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
+        finally:
+            conn.close()
     with _cache_lock:
         _members_cache[key] = (now, out)
     return out
@@ -2510,13 +2831,16 @@ def stats(gid: int) -> dict:
         hit = _stats_cache.get(gid)
         if hit and now - hit[0] < 900:
             return hit[1]
-    conn = connect_ro()
-    try:
-        out = _stats_from_activity(conn, gid)
-        if out is None:
-            out = _stats_from_messages(conn, gid)
-    finally:
-        conn.close()
+    if _native is not None:
+        out = json.loads(_native.stats(settings.get()["db_path"], gid))
+    else:
+        conn = connect_ro()
+        try:
+            out = _stats_from_activity(conn, gid)
+            if out is None:
+                out = _stats_from_messages(conn, gid)
+        finally:
+            conn.close()
     with _cache_lock:
         _stats_cache[gid] = (now, out)
     return out
@@ -2579,6 +2903,8 @@ def _stats_from_messages(conn, gid: int) -> dict:
 
 def media_abs_path(fid: str) -> str | None:
     """按 fid 找本地媒体文件绝对路径。"""
+    if _native is not None:
+        return _native.media_path(settings.get()["db_path"], str(fid))
     conn = connect_ro()
     try:
         r = conn.execute(
@@ -2609,29 +2935,32 @@ def recent_senders(gid: int, limit: int = 0) -> list[dict]:
         hit = _senders_cache.get(key)
         if hit and now - hit[0] < 300:
             return hit[1]
-    conn = connect_ro()
-    try:
-        sql = f"""SELECT sender_id, name, cnt, last_ts FROM group_senders
-                  WHERE gid=? AND sender_id NOT IN ({_SYS_SENDER_SQL})
-                  ORDER BY last_ts DESC"""
-        rows = conn.execute(sql if not limit else sql + f" LIMIT {int(limit)}",
-                            (gid,)).fetchall()
-        out = [{"sender_id": r["sender_id"], "name": r["name"] or "",
-                "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
-    except Exception:
-        # 汇总表还没建（老库/首次运行）→ 临时退回旧写法，不至于让下拉空着
+    if _native is not None:
+        out = json.loads(_native.senders(settings.get()["db_path"], gid, limit, True))
+    else:
+        conn = connect_ro()
         try:
-            rows = conn.execute(
-                f"""SELECT sender_id, MAX(sender_name) name, COUNT(*) cnt, MAX(created_at) last_ts
-                   FROM messages WHERE gid=? AND sender_id != 0
-                   AND sender_id NOT IN ({_SYS_SENDER_SQL})
-                   GROUP BY sender_id ORDER BY last_ts DESC LIMIT 1000""", (gid,)).fetchall()
+            sql = f"""SELECT sender_id, name, cnt, last_ts FROM group_senders
+                      WHERE gid=? AND sender_id NOT IN ({_SYS_SENDER_SQL})
+                      ORDER BY last_ts DESC"""
+            rows = conn.execute(sql if not limit else sql + f" LIMIT {int(limit)}",
+                                (gid,)).fetchall()
             out = [{"sender_id": r["sender_id"], "name": r["name"] or "",
                     "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
         except Exception:
-            out = []
-    finally:
-        conn.close()
+            # 汇总表还没建（老库/首次运行）→ 临时退回旧写法，不至于让下拉空着
+            try:
+                rows = conn.execute(
+                    f"""SELECT sender_id, MAX(sender_name) name, COUNT(*) cnt, MAX(created_at) last_ts
+                       FROM messages WHERE gid=? AND sender_id != 0
+                       AND sender_id NOT IN ({_SYS_SENDER_SQL})
+                       GROUP BY sender_id ORDER BY last_ts DESC LIMIT 1000""", (gid,)).fetchall()
+                out = [{"sender_id": r["sender_id"], "name": r["name"] or "",
+                        "count": r["cnt"], "last_ts": r["last_ts"]} for r in rows]
+            except Exception:
+                out = []
+        finally:
+            conn.close()
     with _cache_lock:
         _senders_cache[key] = (now, out)
     return out

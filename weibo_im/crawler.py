@@ -26,6 +26,7 @@ TLS_VERIFY = os.environ.get("WEIBO_IM_TLS_VERIFY", "1").strip().lower() \
     not in ("0", "false", "no", "off")
 if not TLS_VERIFY:
     urllib3.disable_warnings()
+_native = None
 log = logging.getLogger("weibo_im.crawler")
 
 API_BASE = "https://api.weibo.com"
@@ -147,25 +148,42 @@ def _check_auth(resp: requests.Response) -> dict:
     return data
 
 
+def _native_query(session, kind, gid, count, before=None):
+    try:
+        if not hasattr(session, "_wcd_reader"):
+            session._wcd_reader = _native.Reader()
+        return json.loads(session._wcd_reader.fetch(session.headers["Cookie"], kind, int(gid),
+                                                     int(count), str(before) if before else None))
+    except RuntimeError as exc:
+        if str(exc) == "expired":
+            raise CookieExpiredError("微博登录已过期") from exc
+        if str(exc) == "rejected":
+            raise FetchRejected("微博未确认查询结果") from exc
+        raise RuntimeError("微博网络请求失败") from exc
+
+
 def fetch_contacts(session: requests.Session) -> list[dict]:
     """获取所有群聊列表（来自 contacts.json）"""
-    ts = int(time.time() * 1000)
-    resp = _request_with_retry(
-        session, "GET", f"{API_BASE}/webim/2/direct_messages/contacts.json",
-        params={
-            "special_source": "3",
-            "add_virtual_user": "3,4",
-            "is_include_group": "0",
-            "need_back": "0,0",
-            "is_include_folder": "1",
-            "count": "50",
-            "source": SOURCE,
-            "t": str(ts),
-        },
-        timeout=15,
-    )
-    resp.raise_for_status()
-    data = _check_auth(resp)
+    if _native is not None:
+        data = _native_query(session, "contacts", 0, 50)
+    else:
+        ts = int(time.time() * 1000)
+        resp = _request_with_retry(
+            session, "GET", f"{API_BASE}/webim/2/direct_messages/contacts.json",
+            params={
+                "special_source": "3",
+                "add_virtual_user": "3,4",
+                "is_include_group": "0",
+                "need_back": "0,0",
+                "is_include_folder": "1",
+                "count": "50",
+                "source": SOURCE,
+                "t": str(ts),
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = _check_auth(resp)
     groups = []
     for c in data.get("contacts", []):
         user = c.get("user", {})
@@ -196,6 +214,8 @@ def fetch_group_members(session: requests.Session, gid: int, all_members: bool =
     all_members=True 时带 `query_all_member=1`，返回 member_infos 全量（约 1000 条）；
     False 时只取前 20 条，但 owner/admins/guests 照常返回，适合启动时批量取角色。
     """
+    if _native is not None:
+        return _native_query(session, "members", gid, 5000 if all_members else 20)
     ts = int(time.time() * 1000)
     params = {
         "is_pc": "1",
@@ -229,6 +249,29 @@ def fetch_group_members(session: requests.Session, gid: int, all_members: bool =
     return data
 
 
+def fetch_group_nicks(session: requests.Session, gid: int) -> dict:
+    """群昵称（官方 `/webim/groupchat/query_nick.json?gid=`）。
+
+    返回 `{"result": true, "nick_infos": [{"uid": .., "nick": ..}, ...]}`；
+    只有设置过群昵称的成员才会出现在列表里。
+    """
+    if _native is not None:
+        return _native_query(session, "nicks", gid, 0)
+    ts = int(time.time() * 1000)
+    resp = _request_with_retry(
+        session, "GET", f"{API_BASE}/webim/groupchat/query_nick.json",
+        params={"gid": str(gid), "source": SOURCE, "t": str(ts)},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    data = _check_auth(resp)
+    if not data.get("result"):
+        raise FetchRejected(
+            "query_nick result=false (code={}, msg={})".format(
+                data.get("error_code"), str(data.get("error") or "")[:120]))
+    return data
+
+
 def fetch_messages(session: requests.Session, gid: int,
                    count: int = 50, max_mid: str = None) -> list[dict]:
     """获取群聊消息列表。max_mid 为空时取最新，有值时取该 mid 之前的更早消息。
@@ -239,6 +282,8 @@ def fetch_messages(session: requests.Session, gid: int,
           翻页游标用 msgs[0].id（最旧的 id 传给 max_mid = "取比这个更旧的"）。
           停止条件用 msgs[-1].id 和已知 max_mid 比较。
     """
+    if _native is not None:
+        return _native_query(session, "history", gid, count, max_mid)["messages"]
     ts = int(time.time() * 1000)
     params = {
         "id": str(gid),

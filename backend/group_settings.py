@@ -9,6 +9,9 @@
 from __future__ import annotations
 
 from . import config_store
+import json
+
+_native = None
 
 
 class SettingsError(Exception):
@@ -28,6 +31,8 @@ def _clean_name(value, gid: int) -> str:
 
 def sanitize_joined(groups) -> list[dict]:
     """把微博原始群对象压成允许下发的字段：gid / name / member_count。"""
+    if _native is not None:
+        return json.loads(_native.directory(json.dumps(groups or [], ensure_ascii=False), "joined"))
     out: list[dict] = []
     seen: set[int] = set()
     for g in groups or []:

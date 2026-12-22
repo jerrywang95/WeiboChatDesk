@@ -15,6 +15,7 @@ from .types import (
     MSG_TYPES, SKIP_TYPES, msg_type_name, media_type_name, is_redpacket,
 )
 
+_native = None
 log = logging.getLogger("weibo_im.parser")
 
 
@@ -117,6 +118,9 @@ def parse_message(raw: dict, default_gid: int | None = None) -> dict | None:
     Returns:
         解析后的消息字典，或 None（应跳过的消息）
     """
+    if _native is not None:
+        msg = _native.parse_message(json.dumps(raw, ensure_ascii=False), int(default_gid or 0))
+        return json.loads(msg) if msg else None
     info = raw.get("info", {})
     # 兼容 REST API 直接平铺的格式
     # REST API: msg={type, content, from_user, ...} 无 info 包装
