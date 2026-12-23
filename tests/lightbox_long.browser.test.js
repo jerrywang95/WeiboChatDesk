@@ -76,28 +76,31 @@ function parseResult(dom) {
   const port = srv.address().port;
   const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcd-lblong-"));
   try {
-    const dom = await runChrome(`http://127.0.0.1:${port}/?s=longMotion`, path.join(profileRoot, "long"));
-    if (DUMP) console.log(dom.slice(-6000));
-    const r = parseResult(dom);
-    assert(r, "页面没写回结果");
-    assert(!r.error, "页面内异常：" + r.error);
-    assert(!(r.errors && r.errors.length), "页面内 JS 错误：" + (r.errors || []).join(" | "));
-    const d = r.data;
-    assert.strictEqual(d.enterAnimated, true, "长图打开没有 transform 动画：" + JSON.stringify({ click: d.dbgClick, after: d.dbgAfter, settled: d.afterEnter }));
-    assert(d.enterTransform && d.enterTransform !== "none", "长图打开动画起始 transform 为空");
-    assert.strictEqual(d.enterLong, true, "打开动画期间不在长图模式");
-    assert.strictEqual(d.afterEnter.hidden, false, "打开后灯箱不可见");
-    assert.strictEqual(d.afterEnter.long, true, "打开后没有保持长图模式");
-    assert.strictEqual(d.afterEnter.transform, "", "打开结束后 transform 没清空");
-    assert.strictEqual(d.afterEnter.transition, "", "打开结束后 transition 没清空");
-    assert.strictEqual(d.afterEnter.opacity, "", "打开结束后图片仍透明");
-    assert(d.afterEnter.natH / d.afterEnter.natW >= 2.5, "夹具不是长图");
-    assert.strictEqual(d.closeAnimated, true, "长图关闭没有 transform 动画：" + JSON.stringify(d.afterClose));
-    assert(d.closeTransform && d.closeTransform.indexOf("translate3d") === 0, "长图关闭动画 transform 异常：" + d.closeTransform);
-    assert.strictEqual(d.afterClose.hidden, true, "关闭后灯箱仍显示");
-    assert.strictEqual(d.afterClose.long, false, "关闭后仍残留 lb-long");
-    assert.strictEqual(d.afterClose.width, "", "关闭后 width 没清理");
-    console.log("OK long image lightbox motion browser");
+    for (const reduced of [false, true]) {
+      const dom = await runChrome(`http://127.0.0.1:${port}/?s=longMotion&reduced=${reduced ? 1 : 0}`, path.join(profileRoot, reduced ? "reduced" : "long"));
+      if (DUMP) console.log(dom.slice(-6000));
+      const r = parseResult(dom);
+      assert(r, "页面没写回结果");
+      assert(!r.error, "页面内异常：" + r.error);
+      assert(!(r.errors && r.errors.length), "页面内 JS 错误：" + (r.errors || []).join(" | "));
+      const d = r.data;
+      assert.strictEqual(d.reduced, reduced, "动效偏好夹具不对");
+      assert.strictEqual(d.enterAnimated, !reduced, "长图打开动画不符合动效偏好：" + JSON.stringify({ nativeReduced: d.nativeReduced, click: d.dbgClick, after: d.dbgAfter, settled: d.afterEnter, history: d.enterHistory }));
+      if (!reduced) assert(d.enterTransform && d.enterTransform !== "none", "长图打开动画起始 transform 为空");
+      if (!reduced) assert.strictEqual(d.enterLong, true, "打开动画期间不在长图模式");
+      assert.strictEqual(d.afterEnter.hidden, false, "打开后灯箱不可见");
+      assert.strictEqual(d.afterEnter.long, true, "打开后没有保持长图模式");
+      assert.strictEqual(d.afterEnter.transform, "", "打开结束后 transform 没清空");
+      assert.strictEqual(d.afterEnter.transition, "", "打开结束后 transition 没清空");
+      assert.strictEqual(d.afterEnter.opacity, "", "打开结束后图片仍透明");
+      assert(d.afterEnter.natH / d.afterEnter.natW >= 2.5, "夹具不是长图");
+      assert.strictEqual(d.closeAnimated, !reduced, "长图关闭动画不符合动效偏好：" + JSON.stringify({ settled: d.afterClose, history: d.closeHistory }));
+      if (!reduced) assert(d.closeTransform && d.closeTransform.indexOf("translate3d") === 0, "长图关闭动画 transform 异常：" + d.closeTransform);
+      assert.strictEqual(d.afterClose.hidden, true, "关闭后灯箱仍显示");
+      assert.strictEqual(d.afterClose.long, false, "关闭后仍残留 lb-long");
+      assert.strictEqual(d.afterClose.width, "", "关闭后 width 没清理");
+    }
+    console.log("OK long image lightbox normal/reduced motion browser");
   } finally {
     srv.close();
     fs.rmSync(profileRoot, { recursive: true, force: true });

@@ -673,13 +673,23 @@
 
   // 长图灯箱也要和普通图片一样走 FLIP 打开/关闭动画（从缩略图飞入 / 缩回）
   def("longMotion", async function () {
+    // Exercise animations with an explicit motion preference; CI hosts may
+    // disable animations at OS level. Also test the reduced-motion path.
+    var query = "(prefers-reduced-motion: reduce)";
+    var nativeMatchMedia = window.matchMedia.bind(window);
+    var nativeReduced = nativeMatchMedia(query).matches;
+    var reduced = Q.get("reduced") === "1";
+    window.matchMedia = function (q) {
+      if (q !== query) return nativeMatchMedia(q);
+      return { matches: reduced, media: q };
+    };
     FIX.items = [imageMsg(G1, 1, 600, 3000)];
     await booted();
     setCols(520, 340);
     await wait(300);
     var img = document.querySelector('.mg-col[data-gid="' + G1 + '"] img.m-image');
     await imgReady(img);
-    var out = { thumb: rect(img) };
+    var out = { thumb: rect(img), nativeReduced: nativeReduced, reduced: reduced };
     var lb = document.getElementById("lightbox");
     var limg = document.getElementById("lightbox-img");
     // 用 MutationObserver 同步记录 style 变化：产品在 rAF 里设 transition/transform，并在
@@ -693,8 +703,9 @@
       return limg.style.transitionProperty === "transform" && Math.abs(durationMs - ms) < 0.001;
     }
     function observeFlight(ms) {
-      var seen = { trans: "", tf: "", long: false };
+      var seen = { trans: "", tf: "", long: false, history: [] };
       var mo = new MutationObserver(function () {
+        if (seen.history.length < 30) seen.history.push({ property: limg.style.transitionProperty, duration: limg.style.transitionDuration, transform: limg.style.transform, hidden: lb.classList.contains("hidden"), long: lb.classList.contains("lb-long") });
         if (seen.trans || lb.classList.contains("hidden")) return;
         if (hasTransformTransition(ms)) {
           seen.trans = limg.style.transition;
@@ -712,6 +723,7 @@
     enter.stop();
     var seen = enter.seen;
     out.dbgAfter = { anims: limg.getAnimations ? limg.getAnimations().length : -1, op: limg.style.opacity || "", hidden: limg.classList.contains("hidden"), lbHidden: lb.classList.contains("hidden"), src: !!limg.getAttribute("src") };
+    out.enterHistory = seen.history;
     out.enterAnimated = !!seen.trans;
     out.enterTransform = seen.tf;
     out.enterLong = seen.long;
@@ -730,6 +742,7 @@
     document.getElementById("lightbox-close").click();
     for (var j = 0; j < 320 && !close.seen.trans; j++) await wait(16);
     close.stop();
+    out.closeHistory = close.seen.history;
     out.closeAnimated = !!close.seen.trans;
     out.closeTransform = close.seen.tf;
     await wait(420);
