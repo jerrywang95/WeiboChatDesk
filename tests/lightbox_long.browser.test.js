@@ -83,7 +83,7 @@ function parseResult(dom) {
     assert(!r.error, "页面内异常：" + r.error);
     assert(!(r.errors && r.errors.length), "页面内 JS 错误：" + (r.errors || []).join(" | "));
     const d = r.data;
-    assert.strictEqual(d.enterAnimated, true, "长图打开没有 transform 动画");
+    assert.strictEqual(d.enterAnimated, true, "长图打开没有 transform 动画：" + JSON.stringify({ click: d.dbgClick, after: d.dbgAfter, settled: d.afterEnter }));
     assert(d.enterTransform && d.enterTransform !== "none", "长图打开动画起始 transform 为空");
     assert.strictEqual(d.enterLong, true, "打开动画期间不在长图模式");
     assert.strictEqual(d.afterEnter.hidden, false, "打开后灯箱不可见");
@@ -92,7 +92,7 @@ function parseResult(dom) {
     assert.strictEqual(d.afterEnter.transition, "", "打开结束后 transition 没清空");
     assert.strictEqual(d.afterEnter.opacity, "", "打开结束后图片仍透明");
     assert(d.afterEnter.natH / d.afterEnter.natW >= 2.5, "夹具不是长图");
-    assert.strictEqual(d.closeAnimated, true, "长图关闭没有 transform 动画");
+    assert.strictEqual(d.closeAnimated, true, "长图关闭没有 transform 动画：" + JSON.stringify(d.afterClose));
     assert(d.closeTransform && d.closeTransform.indexOf("translate3d") === 0, "长图关闭动画 transform 异常：" + d.closeTransform);
     assert.strictEqual(d.afterClose.hidden, true, "关闭后灯箱仍显示");
     assert.strictEqual(d.afterClose.long, false, "关闭后仍残留 lb-long");
