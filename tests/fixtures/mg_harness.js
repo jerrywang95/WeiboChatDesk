@@ -1678,6 +1678,10 @@
   // 抖音链接卡片：徽标「抖音」+ 作者 + 发布时间 + 点赞/评论/转发/收藏 + 正文（来自 /api/linkpreview），
   // 正文里的 t.cn 也换成「抖音」品牌标签
   def("douyinCard", async function () {
+    // Use the browser’s calendar year, not the runner’s clock or a fixed year.
+    var browserYear = new Date().getFullYear();
+    var priorYear = Q.get("priorYear") === "1";
+    var created = Date.UTC(browserYear - (priorYear ? 1 : 0), 9, 9, 12, 10, 59) / 1000;
     var text = "复制打开抖音，看看【示例作者的作品】 http://t.cn/AXlnGNps";
     var hit = msg(G1, 1, text, {
       raw_text: text,
@@ -1686,7 +1690,7 @@
     FIX.items = [hit];
     FIX.linkpreview = {
       ok: true, kind: "douyin", title: "", desc: "标题文案 #话题", text: "标题文案 #话题",
-      author: "Flex27", author_uid: "4219198", created: 1791547859,
+      author: "Flex27", author_uid: "4219198", created: created,
       stats: { like: 202786, comment: 6472, share: 116405, collect: 35579 },
       duration: 323334, site: "抖音", image: "", url: "https://www.iesdouyin.com/share/video/7694639401728576802/",
     };
@@ -1704,6 +1708,7 @@
       badge: tx(".c-badge"),
       badgeCls: (c && c.querySelector(".c-badge")) ? c.querySelector(".c-badge").className : "",
       byline: tx(".c-byline"), time: tx(".c-time"), title: tx(".c-title"),
+      browserYear: browserYear, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       desc: tx(".c-desc"), stats: tx(".c-stats"), url: tx(".c-url"),
       msg: (node && node.querySelector(".m-text")) ? node.querySelector(".m-text").textContent : "",
       linkpreviewCalls: FIX.linkpreviewCalls || 0,
@@ -1986,6 +1991,7 @@
       byline: tx(".c-byline"),
       bylineLink: !!(c && c.querySelector(".c-byline.c-user-link")),
       time: tx(".c-time"),
+      browserYear: new Date().getFullYear(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       title: tx(".c-title"),
       desc: tx(".c-desc"),
       stats: c ? Array.prototype.map.call(c.querySelectorAll(".bili-stats .bs-item"), function (x) { return x.textContent.trim(); }) : [],

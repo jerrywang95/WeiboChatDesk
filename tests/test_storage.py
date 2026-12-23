@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 import json
 import os
+import sys
+import types
 import tempfile
 import unittest
 import unittest.mock
@@ -88,27 +90,44 @@ class StoragePathTest(unittest.TestCase):
             storage.save_path(str(self.root / "other.db"))
         self.assertEqual(cm.exception.code, "env_locked")
 
+    def pick_folder(self, chosen):
+        # The real implementation uses PowerShell on Windows and Tk elsewhere.
+        # Keep both platform tests headless; never open a native dialog in CI.
+        if os.name == "nt":
+            def fake_run(args, env=None, **kw):
+                if chosen:
+                    Path(env["WCD_PICK_OUT"]).write_text(str(chosen), encoding="utf-8")
+                return storage.subprocess.CompletedProcess(
+                    args, 0, "OK\n" if chosen else "CANCEL\n", "")
+
+            with unittest.mock.patch.object(storage.subprocess, "run", side_effect=fake_run) as run:
+                result = storage.pick_directory(str(self.old_db))
+            run.assert_called_once()
+            return result
+
+        tk = types.ModuleType("tkinter")
+        filedialog = types.ModuleType("tkinter.filedialog")
+        tk.Tk = unittest.mock.Mock()
+        tk.filedialog = filedialog
+        filedialog.askdirectory = unittest.mock.Mock(return_value=str(chosen) if chosen else "")
+        with unittest.mock.patch.dict(sys.modules, {"tkinter": tk, "tkinter.filedialog": filedialog}):
+            result = storage.pick_directory(str(self.old_db))
+        filedialog.askdirectory.assert_called_once()
+        tk.Tk.return_value.destroy.assert_called_once()
+        return result
+
     def test_pick_folder_autofills_default_filename(self):
         chosen = self.root / "chosen-folder"
         chosen.mkdir()
 
-        def fake_run(args, env=None, **kw):
-            Path(env["WCD_PICK_OUT"]).write_text(str(chosen), encoding="utf-8")
-            return storage.subprocess.CompletedProcess(args, 0, "OK\n", "")
-
-        with unittest.mock.patch.object(storage.subprocess, "run", side_effect=fake_run):
-            res = storage.pick_directory(str(self.old_db))
+        res = self.pick_folder(chosen)
         self.assertTrue(res["canceled"] is False)
         self.assertEqual(os.path.normcase(res["dir"]), os.path.normcase(str(chosen)))
         self.assertEqual(os.path.normcase(res["path"]),
                          os.path.normcase(str(chosen / "weibo_im.db")))
 
     def test_pick_folder_cancel(self):
-        def fake_run(args, env=None, **kw):
-            return storage.subprocess.CompletedProcess(args, 0, "CANCEL\n", "")
-
-        with unittest.mock.patch.object(storage.subprocess, "run", side_effect=fake_run):
-            res = storage.pick_directory(str(self.old_db))
+        res = self.pick_folder(None)
         self.assertEqual(res, {"ok": True, "canceled": True, "dir": "", "path": ""})
 
 
