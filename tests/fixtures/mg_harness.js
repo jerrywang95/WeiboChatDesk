@@ -1991,6 +1991,7 @@
       byline: tx(".c-byline"),
       bylineLink: !!(c && c.querySelector(".c-byline.c-user-link")),
       time: tx(".c-time"),
+      browserYear: new Date().getFullYear(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       title: tx(".c-title"),
       desc: tx(".c-desc"),
       stats: c ? Array.prototype.map.call(c.querySelectorAll(".bili-stats .bs-item"), function (x) { return x.textContent.trim(); }) : [],

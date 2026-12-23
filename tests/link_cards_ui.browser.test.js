@@ -71,6 +71,21 @@ function parseResult(dom) {
   return JSON.parse(txt);
 }
 
+// Compare the fixture's fixed timestamp in the actual browser timezone,
+// independently of app.js. Preserve the year prefix when the calendar rolls over.
+function expectedPubTime(epochSeconds, browserYear, timeZone) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone, year: "numeric", month: "numeric", day: "numeric",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).formatToParts(epochSeconds * 1000);
+  const p = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  const prefix = Number(p.year) === browserYear ? "" : p.year + "年";
+  return `${prefix}${Number(p.month)}月${Number(p.day)}日 ${p.hour}:${p.minute}`;
+}
+assert.strictEqual(expectedPubTime(1797840323, 2026, "UTC"), "12月21日 08:05");
+assert.strictEqual(expectedPubTime(1797840323, 2026, "Asia/Shanghai"), "12月21日 16:05");
+assert.strictEqual(expectedPubTime(1797840323, 2027, "Asia/Shanghai"), "2026年12月21日 16:05");
+
 async function runScenario(serverPort, sc, profileRoot) {
   const dom = await runChrome(`http://127.0.0.1:${serverPort}/?s=${sc}`, path.join(profileRoot, sc));
   if (DUMP) console.log(dom.slice(0, 12000));
@@ -140,7 +155,8 @@ async function runScenario(serverPort, sc, profileRoot) {
       assert(d.badgeCls.indexOf("bili") >= 0, "徽标应有 bili 品牌色：" + d.badgeCls);
       assert.strictEqual(d.byline, "小鹤的播客仓库", "应显示 UP 主：" + d.byline);
       assert.strictEqual(d.bylineLink, false, "UP 主不应是微博主页链接");
-      assert.strictEqual(d.time, "12月21日 16:05", "应显示发布时间：" + d.time);
+      assert(Number.isInteger(d.browserYear) && d.timeZone, "缺少浏览器时区或年份");
+      assert.strictEqual(d.time, expectedPubTime(1797840323, d.browserYear, d.timeZone), "应显示发布时间（" + d.timeZone + "）");
       assert.strictEqual(d.title, "接入Skydive后，真正的豆包手机出现了", "标题不对：" + d.title);
       assert.strictEqual(d.desc, "", "desc 为空（'-'）时不应显示摘要：" + d.desc);
       assert.deepStrictEqual(d.stats, ["6.6万", "33", "2633", "205", "1903", "1986"],
