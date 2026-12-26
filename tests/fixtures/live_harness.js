@@ -673,35 +673,57 @@
 
   // 长图灯箱也要和普通图片一样走 FLIP 打开/关闭动画（从缩略图飞入 / 缩回）
   def("longMotion", async function () {
+    // Exercise animations with an explicit motion preference; CI hosts may
+    // disable animations at OS level. Also test the reduced-motion path.
+    var query = "(prefers-reduced-motion: reduce)";
+    var nativeMatchMedia = window.matchMedia.bind(window);
+    var nativeReduced = nativeMatchMedia(query).matches;
+    var reduced = Q.get("reduced") === "1";
+    window.matchMedia = function (q) {
+      if (q !== query) return nativeMatchMedia(q);
+      return { matches: reduced, media: q };
+    };
     FIX.items = [imageMsg(G1, 1, 600, 3000)];
     await booted();
     setCols(520, 340);
     await wait(300);
     var img = document.querySelector('.mg-col[data-gid="' + G1 + '"] img.m-image');
     await imgReady(img);
-    var out = { thumb: rect(img) };
+    var out = { thumb: rect(img), nativeReduced: nativeReduced, reduced: reduced };
     var lb = document.getElementById("lightbox");
     var limg = document.getElementById("lightbox-img");
     // 用 MutationObserver 同步记录 style 变化：产品在 rAF 里设 transition/transform，并在
     // transitionend / 兜底定时器里清理。轮询 setTimeout 在虚拟时间下可能错过这段短暂状态，
     // 观察者回调在每次属性写入后必定执行，能可靠捕获真实动画状态（并非放宽断言）。
-    var seen = { trans: "", tf: "", long: false };
-    var mo = new MutationObserver(function () {
-      if (seen.trans) return;
-      if (lb.classList.contains("hidden")) return;
-      var tr = limg.style.transition || "";
-      if (/transform 300ms/.test(tr)) {
-        seen.trans = tr;
-        seen.tf = limg.style.transform || "";
-        seen.long = lb.classList.contains("lb-long");
-      }
-    });
-    mo.observe(limg, { attributes: true, attributeFilter: ["style"] });
+    // CSSOM may serialize 300ms as 0.3s. Compare the actual longhand
+    // property and duration rather than the shorthand's text representation.
+    function hasTransformTransition(ms) {
+      var dur = limg.style.transitionDuration || "";
+      var durationMs = dur.endsWith("ms") ? parseFloat(dur) : (dur.endsWith("s") ? parseFloat(dur) * 1000 : NaN);
+      return limg.style.transitionProperty === "transform" && Math.abs(durationMs - ms) < 0.001;
+    }
+    function observeFlight(ms) {
+      var seen = { trans: "", tf: "", long: false, history: [] };
+      var mo = new MutationObserver(function () {
+        if (seen.history.length < 30) seen.history.push({ property: limg.style.transitionProperty, duration: limg.style.transitionDuration, transform: limg.style.transform, hidden: lb.classList.contains("hidden"), long: lb.classList.contains("lb-long") });
+        if (seen.trans || lb.classList.contains("hidden")) return;
+        if (hasTransformTransition(ms)) {
+          seen.trans = limg.style.transition;
+          seen.tf = limg.style.transform || "";
+          seen.long = lb.classList.contains("lb-long");
+        }
+      });
+      mo.observe(limg, { attributes: true, attributeFilter: ["style"] });
+      return { seen: seen, stop: function () { mo.disconnect(); } };
+    }
+    var enter = observeFlight(300);
     out.dbgClick = { connected: img.isConnected, rect: rect(img), n: img.getClientRects().length };
     img.dispatchEvent(new MouseEvent("click", { bubbles: true }));
-    for (var i = 0; i < 320 && !seen.trans; i++) await wait(16);
-    mo.disconnect();
+    for (var i = 0; i < 320 && !enter.seen.trans; i++) await wait(16);
+    enter.stop();
+    var seen = enter.seen;
     out.dbgAfter = { anims: limg.getAnimations ? limg.getAnimations().length : -1, op: limg.style.opacity || "", hidden: limg.classList.contains("hidden"), lbHidden: lb.classList.contains("hidden"), src: !!limg.getAttribute("src") };
+    out.enterHistory = seen.history;
     out.enterAnimated = !!seen.trans;
     out.enterTransform = seen.tf;
     out.enterLong = seen.long;
@@ -716,18 +738,13 @@
       natW: limg.naturalWidth,
       natH: limg.naturalHeight,
     };
+    var close = observeFlight(240);
     document.getElementById("lightbox-close").click();
-    var closeAnimated = false, closeTransform = "";
-    for (var j = 0; j < 320; j++) {
-      await wait(16);
-      if (/transform 240ms/.test(limg.style.transition || "")) {
-        closeAnimated = true;
-        closeTransform = limg.style.transform || "";
-        break;
-      }
-    }
-    out.closeAnimated = closeAnimated;
-    out.closeTransform = closeTransform;
+    for (var j = 0; j < 320 && !close.seen.trans; j++) await wait(16);
+    close.stop();
+    out.closeHistory = close.seen.history;
+    out.closeAnimated = !!close.seen.trans;
+    out.closeTransform = close.seen.tf;
     await wait(420);
     out.afterClose = {
       hidden: lb.classList.contains("hidden"),
