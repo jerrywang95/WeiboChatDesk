@@ -445,7 +445,24 @@ fn bilibili_preview(bvid: &str) -> Result<Value> {
     let data: Value = serde_json::from_slice(&body)?;
     bilibili_json(&data).ok_or_else(|| "bilibili api".into())
 }
-fn preview(a: &account::Account, source: &str, video_only: bool) -> Result<Value> {
+fn photo_source(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    host.ends_with(".sinaimg.cn")
+        && url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && ["jpg", "jpeg", "png", "webp", "gif", "avif"]
+            .contains(&url.path().rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str())
+}
+
+fn repost_photo(html: &str) -> Option<Url> {
+    let re = Regex::new(r#"(?is)<div\b[^>]*\bclass=["']img-box["'][^>]*>\s*<img\b[^>]*?\ssrc=["']([^"']+)["']"#).ok()?;
+    let url = Url::parse(&re.captures(html)?[1].replace("&amp;", "&")).ok()?;
+    photo_source(&url).then_some(url)
+}
+
+fn preview(a: &account::Account, source: &str, video_only: bool, photo_only: bool) -> Result<Value> {
     let mut url = Url::parse(source)?;
     for _ in 0..5 {
         let host = url.host_str().ok_or("host")?.to_owned();
@@ -455,6 +472,16 @@ fn preview(a: &account::Account, source: &str, video_only: bool) -> Result<Value
             || url.password().is_some()
         {
             return Err("url".into());
+        }
+        // 图片探测只允许匿名访问短链和转发图片页，每一跳都重新判断。
+        if photo_only {
+            if photo_source(&url) {
+                return Ok(json!({"ok":true,"image":url.as_str()}));
+            }
+            if url.scheme() != "https" || !(host == "t.cn" ||
+                (host == "photo.weibo.com" && url.path().starts_with("/h5/repost/reppic_id/"))) {
+                return Ok(json!({"ok":false}));
+            }
         }
         // B 站视频：b23.tv 短链先跟随上一轮跳转拿到 BV 号；接口失败再退回通用 og 解析
         if let Some(bvid) = bilibili_bv(&url) {
@@ -585,6 +612,12 @@ fn preview(a: &account::Account, source: &str, video_only: bool) -> Result<Value
             .read_to_end(&mut bytes)?;
         let bytes = decode_body(&encoding, bytes)?;
         let html = String::from_utf8_lossy(&bytes);
+        if photo_only {
+            return Ok(match repost_photo(&html).filter(|_| host == "photo.weibo.com") {
+                Some(pic) => json!({"ok":true,"image":pic.as_str()}),
+                None => json!({"ok":false}),
+            });
+        }
         if url.host_str() == Some("mp.weixin.qq.com") {
             return Ok(wechat_preview(&html, url.as_str()));
         }
@@ -724,7 +757,7 @@ pub(super) fn remote(a: &account::Account, route: &str, p: &Params) -> Result<Va
                 json!({"ok":true,"uid":uid.to_string(),"name":u["screen_name"],"avatar":u["avatar_large"],"desc":u["description"],"followers":u["followers_count"],"friends":u["friends_count"],"statuses":u["statuses_count"],"verified":u["verified"],"verified_reason":u["verified_reason"],"location":u["location"],"gender":u["gender"],"profile_url":format!("https://weibo.com/u/{uid}")}),
             )
         }
-        "rtvideo" | "linkpreview" => preview(a, arg("u"), route == "rtvideo"),
+        "rtvideo" | "linkpreview" => preview(a, arg("u"), route == "rtvideo", route == "linkpreview" && arg("photo") == "1"),
         "videoinfo" => {
             let mut info = video(arg("oid"))?;
             info.as_object_mut().unwrap().remove("urls");
@@ -844,6 +877,17 @@ mod tests {
     use super::decode_body;
     use reqwest::Url;
     use std::io::Write;
+
+    #[test]
+    fn repost_images_are_scoped() {
+        let html = r#"<div class="img-box" style="max-height:100%"><img
+            src="https://wx4.sinaimg.cn/bmiddle/sample.jpg"></div>"#;
+        assert!(super::repost_photo(html).is_some());
+        for bad in ["wx4.sinaimg.cn.invalid", "wx4.sinaimg.cn@localhost", "localhost"] {
+            assert!(super::repost_photo(&html.replace("wx4.sinaimg.cn",bad)).is_none());
+        }
+        assert!(super::repost_photo(&html.replace("img-box","avatar")).is_none());
+    }
 
     #[test]
     fn douyin_router_item_and_share_id() {

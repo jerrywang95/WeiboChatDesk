@@ -75,6 +75,12 @@ class ActiveTitlesTest(unittest.TestCase):
         out2 = store.active_titles(GID, NOW + 7 * DAY)
         self.assertEqual(out2, {})
 
+    def test_historical_periods_keep_renewals_and_expired_awards(self):
+        out = store.active_titles(GID, NOW - DAY, history=True)
+        self.assertEqual(len([t for t in out["101"] if t["name"] == "早鸟"]), 2)
+        self.assertEqual(out["103"][0]["name"], "夜猫")
+        self.assertNotIn("105", out)
+
 
 class GroupMetaApiTest(unittest.TestCase):
     def setUp(self):

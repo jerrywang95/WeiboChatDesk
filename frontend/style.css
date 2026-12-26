@@ -215,6 +215,7 @@ button { font-family: inherit; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .g-badge {
+  white-space: nowrap; font-variant-numeric: tabular-nums;
   flex: 0 0 auto; min-width: 18px; height: 18px; padding: 0 5px;
   border-radius: 9px; background: var(--accent); color: #fff;
   font-size: 11px; font-weight: 600;
@@ -909,9 +910,13 @@ button { font-family: inherit; }
 #msg-list.show-bubble .msg .m-bubble > .m-share-card:first-child {
   margin-top: 0; padding-top: 0; border-top: 0;
 }
-/* 纯文本里的链接卡片（has-link）：卡片按 520px 标准宽度铺开，气泡跟着定宽，
-   正文与卡片左右边缘对齐；窄窗口时退回 100% */
-#msg-list.show-bubble .msg .m-bubble.has-link { width: min(100%, 520px); }
+/* 统一从可用宽度开始测量，避免引用与原消息采用不同的固定宽度。 */
+#msg-list.show-bubble .msg .m-body > .m-bubble:where(:has(> .m-card:not(.has-pics))) {
+  width: min(100%, 546px);
+}
+#msg-list.show-bubble .msg .m-body > :is(.m-text,.m-bubble,.m-card)[data-fit] {
+  width: var(--bubble-fit);
+}
 #msg-list.show-bubble .msg .m-bubble > .m-card:hover { border-color: transparent; border-top-color: var(--border-strong); }
 #msg-list.show-bubble .msg .m-bubble > .m-card:hover .c-title { color: var(--accent); }
 #msg-list.show-bubble .msg .m-bubble > .m-card.has-pics { max-width: min(100%, 840px); }

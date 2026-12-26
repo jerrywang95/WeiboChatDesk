@@ -1347,6 +1347,11 @@ async def api_group_meta(request):
     gid = _int(request.query_params, "gid")
     if not gid:
         return JSONResponse({"error": "gid required"}, status_code=400)
+    if "title_day" in request.query_params:
+        day = _int(request.query_params, "title_day")
+        if not day or not 0 < day <= 253402214400000:
+            return JSONResponse({"error": "invalid title day"}, status_code=400)
+        return JSONResponse({"gid": gid, "periods": await run_in_threadpool(store.active_titles, gid, day, True)})
     data = await run_in_threadpool(_group_meta_get, gid)
     return JSONResponse(data)
 
@@ -3387,6 +3392,8 @@ async def api_linkpreview(request):
     if DEMO:
         return JSONResponse({"ok": False, "error": "演示模式不访问外部网络", "demo": True},
                             status_code=403)
+    if request.query_params.get("photo") == "1":
+        return JSONResponse(await run_in_threadpool(linkpreview.repost_photo, u))
     key = hashlib.sha1(u.encode("utf-8")).hexdigest()
     try:
         LINK_CACHE.mkdir(parents=True, exist_ok=True)

@@ -3,6 +3,24 @@ use serde_json::{json, Value as Json};
 use std::{collections::{HashMap, HashSet}, path::Path, time::{Duration, SystemTime, UNIX_EPOCH}};
 
 pub struct History(pub(crate) Connection);
+#[cfg(test)]
+#[test]
+fn title_periods_include_past_renewals_and_clip_query_by_group_and_day() {
+    let h = History(Connection::open_in_memory().unwrap());
+    h.0.execute_batch("CREATE TABLE messages(gid INTEGER, created_at INTEGER, raw_json TEXT)").unwrap();
+    let day = 86_400_000i64;
+    let start = 100 * day;
+    for (gid, offset, name) in [(1,-day,"早鸟"),(1,-3,"早鸟"),(1,7,"早鸟"),(1,day,"夜猫"),(1,-6*day,"龙王"),(2,1,"百灵")] {
+        let notice = json!({"info":{"data":{"title":{"value":name,"scheme":"identifierList"},"nick":{"scheme":"userinfo?uid=77"}}}});
+        h.0.execute("INSERT INTO messages VALUES (?, ?, ?)",rusqlite::params![gid,start+offset,notice.to_string()]).unwrap();
+    }
+    let periods = h.title_periods(1,start,true).unwrap();
+    let titles = periods["77"].as_array().unwrap();
+    assert_eq!(titles.len(),3);
+    assert_eq!(titles[0]["since"],start+7);
+    assert_eq!(titles[1]["since"],start-3);
+    assert_eq!(titles[2]["until"],start+day);
+}
 pub type Record = HashMap<String, Value>;
 pub type Cursor = (i64, i64);
 const COLUMNS:&str="id,mid,gid,msg_type,msg_type_name,media_type,sender_id,sender_name,text,fid,media_orig_url,media_local_path,url_objects,pic_infos,template,template_data,recall_mids,recall_by,attitude_data,created_at,raw_json";
@@ -102,13 +120,18 @@ impl History {
     /// 普通头衔按获得通知起算 1 天，龙王 1 周；与 Python `store.active_titles` 同口径。
     pub fn active_titles(&self, gid: i64) -> Result<Json> {
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-        let cutoff = now_ms - 8 * 86_400_000i64;
+        self.title_periods(gid, now_ms, false)
+    }
+    // Include every award overlapping the requested UTC day, including renewals.
+    pub fn title_periods(&self, gid: i64, now_ms: i64, history: bool) -> Result<Json> {
+        let cutoff = now_ms.saturating_sub(8 * 86_400_000i64);
+        let end = now_ms.saturating_add(if history { 86_400_000 } else { 60_001 });
         let mut stmt = self.0.prepare(
             "SELECT created_at, raw_json FROM messages \
-             WHERE gid=? AND created_at>=? AND raw_json LIKE '%identifierList%' \
+             WHERE gid=? AND created_at>=? AND created_at<? AND raw_json LIKE '%identifierList%' \
              ORDER BY created_at DESC",
         )?;
-        let mut rows = stmt.query(rusqlite::params![gid, cutoff])?;
+        let mut rows = stmt.query(rusqlite::params![gid, cutoff, end])?;
         let mut out = serde_json::Map::new();
         let mut seen: HashSet<(String, String)> = HashSet::new();
         while let Some(r) = rows.next()? {
@@ -129,11 +152,11 @@ impl History {
             if name.is_empty() || uid.is_empty() {
                 continue;
             }
-            if !seen.insert((uid.clone(), name.clone())) {
+            if !history && !seen.insert((uid.clone(), name.clone())) {
                 continue;
             }
             let dur: i64 = if name == "龙王" { 7 * 86_400_000 } else { 86_400_000 };
-            if created <= 0 || now_ms - created >= dur || now_ms < created - 60_000 {
+            if created <= 0 || now_ms.saturating_sub(created) >= dur {
                 continue;
             }
             let mut icon = v["icon"]
@@ -156,7 +179,7 @@ impl History {
             }
             let arr = out.entry(uid).or_insert_with(|| json!([]));
             if let Some(a) = arr.as_array_mut() {
-                a.push(json!({"name": name, "icon": icon, "since": created, "until": created + dur}));
+                a.push(json!({"name": name, "icon": icon, "since": created, "until": created.saturating_add(dur)}));
             }
         }
         Ok(Json::Object(out))

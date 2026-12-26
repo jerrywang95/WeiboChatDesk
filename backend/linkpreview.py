@@ -885,6 +885,39 @@ def _safe_page_url(v, fallback: str) -> str:
     return share_https_url(fallback)
 
 
+def repost_photo(url: str) -> dict:
+    """Only resolve public repost pictures. No account cookies or arbitrary redirects."""
+    from urllib.parse import urljoin
+    try:
+        for _ in range(5):
+            p = urlparse(url)
+            if p.scheme != "https" or not re.fullmatch(r"[a-z0-9.-]+", p.netloc):
+                break
+            if p.netloc.endswith(".sinaimg.cn") and re.search(r"\.(?:jpe?g|png|gif|webp|avif)$", p.path, re.I):
+                return {"ok": True, "image": url}
+            if not (p.netloc == "t.cn" or (p.netloc == "photo.weibo.com"
+                                            and p.path.startswith("/h5/repost/reppic_id/"))):
+                break
+            with requests.get(url, headers={"User-Agent": UA}, stream=True, timeout=8,
+                              allow_redirects=False, verify=settings.tls_verify()) as r:
+                if r.is_redirect:
+                    url = urljoin(url, r.headers["Location"])
+                    continue
+                r.raise_for_status()
+                if p.netloc != "photo.weibo.com":
+                    break
+                body = next(r.iter_content(65536), b"").decode("utf-8", "replace")
+                match = re.search(r"""<div\b[^>]*\bclass=["']img-box["'][^>]*>\s*<img\b[^>]*?\ssrc=["']([^"']+)["']""", body, re.I)
+                if not match:
+                    break
+                url = html_mod.unescape(match.group(1))
+                if not re.fullmatch(r"https://[a-z0-9.-]+\.sinaimg\.cn/[^\\\s]+", url):
+                    break
+    except (requests.RequestException, ValueError):
+        pass
+    return {"ok": False}
+
+
 def fetch_preview(url: str) -> dict:
     """url → {ok, kind: weibo|wechat|web, ...}；任何失败返回 {'ok': False}。"""
     try:

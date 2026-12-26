@@ -98,6 +98,7 @@ function makeCtx(opts) {
     unreadRev: new Map(),
     viewGen: 0,                       // 与 app.js 的视图代次同义（迟到响应据此丢弃）
     jumpEpoch: 0,
+    WINDOW_LIMIT: 360, SHARE: {on:false}, windowAnchor: () => null, mountMid: () => {},
     pillPending: new Set(),           // 待看新消息（readPositionsByGid 要跳过它们）
     listEl: { querySelector: () => null, querySelectorAll: () => [] },
     sc: { scrollHeight: 1000, clientHeight: 600, scrollTop: 0,
@@ -122,6 +123,7 @@ function makeCtx(opts) {
     pillNode: (mid) => base.nodes[String(mid)] || null,
     setBadge: (gid, n) => base.badges.push([gid, n]),
     syncPill: () => {},                // 胶囊数字走角标（这些用例不关心显示）
+    currentWindow: () => null, queueHistoryRelease: () => {},
     scheduleUnreadSync: () => {},      // 未读校准走接口，这些用例不联网
     isUnreadMsg: () => true,           // 默认按未读处理；需要精确判定的用例自己注入
     autoFollowOn: () => false, bootPin: false, pinUntil: 1,
@@ -235,6 +237,7 @@ function makeSendJumpCtx(opts) {
           "cpReturnLive", "cpSendText", "qItemFromBtn", "captureView", "captureSource",
           "jumpLog", "pushJumpFrame", "jumpToQuoteInner"],
   });
+  c.mountMid = () => {};
   c.jumpEpoch = 0;
   c.qResEpoch = 0;
   c.jumpBusy = false;
@@ -1487,6 +1490,7 @@ function makeMergeCtx() {
     fmtDay: (ts) => "DAY" + new Date(ts).toDateString(),
     nearBottom: () => true,
     applyCompaction: () => {},
+    syncTailHeads: () => {},
     mgApplyGrouping: () => 0,
     mgRefreshTailState: () => {},
     mgInsertLate: (m) => {
@@ -1546,7 +1550,7 @@ function makeMergeCtx() {
   const ctx = vm.createContext(base);
   ["pad", "dayKey", "dayStartMs", "sameGroup", "isSysKind", "lastRunEl", "mgBuildOrd",
    "mgOrdOf", "mgIdOf", "mgMidOf", "mgSortKey", "mgCmp", "mgSummaryNodes", "mgSummarySeq",
-   "mgSeqPrune", "mgRelocateAll", "mgLedgerStale", "mgAppendNewNodes", "appendMergeCols"]
+   "mgSeqPrune", "mgRelocateAll", "mgLedgerStale", "mgAppendNewNodes", "plainTail", "appendMergeCols"]
     .forEach((n) => vm.runInContext(extract(n), ctx));
   return base;
 }
@@ -2211,7 +2215,11 @@ test("黑名单：隐藏只命中名单成员，系统胶囊豁免、其他群�
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "system" }), false);
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "recall" }), false);
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "redpacket" }), false);
-  assert.strictEqual(ctx.blkEffectiveMode({ gid: 111, sender_id: 7, kind: "card" }), "", "分享卡片不套用");
+  for (const kind of ["card","minicard"]) {
+    assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind }), true);
+    assert.strictEqual(ctx.blkDropped({ gid: 222, sender_id: 7, kind }), false);
+    assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 8, kind }), false);
+  }
   ctx.SC_STATIC = true;
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "normal" }), false);
 });

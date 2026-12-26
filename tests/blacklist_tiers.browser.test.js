@@ -93,6 +93,8 @@ function parseResult(dom) {
     assert(d.fold.summaries.some((x) => x.indexOf("已折叠 3 条黑名单消息") >= 0), "黑名单折叠档应合并 3 条：" + JSON.stringify(d.fold.summaries));
     assert.strictEqual(d.fold.hidden, true, "黑名单折叠档应隐藏单条节点");
     assert.strictEqual(d.hide.exists, false, "黑名单隐藏档应完全不显示");
+    assert.strictEqual(d.hiddenCards,0);
+    assert.strictEqual(d.restoredCards,2);
     assert.strictEqual(d.compactOpen, true, "黑名单精简档点击后应展开原文");
     console.log("OK blacklist tiers browser");
   } finally {

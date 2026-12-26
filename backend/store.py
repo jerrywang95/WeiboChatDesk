@@ -2591,12 +2591,12 @@ TITLE_DAY_MS = 86400 * 1000
 _TITLE_UID_RE = re.compile(r"[?&]uid=(\d+)")
 
 
-def active_titles(gid: int, now_ms: int | None = None) -> dict:
+def active_titles(gid: int, now_ms: int | None = None, history: bool = False) -> dict:
     """当前仍在佩戴期内的头衔：uid(str) -> [{name, icon, since, until}, ...]。
 
     从本地系统通知「恭喜 X 获得/蝉联/本期获得 “Y” 标识」推算：
     - 每层只按获得时间起算：普通 1 天、龙王 7 天；
-    - 同一人同一头衔取最近一次通知；过期的不返回。
+    - 默认仅返回最近有效通知，history 模式保留与指定日期相交的每次授予。
     """
     now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     cutoff = now_ms - 8 * TITLE_DAY_MS
@@ -2605,9 +2605,9 @@ def active_titles(gid: int, now_ms: int | None = None) -> dict:
         conn = connect_ro()
         rows = conn.execute(
             "SELECT created_at, raw_json FROM messages "
-            "WHERE gid=? AND created_at>=? AND raw_json LIKE '%identifierList%' "
+            "WHERE gid=? AND created_at>=? AND created_at<? AND raw_json LIKE '%identifierList%' "
             "ORDER BY created_at DESC",
-            (int(gid), cutoff),
+            (int(gid), cutoff, now_ms + (TITLE_DAY_MS if history else 60001)),
         ).fetchall()
     except Exception as e:
         log.debug("active_titles %s: %s", gid, e)
@@ -2635,12 +2635,12 @@ def active_titles(gid: int, now_ms: int | None = None) -> dict:
         if not name or not m:
             continue
         uid = m.group(1)
-        if (uid, name) in seen:
+        if not history and (uid, name) in seen:
             continue
         seen.add((uid, name))
         created = int(r["created_at"] or 0)
         dur = (7 * TITLE_DAY_MS) if name == "龙王" else TITLE_DAY_MS
-        if created <= 0 or now_ms - created >= dur or now_ms < created - 60000:
+        if created <= 0 or now_ms - created >= dur:
             continue
         icon = str(raw.get("icon") or info.get("icon") or "").strip()
         if not icon.startswith("https://"):

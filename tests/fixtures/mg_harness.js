@@ -2277,7 +2277,14 @@
     var B = [];
     for (var i = 1; i <= 3; i++) B.push(msg(G1, i, "黑名单消息" + i, { sender_id: 77, sender_name: "黑名单人" }));
     var N = msg(G1, 4, "普通人消息", { sender_id: 11, sender_name: "甲" });
-    FIX.items = B.concat([N]);
+    var cards = ["card","minicard"].map(function(kind,i){
+      return msg(G1,5+i,"https://weibo.com/123456/abc",{sender_id:77,kind:kind,
+        cards:[{kind:"weibo",desc:"测试卡片",url:"https://weibo.com/123456/abc"}]});
+    });
+    function visibleCards(){return cards.filter(function(m){
+      return document.querySelector('.msg[data-mid="'+m.mid+'"] .m-card');
+    }).length;}
+    FIX.items = B.concat([N],cards);
     await booted();
     await wait(150);
     function bn() { return document.querySelector('.msg[data-mid="' + B[0].mid + '"]'); }
@@ -2303,9 +2310,11 @@
       hidden: bn().classList.contains("prc-collapsed"),
     };
     pickBlk("hide"); await wait(160);
+    outd.hiddenCards = visibleCards();
     outd.hide = { exists: !!bn(), anyMsg: document.querySelectorAll('.msg[data-mid="' + B[0].mid + '"]').length };
     // 切回精简后，点一下可展开原文
     pickBlk("compact"); await wait(150);
+    outd.restoredCards = visibleCards();
     var cov = bn() && bn().querySelector(".prc-cover");
     if (cov) cov.click();
     await wait(120);

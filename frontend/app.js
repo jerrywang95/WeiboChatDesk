@@ -275,8 +275,8 @@
     presentOpen: new Set(), // 已展开的胶囊条 / 折叠消息（key=pf:... / pf:fold:...）
     hideFraud: false,  // 兼容旧工具栏纽：由「消息呈现」的 sys:fraud 档位派生
     noticeReveal: new Set(),  // 搜索跳转时放行的防诈提醒 mid
-    linkPreviews: new Map(),  // url -> Promise<预览数据>（会话级缓存）
-    rtvCache: new Map(),      // 原博链接 -> /api/rtvideo 结果（会话级；非视频也缓存，避免反复探测）
+    linkPreviews: boundedCache(512),  // url -> Promise<预览数据>（会话级缓存）
+    rtvCache: boundedCache(512),      // 原博链接 -> /api/rtvideo 结果（会话级；非视频也缓存，避免反复探测）
     ptime: localStorage.getItem("wcd.ptime") !== "0",  // 精确时间显示（默认开）
     bubble: localStorage.getItem("wcd.bubble") !== "0",  // 消息气泡样式（默认开）
     attitude: localStorage.getItem("wcd.attitude") !== "0",  // 消息表态显示（默认开）
@@ -486,8 +486,24 @@
     return v + " " + units[i];
   }
   const FILE_WATCH_DELAYS = [1500, 2500, 3500, 5000, 7000, 3000, 4000, 6000, 10000, 15000, 25000];
+  // 可重新查询的元数据缓存按最近访问淘汰，不持有无限量的链接和媒体。
+  function boundedCache(limit) {
+    return new class extends Map {
+      get(k) {
+        const value = super.get(k);
+        if (super.has(k)) { super.delete(k); super.set(k,value); }
+        return value;
+      }
+      set(k,value) {
+        super.delete(k);
+        super.set(k,value);
+        if (this.size > limit) super.delete(this.keys().next().value);
+        return this;
+      }
+    }();
+  }
   const fileWatchTimers = new Map();   // mid -> 定时器（同一消息只轮询一次）
-  const fileInfoCache = new Map();     // 原始 msget URL -> {name,size,content_type}
+  const fileInfoCache = boundedCache(1024);     // 原始 msget URL -> {name,size,content_type}
   function fileInfoUrl(f) {
     try {
       const u = new URL(f.url, location.href);
@@ -1322,7 +1338,7 @@
   // 渲染前先把这一批消息里的图片用 Image() 预取一遍（走 /api/proxy，本地缓存，
   // 通常几十毫秒），拿到 naturalWidth/Height 后写进 width/height 属性，浏览器
   // 就能在图片到达前按真实宽高比预留空间，加载完成时高度不再变化。
-  const IMG_DIMS = new Map();        // url -> {w,h} | null
+  const IMG_DIMS = boundedCache(4096);        // url -> {w,h} | null
   const IMG_DIM_WAIT = new Map();    // url -> true（预取中）
   function collectImageUrls(items) {
     const out = [];
@@ -1772,7 +1788,7 @@
   }
 
   // ── 微博个人主页卡片（链接是单个数字 uid 的主页时，展示基本资料）──
-  const PROF_CARDS = new Map();     // uid -> {data, promise}（会话缓存；后端另有 7 天磁盘缓存）
+  const PROF_CARDS = boundedCache(512);     // uid -> {data, promise}（会话缓存；后端另有 7 天磁盘缓存）
   function weiboProfileUid(url) {
     const u = String(url || "").trim();
     let m = /^https?:\/\/(?:(?:www|m)\.)?weibo\.com\/(?:u\/)?(\d{5,20})\/?(?:[?#].*)?$/i.exec(u);
@@ -1909,6 +1925,12 @@
     return a;
   }
   function renderMsg(m, groupFirst, isTarget) {
+    const reuse = windowReuse?.get(m);
+    if (reuse && reuse.dataset.gfirst === (groupFirst ? "1":"0")) {
+      reuse.classList.remove("seen-boundary", "seen-boundary-cont");
+      reuse.style.removeProperty("margin-top");
+      return reuse;
+    }
     rememberLinks(m);   // 正文链接 → 平台记忆（B 站 / 小红书标签要用）
     const daySet = groupFirst === undefined;
     const wrap = el("div", "msg" + (groupFirst ? "" : " grouped") + (isTarget ? " target" : ""));
@@ -2167,6 +2189,7 @@
             ${rtHTML(c.rt)}
             ${host ? `<div class="c-url">${esc(host)}</div>` : ""}
           </div>${pic}`;
+        if (isWb) decorateWeiboLinks(a);
         bindThumbs(a);
         if (c.video && c.video.play) attachCardVideo(a, c.video, m);   // 离线 status 自带 page_info 时直接可播
         const rtl = a.querySelector(".c-rt-link");
@@ -2330,6 +2353,7 @@
       if (acts.children.length) wrap.appendChild(acts);
     }
     scheduleQuoteResolve();
+    if (!SC_STATIC) watchBubble(wrap);
     return wrap;
   }
 
@@ -2469,7 +2493,7 @@
   function cardElFor(c, url) {
     // 有视频、或正文带内联链接（<a> 里不能再嵌 <a>）→ 用 <div>，点空白处仍打开原文
     const hasLk = !!(c && Array.isArray(c.links) && c.links.length);
-    const hasVid = !!((c && c.video && c.video.play) || (c && c.has_video) || hasLk);
+    const hasVid = !!(c?.kind === "weibo" || c?.rt || (c?.kind !== "search" && /^https?:\/\/(?:[\w-]+\.)?weibo\.(?:com|cn)\//i.test(url)) || (c && c.video && c.video.play) || (c && c.has_video) || hasLk);
     const searchCls = c && c.kind === "search" ? " searchcard" : "";
     if (!hasVid) {
       const a = el("a", "m-card" + searchCls);
@@ -2703,6 +2727,76 @@
       box.appendChild(v);
     } catch (e) {
       reset("解析失败");
+    }
+  }
+  const repostCache = boundedCache(256);
+  function weiboPhotoSource(href) {
+    try {
+      const u = new URL(href);
+      if (!/^https?:$/.test(u.protocol) || u.port || u.username || u.password) return "";
+      u.protocol = "https:";
+      return u.hostname.endsWith(".sinaimg.cn") && /\.(?:jpg|png|jpeg|gif|webp|avif)$/i.test(u.pathname) ? u.href : "";
+    } catch { return ""; }
+  }
+  async function resolveRepostPhoto(href) {
+    const direct = weiboPhotoSource(href);
+    if (direct) return direct;
+    if (!/^https?:\/\/(?:t\.cn\/[\w-]+|photo\.weibo\.com\/h5\/repost\/reppic_id\/[\w:-]+)\/?$/i.test(href)) return "";
+    const url = href.replace(/^http:/i,"https:");
+    let pending = repostCache.get(url);
+    if (!pending) {
+      pending = fetch("/api/linkpreview?photo=1&u="+encodeURIComponent(url))
+        .then(r=>r.json()).then(d=>d.ok ? weiboPhotoSource(d.image) : "")
+        .catch(()=>{repostCache.delete(url); return "";});
+      repostCache.set(url,pending);
+    }
+    return pending;
+  }
+  // 仅处理尚未标注的文字，避免覆盖官方话题、视频链接或生成嵌套锚点。
+  function decorateWeiboLinks(root) {
+    for (const desc of root.querySelectorAll(".c-desc,.c-rt-desc")) {
+      const walk = document.createTreeWalker(desc,NodeFilter.SHOW_TEXT);
+      const nodes = [];
+      while (walk.nextNode()) if (!walk.currentNode.parentElement.closest("a,.mention")) nodes.push(walk.currentNode);
+      for (const node of nodes) {
+        const text = node.data;
+        let pos = 0;
+        const frag = document.createDocumentFragment();
+        for (const hit of text.matchAll(/https?:\/\/[^\s<>"'，。！？、；：（）【】「」\u200b]+/gi)) {
+          const raw = hit[0].replace(/[.,;:!?)\]]+$/,"");
+          let u;
+          try { u = new URL(raw); } catch { continue; }
+          if (u.username || u.password) continue;
+          const a = el("a","c-inline-link");
+          a.href = shareHttpsUrl(u.href);
+          a.textContent = raw;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          frag.append(text.slice(pos,hit.index),a);
+          pos = hit.index+raw.length;
+        }
+        if (pos) { frag.append(text.slice(pos)); node.replaceWith(frag); }
+      }
+      if (SC_STATIC) continue;
+      for (const link of [...desc.querySelectorAll(".c-inline-link")].slice(0,8)) {
+        if (link.dataset.photoChecked) continue;
+        link.dataset.photoChecked = "1";
+        resolveRepostPhoto(link.href).then(src=>{
+          if (!src || !link.isConnected) return;
+          const box = desc.parentElement, url = proxyPic(src);
+          if ([...box.querySelectorAll(":scope > .c-pics .c-thumb")].some(n=>n.dataset.large===url || n.getAttribute("src")===url)) return;
+          let pics = box.querySelector(":scope > .c-pics");
+          if (!pics) { pics = el("div","c-pics"); desc.after(pics); }
+          const img = el("img","c-thumb");
+          img.dataset.large = url;
+          img.alt = "[图片]";
+          img.loading = "lazy";
+          pics.appendChild(img);
+          bindThumbs(pics);
+          img.addEventListener("error",()=>{img.remove();if (!pics.children.length) pics.remove();},{once:true});
+          img.src = url;
+        });
+      }
     }
   }
   function bindThumbs(root) {
@@ -2948,6 +3042,10 @@
         // 卡片可能刚从 <a> 换成 <div>：重挂一次，别让搜索结果的行点击顺带跳上下文
         cardEl.addEventListener("click", (e) => e.stopPropagation());
       }
+      if (isWb || data.kind === "weibo") {
+        cardEl = unlinkCard(cardEl);
+        decorateWeiboLinks(cardEl);
+      }
       cardEl.classList.add("enhanced");
     });
   }
@@ -3135,10 +3233,49 @@
   // 取视口顶上方最近的一条日期分隔；分隔条本身还露在视口顶端时先不显示，
   // 避免浮条和真实分隔条叠在一起。双栏（merge）不用这套。
   let dateFloatRaf = 0;
+  // 同一栏内消息按正常文档流排列。缓存节点顺序，位置仍读实时坐标，
+  // 因此图片加载、折叠、缩放都不需要缓存估算高度。
+  let scrollColumns = null, scrollDates = null, readPlan = null;
+  function invalidateScrollNodes() {
+    scrollColumns = scrollDates = readPlan = null;
+  }
+  const scrollChanges = new MutationObserver(invalidateScrollNodes);
+  scrollChanges.observe(listEl, {
+    subtree: true, childList: true, attributes: true, attributeFilter: ["data-mid", "data-ts", "data-gid"],
+  });
+  function scrollNodeColumns() {
+    if (scrollChanges.takeRecords().length) invalidateScrollNodes();
+    if (!scrollColumns) {
+      const cols = listEl.querySelectorAll(".mg-col");
+      scrollColumns = Array.from(cols.length ? cols : [listEl], col =>
+        col.querySelectorAll(".msg[data-mid], .msg-system[data-mid]"));
+    }
+    return scrollColumns;
+  }
+  function firstMessageBetween(nodes, top, bottom, onlyChat) {
+    let lo = 0, hi = nodes.length, found = null;
+    while (lo < hi) {
+      const pivot = (lo + hi) >>> 1;
+      let i = pivot, rect;
+      // 隐藏的系统提示、精简消息无坐标，不能用 0 去判断搜索方向。
+      for (; i < hi; i++) {
+        rect = nodes[i].getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0 && (!onlyChat || nodes[i].classList.contains("msg"))) break;
+      }
+      if (i === hi) { hi = pivot; continue; }
+      if (rect.bottom <= top) lo = i + 1;
+      else {
+        if (rect.top < bottom) found = nodes[i];
+        hi = pivot;
+      }
+    }
+    return found;
+  }
   function updateDateFloat() {
     if (!dateFloatEl || !dateFloatPill) return;
     if (S.merge || !S.items.length) { dateFloatEl.classList.add("hidden"); return; }
-    const seps = listEl.querySelectorAll(".day-sep");
+    if (scrollChanges.takeRecords().length) invalidateScrollNodes();
+    const seps = scrollDates || (scrollDates = listEl.querySelectorAll(".day-sep"));
     if (!seps.length) { dateFloatEl.classList.add("hidden"); return; }
     const top = sc.getBoundingClientRect().top;
     let cur = null;
@@ -3247,7 +3384,37 @@
     return null;
   }
 
-  // 群昵称 + 当前佩戴中的头衔（早鸟/夜猫/百灵/锦鲤/龙王）：挂在署名旁。
+  // 只读本地授予通知。按群和消息所在日合并请求，不依赖当前佩戴者。
+  const titleDays = boundedCache(48);
+  function titlesAt(periods, ts) {
+    const latest = new Map();
+    for (const t of Array.isArray(periods) ? periods : []) {
+      if (!t?.icon || !t.name || !(Number(t.since)>0 && Number(t.since)<=ts && ts<Number(t.until))) continue;
+      if ((latest.get(t.name)?.since || 0) < Number(t.since)) latest.set(t.name,t);
+    }
+    return [...latest.values()];
+  }
+  function titlePeriods(gid, sid, ts) {
+    if (!Number(gid) || !(ts>0) || SC_STATIC) return [];
+    const day = Math.floor(ts/86400000)*86400000;
+    const key = gid+":"+day;
+    let entry = titleDays.get(key);
+    if (!entry || (!entry.pending && Date.now()-entry.at>60000)) {
+      entry = {pending:true,periods:entry?.periods};
+      titleDays.set(key,entry);
+      api("/api/group_meta?gid="+encodeURIComponent(gid)+"&title_day="+day).then(d=>{
+        if (!d?.periods || titleDays.get(key)!==entry) return;
+        entry.periods = d.periods;
+        for (const nm of listEl.querySelectorAll(".m-name[data-sid]")) {
+          const head = nm.closest(".m-head");
+          if (head && nm.dataset.gid===String(gid) && Math.floor(Number(head.dataset.ts)/86400000)*86400000===day)
+            applySenderMetaToHead(head,gid,nm.dataset.sid);
+        }
+      }).catch(()=>{}).finally(()=>{entry.pending=false;entry.at=Date.now();});
+    }
+    return entry.periods?.[sid] || [];
+  }
+  // 群昵称 + 发言时佩戴的头衔（早鸟/夜猫/百灵/锦鲤/龙王）：挂在署名旁。
   // 数据来自 /api/group_meta：群昵称走官方 query_nick.json；头衔由本地获得通知按
   // 获得时间推算（普通 1 天、龙王 7 天），图标取通知里的 icon 或用内置 CDN 兜底。
   function applySenderMetaToHead(head, gid, sid) {
@@ -3257,10 +3424,8 @@
     head.querySelectorAll(".m-gnick, .m-badges").forEach((e) => e.remove());
     const gm = (S.groupMeta && S.groupMeta[String(gid)]) || {};
     const nick = String(((gm.nicks || {})[String(sid)]) || "").trim();
-    let titles = ((gm.titles || {})[String(sid)]) || [];
-    if (!Array.isArray(titles)) titles = [];
-    const now = Date.now();
-    titles = titles.filter((t) => t && t.icon && (!Number(t.until) || Number(t.until) > now));
+    const ts = Number(head.dataset.ts);
+    const titles = titlesAt([...titlePeriods(gid,sid,ts),...(gm.titles?.[sid] || [])],ts);
     let anchor = nameEl;
     if (nick) {
       const g = el("span", "m-gnick", esc("（" + nick + "）"));
@@ -3338,6 +3503,7 @@
     if (S.nameColor === "color") nm.style.color = colorFor(sid);
     nm.addEventListener("click", () => openMemberSearch(sid, name));
     head.appendChild(nm);
+    head.dataset.ts = String(ts || 0);
     applySenderMetaToHead(head, gidKey, sid);
     const ownerId = S.owners[gidKey];
     if (ownerId && Number(sid) === Number(ownerId)) {
@@ -3389,11 +3555,11 @@
     if (head) head.remove();
   }
 
-  function syncRunHeads() {
+  function syncRunHeads(runs) {
     if (!listEl) return;
     // 先只读（getClientRects 会触发布局），再统一写，避免每栏各排一次
     const plan = [];
-    listEl.querySelectorAll(".msg-run").forEach((run) => {
+    (runs || listEl.querySelectorAll(".msg-run")).forEach((run) => {
       const ra = runAvOf(run);
       if (!ra) return;
       const msgs = [...run.children].filter((n) => n.classList.contains("msg"));
@@ -3464,11 +3630,287 @@
     listEl.insertAdjacentHTML("beforeend", emptyChatHTML(want === "blk"));
   }
 
+  // 长时间线保留完整消息数据，只把阅读位置附近的消息交给原来的排版器。
+  // 两栏共享时间顺序和上下留白；跨窗口以真实消息的屏幕坐标校正估算误差。
+  // 只在实时列表底部、空闲且已确认读过时释放旧页。保留一段回看区，
+  // 使用既有 before_ts + before_id 分页，不写数据库或变更已读水位。
+  const HISTORY_KEEP = 2048, HISTORY_BATCH = 1024;
+  let historyTimer = 0;
+  function queueHistoryRelease(v) {
+    if (!v || v.items.length < HISTORY_KEEP+HISTORY_BATCH || v.end !== v.items.length || historyTimer) return;
+    historyTimer = setTimeout(() => {
+      historyTimer = 0;
+      releaseHistory(currentWindow());
+    }, 1200);
+  }
+  function releaseHistory(v) {
+    if (!v || v !== currentWindow() || SC_STATIC || S.mode !== "live" || S.loading || S.loadingNewer ||
+        S.restoring || S.ctxRestore || S.jumpStack.length || S.userAwayBottom || SHARE.on || SHARE.busy ||
+        lbGal.items.length || pillHold || S.sendingRead || drawingWindow || !nearBottom() ||
+        v.end !== v.items.length || !S.current) return 0;
+    const items = v.items, limit = Math.min(v.start-1,items.length-HISTORY_KEEP);
+    if (limit < HISTORY_BATCH) return 0;
+    let cut = 0;
+    for (;cut < limit;cut++) {
+      const m = items[cut];
+      if (!(m.id>0 && m.ts>0 && m.ts<=Number(S.read[m.gid || S.current])) ||
+          m._target || pillPending.has(String(m.mid))) break;
+    }
+    // 同一时间戳的记录留在同一页，防止合并排序和数据库次序不同。
+    while (cut && Number(items[cut-1].ts)===Number(items[cut].ts)) cut--;
+    if (cut < HISTORY_BATCH || !(items[cut].id>0 && items[cut].ts>0)) return 0;
+    const gap = sc.scrollHeight-sc.scrollTop, rest = items.slice(cut);
+    const next = windowData(rest);
+    next.start = v.start-cut;
+    next.end = rest.length;
+    next.rows = v.rows;
+    next.edge = v.edge;
+    next.capacity = v.capacity;
+    next.avg = v.avg;
+    next.measured = v.measured;
+    for (let i=next.start-1;i>=0 && next.before.size<(S.merge?S.mergeGids.length:1);i--) {
+      const m = rest[i], gid = Number(m.gid || S.current);
+      if (!next.before.has(gid)) next.before.set(gid,Number(m.ts)||0);
+    }
+    S.items = rest;
+    S.mids = new Set(next.index.keys());
+    S.hasMore = true;
+    timeline = next;
+    // 当前视图在切走时会重新保存，避免缓存继续持有整份旧数组。
+    const key = S.merge ? "merge" : S.current;
+    S.groupCache[key] = null;
+    invalidatePillIndex();
+    windowPadding(next);
+    updateLoadTop();
+    sc.scrollTop = sc.scrollHeight-gap;
+    anchorCapture();
+    return cut;
+  }
+  const WINDOW_LIMIT = 360, WINDOW_SIZE = 160, WINDOW_EDGE = 32;
+  let timeline = null, drawingWindow = false, windowReuse = null;
+  function currentWindow() {
+    return timeline && timeline.items === S.items && timeline.gen === viewGen ? timeline : null;
+  }
+  function clearWindow() {
+    clearTimeout(historyTimer); historyTimer = 0;
+    timeline = null;
+    listEl.style.removeProperty("padding-top");
+    listEl.style.removeProperty("padding-bottom");
+    invalidateScrollNodes();
+    invalidatePillIndex();
+    pillNodes.clear();
+  }
+  function windowAnchor() {
+    const box = sc.getBoundingClientRect();
+    let best = null;
+    for (const col of scrollNodeColumns()) {
+      const node = firstMessageBetween(col, box.top + 1, box.bottom);
+      if (!node) continue;
+      const top = node.getBoundingClientRect().top - box.top;
+      if (!best || top < best.top) best = {mid:node.dataset.mid, top};
+    }
+    return best;
+  }
+  function windowData(items) {
+    const index = new Map(), counts = new Map();
+    const v = {items, gen:viewGen, index, counts, start:0, end:0, avg:72, before:new Map()};
+    indexItems(v,items,0);
+    return v;
+  }
+  // JSON 解析后正文、原文、去引用正文可能是三份相同字符串。
+  // 只共享逐字相等的不可变值，字段仍可独立覆盖，绝不合并不同的原文。
+  function shareMessageStrings(m, senders) {
+    if (typeof m.text === "string") {
+      if (m.raw_text === m.text) m.raw_text = m.text;
+      if (m.own_text === m.text) m.own_text = m.text;
+    }
+    if (m.sender_id == null || !m.avatar) return;
+    const prev = senders.get(m.sender_id);
+    if (prev && prev.avatar === m.avatar && prev.name === m.sender_name) {
+      m.avatar = prev.avatar;
+      m.sender_name = prev.name;
+    } else senders.set(m.sender_id,{avatar:m.avatar,name:m.sender_name});
+  }
+  function indexItems(v, items, offset) {
+    v.senders ||= boundedCache(512);
+    items.forEach((m,i) => {
+      shareMessageStrings(m,v.senders);
+      v.index.set(String(m.mid), offset+i);
+      const gid = Number(m.gid);
+      if (S.merge && !blkDropped(m)) v.counts.set(gid,(v.counts.get(gid)||0)+1);
+    });
+  }
+  function windowPadding(v) {
+    const body = S.merge && listEl.querySelector(".mg-body");
+    if (body) body.style.marginTop = v.start * v.avg + "px";
+    else listEl.style.paddingTop = v.start * v.avg + "px";
+    listEl.style.paddingBottom = (v.items.length - v.end) * v.avg + "px";
+    if (S.merge) for (const el of listEl.querySelectorAll(".mg-head .cnt")) {
+      const label = (v.counts.get(Number(el.dataset.g)) || 0) + " 条";
+      if (el.textContent !== label) el.textContent = label;
+    }
+  }
+  // 相邻窗口的普通独立消息组按 mid 复用。跨天、连发、折叠等走原分组器。
+  function patchWindowRows(rows) {
+    if (S.merge) return patchMergeWindow(rows);
+    if (!windowReuse?.size || !rows.length || !listEl.firstElementChild?.matches(".day-sep")) return false;
+    const day = dayKey(rows[0].ts);
+    if (listEl.querySelectorAll(".day-sep").length !== 1 || dayKey(S.renderedLast?.ts) !== day) return false;
+    const runs = [...listEl.querySelectorAll(".msg-run")];
+    if (runs.length !== windowReuse.size || listEl.querySelector(".msg-system,.compact-summary,.msg.grouped")) return false;
+    if (rows.some((m,i) => dayKey(m.ts)!==day || isSysKind(m) || presentCategory(m) || blkEffectiveMode(m)
+        || recalledAsSystem(m) || (i && sameGroup(rows[i-1],m)))) return false;
+    const keep = new Set(rows);
+    for (const run of runs) {
+      const msg = run.querySelector(".msg");
+      if (!msg || !windowReuse.has(msg.__msg)) return false;
+    }
+    for (const run of runs) if (!keep.has(run.querySelector(".msg").__msg)) run.remove();
+    let after = listEl.firstElementChild;
+    for (const m of rows) {
+      const old = windowReuse.get(m);
+      const run = old ? old.parentElement : runEl(m);
+      if (!old) run.appendChild(renderMsg(m,true,m._target));
+      if (after.nextElementSibling !== run) after.after(run);
+      after = run;
+    }
+    S.renderedFirstEl = listEl.lastElementChild;
+    S.renderedLast = S.lastReal = rows[rows.length-1];
+    S.sysSince = false;
+    scheduleDateFloat();
+    scheduleSticky(40);
+    scheduleSeenMark();
+    return true;
+  }
+  function drawWindow(v, index, anchor, edge) {
+    if (drawingWindow) return;
+    drawingWindow = true;
+    try {
+      if (timeline === v) {
+        windowReuse = new Map();
+        for (const n of listEl.querySelectorAll(".msg[data-mid]")) {
+          if (n.__msg && !n.dataset.pcat && !n.dataset.compact && !n.classList.contains("target")) {
+            windowReuse.set(n.__msg,n);
+          }
+        }
+      }
+      timeline = v;
+      const items = v.items;
+      // 双栏每次要同时测量并对齐两列，按视口预留缓冲。
+      v.edge = S.merge ? 20 : WINDOW_EDGE;
+      const size = S.merge ? Math.max(88, Math.ceil(sc.clientHeight / 18)+2*v.edge)
+        : Math.max(WINDOW_SIZE, Math.ceil(sc.clientHeight / 12)+2*v.edge);
+      v.capacity = size;
+      v.start = Math.max(0, Math.min(items.length-size, index-Math.floor(size/2)));
+      v.end = Math.min(items.length, v.start+size);
+      // 不把完全过滤掉的消息当作可滚动的空白页。
+      let visible = 0;
+      for (let i=v.start; i<v.end; i++) if (!blkDropped(items[i])) visible++;
+      while (visible < WINDOW_EDGE && (v.start || v.end < items.length)) {
+        if (v.start && !blkDropped(items[--v.start])) visible++;
+        if (v.end < items.length && !blkDropped(items[v.end++])) visible++;
+      }
+      v.before.clear();
+      const groups = S.merge ? S.mergeGids.length : 1;
+      for (let i=v.start-1; i>=0 && v.before.size<groups; i--) {
+        const m=items[i], gid=Number(m.gid)||Number(S.current);
+        if (!v.before.has(gid)) v.before.set(gid,Number(m.ts)||0);
+      }
+      v.rows = items.slice(v.start, v.end);
+      singleAnch = null;
+      pillNodes.clear();
+      invalidatePillIndex();
+      invalidateScrollNodes();
+      listEl.style.removeProperty("padding-top");
+      listEl.style.removeProperty("padding-bottom");
+      if (!patchWindowRows(v.rows)) renderRows(v.rows);
+      if (ratioProbeIO && windowReuse) {
+        for (const n of windowReuse.values()) if (!n.isConnected) {
+          for (const d of n.querySelectorAll("[data-probe]")) ratioProbeIO.unobserve(d);
+        }
+      }
+      if (SHARE.on) {
+        for (const n of shareSelectableNodes()) n.classList.toggle("picked",SHARE.sel.has(n.dataset.mid));
+      }
+      applyCachedQuoteOrigins();
+      const h = v.measured ? 0 : listEl.getBoundingClientRect().height;
+      if (!v.measured && h > 0) {
+        v.avg = Math.max(24, Math.min(400, Math.round(h/v.rows.length)));
+        v.measured = true;
+      }
+      windowPadding(v);
+      queueHistoryRelease(v);
+      scheduleSeenMark();
+      let node = anchor && listEl.querySelector(`[data-mid="${CSS.escape(String(anchor.mid))}"]`);
+      // 滚动条落点可能恰好被过滤或折叠，改用序号最近的可见消息。
+      if (anchor && !edge && !node?.getBoundingClientRect().height) {
+        node = null;
+        let distance = Infinity;
+        for (const col of scrollNodeColumns()) for (const row of col) {
+          const delta = Math.abs(v.index.get(row.dataset.mid) - index);
+          if (delta < distance && row.getBoundingClientRect().height) {
+            node = row;
+            distance = delta;
+          }
+        }
+      }
+      if (edge === "end") sc.scrollTop = sc.scrollHeight;
+      else if (edge === "start") sc.scrollTop = 0;
+      else if (node) {
+        sc.scrollTop += node.getBoundingClientRect().top - sc.getBoundingClientRect().top - anchor.top;
+      }
+      anchorCapture();
+      if (pillPending.size || pillHold) pillRefreshSoon();
+    } finally { windowReuse = null; drawingWindow = false; }
+  }
+  function mountMid(mid) {
+    const v = currentWindow();
+    if (!v || drawingWindow || mid == null) return;
+    const index = v.index.get(String(mid));
+    if (index == null || (index >= v.start && index < v.end)) return;
+    drawWindow(v,index,{mid,top:80});
+  }
+  function windowScroll() {
+    const v = currentWindow();
+    if (!v || drawingWindow) return;
+    const gap = sc.scrollHeight - sc.clientHeight - sc.scrollTop;
+    if (gap < 140) queueHistoryRelease(v);
+    if (!v.start && v.end===v.items.length) return;
+    if (sc.scrollTop <= 1 && v.start) return drawWindow(v,0,null,"start");
+    if (gap <= 1 && v.end<v.items.length) return drawWindow(v,v.items.length-1,null,"end");
+    const anchor = windowAnchor();
+    const i = anchor && v.index.get(anchor.mid);
+    if (i != null) {
+      if ((v.start && i < v.start+v.edge) ||
+          (v.end<v.items.length && i >= v.end-v.edge)) drawWindow(v,i,anchor);
+      return;
+    }
+    // 拖动滚动条一次跨越整个窗口时，从落点两侧的占位高度反查目标消息。
+    const top = sc.scrollTop;
+    const tail = v.items.length-v.end;
+    if (top >= v.start*v.avg && gap >= tail*v.avg) return;
+    const target = Math.max(0, Math.min(v.items.length-1, top < v.start*v.avg ?
+      Math.floor(top/v.avg) : v.items.length-1-Math.floor((gap+sc.clientHeight)/v.avg)));
+    drawWindow(v,target,{mid:v.items[target].mid,top:0});
+  }
+  sc.addEventListener("scroll",windowScroll,{passive:true});
   function renderAll(items) {
-    if (SHARE.on) exitSharePick();     // 整表重建（切群/跳日期/进上下文）：勾选状态作废
+    const previous = currentWindow();
+    const anchor = previous && windowAnchor();
+    clearWindow();
+    if (SHARE.on) exitSharePick();
+    if (items === S.items && items.length > WINDOW_LIMIT) {
+      const v = windowData(items);
+      const i = anchor && v.index.get(anchor.mid);
+      drawWindow(v, i ?? 0, anchor, i == null ? "start" : "");
+    } else renderRows(items);
+  }
+  function renderRows(items) {
+    if (SHARE.on && !drawingWindow) exitSharePick();     // 整表重建（切群/跳日期/进上下文）：勾选状态作废
     scheduleDateFloat();               // 重建后日期浮条按新内容重算（双栏会自行隐藏）
     if (S.merge) { renderMergeCols(items); scheduleSeenMark(); return; }   // 合并视图：左右双栏
     listEl.classList.remove("merged-cols");
+    if (S.mgSeq) mgObservedReset();
     S.mgSeq = null;
     closeRecallPop();          // 列表整体重建：撤回存档气泡的锚点没了，直接收掉
     const all = Array.isArray(items) ? items : [];
@@ -3505,11 +3947,50 @@
     scheduleSeenMark();     // 「上次看到这里」：整表重建后重新贴到未读边界（纯视觉，不进布局）
   }
 
-  function appendItems(items) {
-    if (S.merge) return appendMergeCols(items);   // 合并视图：按栏追加
+  // 普通消息不会改变前面的折叠段。分类消息仍按完整呈现规则计算。
+  function plainTail(nodes) {
+    return nodes.length && nodes.every(n => n.classList.contains("msg") &&
+      !n.dataset.pcat && !n.dataset.hideable && !n.dataset.compact);
+  }
+  function syncTailHeads(nodes) {
+    const runs = new Set(nodes.map(n => n.closest(".msg-run")).filter(Boolean));
+    syncRunHeads(runs);
+    applyRunAv(runs);
+    requestAnimationFrame(anchorCapture);
+  }
+  // 追加发生在完整数据集写入之后。历史阅读时只增长尾部占位，不构造离屏消息。
+  function appendWindow(items) {
+    if (S.items.length <= WINDOW_LIMIT) return false;
+    let v = currentWindow();
+    const oldLength = S.items.length-items.length;
+    if (!v || v.index.size !== oldLength) {
+      const a = windowAnchor();
+      v = windowData(S.items);
+      drawWindow(v,(a && v.index.get(a.mid)) ?? oldLength,a);
+      return true;
+    }
+    indexItems(v,items,oldLength);
+    if (v.end < oldLength) {
+      windowPadding(v);
+      return true;
+    }
+    if (v.rows.length+items.length > v.capacity+ (S.merge ? 32 : 64)) {
+      const a = windowAnchor();
+      drawWindow(v,(a && v.index.get(a.mid)) ?? oldLength,a);
+      return true;
+    }
+    v.end = S.items.length;
+    v.rows.push(...items);
+    queueHistoryRelease(v);
+    return false;
+  }
+  function appendItems(items, tail) {
+    if (appendWindow(items)) return true;
+    if (S.merge) return appendMergeCols(items, tail);   // 合并视图：按栏追加
     items = (items || []).filter((m) => !blkDropped(m));
     // 全被黑名单「完全不显示」：不渲染消息，但提示要跟着原因走（换掉「还没有本地消息」）
     if (!items.length) { refreshEmptyState(); return; }
+    const added = [];
     let prev = S.renderedLast, curRun = lastRunEl(listEl);
     let lastReal = S.lastReal || null, sysSince = !!S.sysSince;
     items.forEach((m) => {
@@ -3518,33 +3999,46 @@
         prev = null; curRun = null; lastReal = null; sysSince = false;
       }
       if (isSysKind(m)) {
-        listEl.appendChild(renderMsg(m, true, m._target));
+        added.push(renderMsg(m, true, m._target));
+        listEl.appendChild(added[added.length - 1]);
         prev = m; curRun = null; sysSince = true; return;
       }
       const first = !lastReal || !sameGroup(lastReal, m);
       if (first) { curRun = runEl(m); listEl.appendChild(curRun); }
       else if (sysSince || !curRun) { curRun = runEl(m, true); listEl.appendChild(curRun); }
-      curRun.appendChild(renderMsg(m, first, m._target));
+      added.push(renderMsg(m, first, m._target));
+      curRun.appendChild(added[added.length - 1]);
       prev = m; lastReal = m; sysSince = false;
     });
     S.lastReal = lastReal; S.sysSince = sysSince;
     S.renderedLast = items.length ? items[items.length - 1] : S.renderedLast;
-    applyCompaction();
+    if (plainTail(added)) {
+      syncTailHeads(added);
+      if (tail) tail.nodes = added;
+    }
+    else applyCompaction();
     scheduleDateFloat();
     scheduleSeenMark();     // 尾追加可能带来第一条未读：分割线要跟到它上面
     // 第一条可见消息已经上屏：清掉残留的空状态（首次回填不经过 renderAll）
-    refreshEmptyState();
+    if (listEl.firstElementChild?.classList.contains("empty-state")) refreshEmptyState();
   }
 
   // 实时追加消息的统一入口：不跟读时把滚动位置钉回原处。
   // 坑：浏览器原生滚动锚定在“视口正好贴底”的状态下会把视口连同新内容一起顶上去（实测某群 +125px，
   // 且没有任何 JS 调用 scrollToBottom），所以 stick=false 时还要显式回填一次；
   // 同一任务里改 scrollTop 才会在绘制前生效（实测不会看到跳动）。
-  function appendLive(items, stick) {
+  function appendLive(items, stick, tail) {
     const st0 = sc.scrollTop;
+    const before = tail && listEl.getBoundingClientRect();
+    if (before && pillIndex && !pillIndexValid(before)) invalidatePillIndex();
     // 合并视图的「迟到插入」会自己按锚点补滚动位置（返回值 true）；
     // 这时不能再回填 st0，否则刚补好的位置会被这一行原样撤销（实测历史视图里回退 151px）。
-    const selfScrolled = appendItems(items);
+    const selfScrolled = appendItems(items, tail);
+    // 这次高度变化仅来自已处理的新消息组。图片晚加载、窗口调整等仍会完整复核。
+    if (before && stickyBox && tail.nodes && before.width === stickyBox.width && before.height === stickyBox.height) {
+      const after = listEl.getBoundingClientRect();
+      if (after.width === before.width) stickyBox = after;
+    }
     if (!selfScrolled && !stick && Math.abs(sc.scrollTop - st0) > 0.5) sc.scrollTop = st0;
   }
 
@@ -3566,6 +4060,7 @@
   function restoreViewAnchor(a) {
     if (!a) return;
     if (a.atBottom) { scrollToBottom(false, true); return; }
+    if (a.anchor) mountMid(a.anchor.mid);
     const node = a.anchor ? listEl.querySelector(
       `.msg[data-mid="${CSS.escape(a.anchor.mid)}"], ` +
       `.msg-system[data-mid="${CSS.escape(a.anchor.mid)}"]`) : null;
@@ -3580,7 +4075,7 @@
   // 整表重建但保住用户正在看的位置（补抓/历史插入走这里；同任务里改 scrollTop 才不会先画错一帧）。
   function renderKeepPosition() {
     const a = captureViewAnchor();
-    if (S.merge) renderMergeCols(S.items); else renderAll(S.items);
+    renderAll(S.items);
     restoreViewAnchor(a);
   }
 
@@ -3596,10 +4091,18 @@
     const late = !!tail && items.some((m) => cmpTsId(m, tail) < 0);
     if (!late) {
       S.items.push(...items);
-      appendLive(items, stick);
-      return;
+      const batch = {};
+      appendLive(items, stick, batch);
+      return batch.nodes;
     }
     // 双栏：appendMergeCols 自己会按 mgCmp 把迟到消息插到正确位置并补滚动位置
+    if (currentWindow() || (!SHARE.on && S.items.length+items.length>WINDOW_LIMIT)) {
+      const a = windowAnchor();
+      S.items = dedupeByMid(S.items.concat(items)).sort(cmpTsId);
+      const v = windowData(S.items);
+      drawWindow(v,(a && v.index.get(a.mid)) ?? 0,a);
+      return;
+    }
     if (S.merge) {
       S.items = dedupeByMid(S.items.concat(items)).sort(cmpTsId);
       appendLive(items, stick);
@@ -3699,7 +4202,8 @@
   // 这里只负责判定“哪些组需要吸顶”（B 规则：这一段高过可视区才需要），
   // 以及双栏下把 sticky 的 top 让到群名条 + 日期条下面。
   let runAvT = 0, runAvRAF = 0;
-  function applyRunAv() {
+  let stickyBox = null;
+  function applyRunAv(runs) {
     if (!listEl || !listEl.isConnected) return;
     const H = sc.clientHeight;
     const merge = S.merge && listEl.classList.contains("merged-cols");
@@ -3713,10 +4217,11 @@
       const headBottom = hd ? hd.getBoundingClientRect().bottom : scRect.top;
       target = Math.max(6, Math.round(headBottom - scRect.top) + (dsep ? dsep.offsetHeight : 0) + 4);
     }
-    listEl.style.setProperty("--run-av-top", Math.round(target - padTop) + "px");
+    const top = Math.round(target - padTop) + "px";
+    if (listEl.style.getPropertyValue("--run-av-top") !== top) listEl.style.setProperty("--run-av-top", top);
     // 先量后写：判定与 class 切换分开，避免每个组各触发一次同步布局
     const pending = [];
-    listEl.querySelectorAll(".msg-run").forEach((run) => {
+    (runs || listEl.querySelectorAll(".msg-run")).forEach((run) => {
       const ra = runAvOf(run);
       if (!ra) return;
       let last = null, n = 0;
@@ -3740,7 +4245,13 @@
   // 一堆不到一屏的组仍在吸顶，头像跟着整组一路走（用户 2026-11-02 报“头像向下跟了太多消息”）。
   // RO 回调里只排一个延时的 scheduleSticky，不直接读写布局，避免 RO 循环告警。
   try { new ResizeObserver(() => scheduleSticky(120)).observe(sc); } catch (e) {}
-  try { new ResizeObserver(() => scheduleSticky(120)).observe(listEl); } catch (e) {}
+  try {
+    new ResizeObserver(() => {
+      const box = listEl.getBoundingClientRect();
+      if (!stickyBox || box.width !== stickyBox.width || box.height !== stickyBox.height) scheduleSticky(120);
+      stickyBox = box;
+    }).observe(listEl);
+  } catch (e) {}
   window.addEventListener("resize", () => scheduleSticky(120), { passive: true });
   function hideSticky() { /* 头像已在滚动内容内，灯箱/加载期间无需额外处理 */ }
 
@@ -3753,12 +4264,8 @@
   function anchorCapture() {
     if (S.merge) return;
     const r0 = sc.getBoundingClientRect();
-    const lx = listEl.getBoundingClientRect().left + 40;
-    let node = null;
-    for (let dy = 2; dy <= 40 && !node; dy += 4) {
-      const e = document.elementFromPoint(lx, r0.top + dy);
-      node = e && e.closest ? e.closest(".msg, .msg-system") : null;
-    }
+    // elementFromPoint 在长列表顶部每次命中测试都可能穿过数千个图层。
+    const node = firstMessageBetween(scrollNodeColumns()[0], r0.top + 2, r0.top + 40);
     if (!node) { singleAnch = null; return; }
     singleAnch = {
       mid: node.dataset.mid || "",
@@ -4274,12 +4781,11 @@
     const seq = S.mgSeq || [];
     if (!seq.length) return true;
     const lastOfCol = {};
-    seq.forEach((s) => {
-      if (!s || !s.node || !s.node.isConnected) return;
-      if (s.isSep) return;                              // 日期条/汇总条是标记，不记账
-      if (!s.node.getClientRects().length) return;      // 隐藏节点不参与布局
-      lastOfCol[s.gid] = s;
-    });
+    for (let i = seq.length - 1; i >= 0; i--) {
+      const s = seq[i];
+      if (!s || s.isSep || lastOfCol[s.gid] || !s.node?.isConnected) continue;
+      if (s.node.getClientRects().length) lastOfCol[s.gid] = s;
+    }
     let stale = false;
     Object.keys(lastOfCol).forEach((g) => {
       const s = lastOfCol[g];
@@ -4292,6 +4798,77 @@
     return stale;
   }
 
+  // 同一天、两列均有普通独立发言时保留列和重叠的整组节点。
+  function patchMergeWindow(rows) {
+    if (!windowReuse?.size || !rows.length || !S.mgSeq || S.mgLate?.size ||
+        listEl.querySelector(".compact-summary,.msg-system,.grouped,.mg-empty,.seen-gap")) return false;
+    const day = dayKey(rows[0].ts);
+    const cols = [...listEl.querySelectorAll(".mg-col")];
+    if (cols.length !== S.mergeGids.length || listEl.querySelectorAll(".mg-day").length !== cols.length ||
+        listEl.querySelectorAll(".msg-run").length !== windowReuse.size) return false;
+    const per = new Map();
+    for (const c of cols) {
+      const g = Number(c.dataset.gid), sep = c.querySelector(".mg-dsep");
+      if (!sep || S.mgDay[g] !== day) return false;
+      per.set(g,{sep,seq:[]});
+    }
+    const ordered = rows.slice().sort(mgCmp);
+    for (let i=0;i<ordered.length;i++) {
+      const m = ordered[i], p = per.get(Number(m.gid));
+      if (!p || dayKey(m.ts)!==day || isSysKind(m) || presentCategory(m) || blkEffectiveMode(m)
+          || recalledAsSystem(m) || (i && Number(ordered[i-1].gid)===Number(m.gid) && sameGroup(ordered[i-1],m))) return false;
+      p.seq.push(m);
+    }
+    if ([...per.values()].some(p=>!p.seq.length)) return false;
+    for (const n of windowReuse.values()) {
+      if (!n.parentElement.matches(".msg-run") || n.dataset.gfirst!=="1" || n.dataset.hideable) return false;
+    }
+    const keep = new Set(rows), all = [];
+    closeRecallPop();
+    mgSettleReset();
+    mgObservedReset();
+    for (const [m,n] of windowReuse) if (!keep.has(m)) n.parentElement.remove();
+    for (const [gid,{sep,seq}] of per) {
+      const ord = mgOrdMap[gid];
+      all.push({node:sep,isSep:true,isDaySep:true,gid,ord,ts:dayStartMs(seq[0].ts)});
+      let after = sep, prev = null;
+      for (const m of seq) {
+        const node = windowReuse.get(m) || renderMsg(m,true,m._target);
+        const run = node.parentElement || runEl(m);
+        if (!node.parentElement) run.appendChild(node);
+        if (after.nextElementSibling !== run) after.after(run);
+        all.push({node,m,prev,gid,ord,ts:Number(m.ts)||0});
+        after = run;
+        prev = m;
+      }
+      S.mgLastReal[gid] = S.mgLast[gid] = prev;
+      S.mgSysSince[gid] = false;
+      S.mgSinceOther[gid] = gid !== Number(ordered.at(-1).gid);
+    }
+    scheduleSticky(40);
+    scheduleDateFloat();
+    finishMergeWindow(all);
+    S.renderedLast = rows.at(-1);
+    return true;
+  }
+  function finishMergeWindow(all) {
+    mgSyncSeenGaps();
+    all.push(...mgSummarySeq());
+    all.push(...mgSeenGapSeq());
+    all.sort(mgCmp);
+    window.__mgLast = all.map((x) => [Number(x.ts) || 0, x.isSep ? "SEP" : String(x.m.mid)]);   // DEBUG
+    const placed = mgPlaceGlobal(all, {}, 0, 0, null);
+    S.mgBottom = placed.bottoms;
+    S.mgLastTop = placed.lastTop;
+    S.mgLastBottom = placed.lastBottom;
+    S.mgLastGid = placed.lastGid;
+    S.mgSeq = all;                    // 沉降修正用（图片加载后就地重定位）
+    hookMgImages();
+    scheduleMgSettle(220);
+    mgObserveAll();
+    scheduleSeenMark();   // 合并双栏：边界节点重排后重新贴线（绝对定位，不参与拉链）
+
+  }
   function renderMergeCols(items) {
     listEl.classList.add("merged-cols");
     const rawItems = Array.isArray(items) ? items : [];
@@ -4422,23 +4999,13 @@
     });
 
     // 3) 全局顺序定位（跨栏时间对齐）——先应用隐藏类（防诈等），再测量定位
-    applyCompaction();
-    mgSyncSeenGaps();
-    all.push(...mgSummarySeq());
-    all.push(...mgSeenGapSeq());
-    all.sort(mgCmp);
-    window.__mgLast = all.map((x) => [Number(x.ts) || 0, x.isSep ? "SEP" : String(x.m.mid)]);   // DEBUG
-    const placed = mgPlaceAndRegroup(all, {}, 0, 0, null);
-    S.mgBottom = placed.bottoms;
-    S.mgLastTop = placed.lastTop;
-    S.mgLastBottom = placed.lastBottom;
-    S.mgLastGid = placed.lastGid;
-    S.mgSeq = all;                    // 沉降修正用（图片加载后就地重定位）
-    hookMgImages();
-    scheduleMgSettle(220);
-    mgObserveAll();
-    scheduleSeenMark();   // 合并双栏：边界节点重排后重新贴线（绝对定位，不参与拉链）
-
+    // 普通独立消息已经按正确的组头创建，无需二次读布局并重写头像。
+    if (drawingWindow && all.every(s => s.isSep || (s.node.matches(".msg:not(.grouped)")
+        && !s.node.dataset.pcat && !s.node.dataset.hideable && !s.node.dataset.compact
+        && s.node.parentElement.querySelectorAll(".msg").length === 1))) {
+      scheduleSticky(40);
+    } else applyCompaction();
+    finishMergeWindow(all);
     S.mgLast = {};
     gids.forEach((g) => { S.mgLast[g] = per[g].prev; });
     S.renderedLast = items.length ? items[items.length - 1] : null;
@@ -4629,7 +5196,7 @@
     return all;
   }
 
-  function appendMergeCols(items) {
+  function appendMergeCols(items, batch) {
     items = (items || []).filter((m) => !blkDropped(m));
     if (!items.length) return false;
     // 空表/空状态（renderMergeCols([]) 或切窗口后没有栏）不能走增量路径：没有 .mg-col 时
@@ -4637,7 +5204,7 @@
     // 而陈旧的 mgBottom 又让它误以为“增量可行”。这类情况一律回退整表渲染。
     if (!S.mgSeq || !S.mgSeq.length || !S.mgBottom || !listEl.classList.contains("merged-cols")
         || !listEl.querySelector(".mg-col")) {
-      renderMergeCols(S.items);
+      renderMergeCols(currentWindow()?.rows || S.items);
       return false;
     }
     mgBuildOrd();   // 与整表渲染同一套排序口径（见 mgCmp）
@@ -4758,22 +5325,20 @@
     const all = mgAppendNewNodes(newItems);
     if (all.length) {
       // 折叠会就地生成/挪动/删除汇总条，同时改变已有节点的高度：先记下汇总条集合
-      const sumBefore = mgSummaryNodes();
-      applyCompaction();   // 先应用隐藏类，再测量定位
+      const added = all.map(s => s.node);
+      const simple = plainTail(added);
+      const sumBefore = simple ? [] : mgSummaryNodes();
+      if (simple) syncTailHeads(added);
+      else applyCompaction();
       const gapsChanged = mgSyncSeenGaps();
-      const sumAfter = mgSummaryNodes();
+      const sumAfter = simple ? [] : mgSummaryNodes();
       const sumChanged = sumBefore.length !== sumAfter.length
         || sumBefore.some((n, i) => n !== sumAfter[i]);
-      // 账本是否还成立（图片/长文在两次渲染之间撑高了某条 → 旧 mgBottom 已经过期）。
-      // 过期时**不能**接着旧账本做尾定位：新消息会对齐到“想象中的栏底”，
-      // 压到对栏那条身上（实测重叠 181px）。此时改走整表就地重定位（节点复用）。
-      // 注意：必须在把本批新记录并进 S.mgSeq **之前**判断（新记录还没定位，量出来必然对不上）。
       const stale = sumChanged || gapsChanged > 0 || mgLedgerStale();
-      // 先登记一次（按 node 去重）：整表重定位要从 S.mgSeq 里拿到这批新节点，
-      // 增量路径则只把「还没登记过的」接在旧账本之后。旧实现先 push(all) 再 concat(tail)，
-      // 同一批节点被登记两遍 → 定位序列重复、排序被破坏。
       const seq0 = (S.mgSeq || (S.mgSeq = []));
-      const seen = new Set(seq0.map((s) => s && s.node).filter(Boolean));
+      // 普通尾追加的节点来自本次 renderMsg，既有汇总和已读空隙都已定位。
+      const incremental = simple && !stale;
+      const seen = incremental ? new Set() : new Set(seq0.map((s) => s && s.node).filter(Boolean));
       const tail = [];
       all.forEach((s) => {
         if (!s || !s.node || seen.has(s.node)) return;
@@ -4783,8 +5348,8 @@
         mgRelocateAll();
       } else {
         // 只把"本次新产生"的折叠汇总条/已读空隙并入定位序列，并接在旧账本之后定位
-        mgSummarySeq().forEach((s) => { if (s && s.node && !seen.has(s.node)) { tail.push(s); seen.add(s.node); } });
-        mgSeenGapSeq().forEach((s) => { if (s && s.node && !seen.has(s.node)) { tail.push(s); seen.add(s.node); } });
+        if (!incremental) mgSummarySeq().forEach((s) => { if (s && s.node && !seen.has(s.node)) { tail.push(s); seen.add(s.node); } });
+        if (!incremental) mgSeenGapSeq().forEach((s) => { if (s && s.node && !seen.has(s.node)) { tail.push(s); seen.add(s.node); } });
         tail.sort(mgCmp);
         const placed = mgPlaceAndRegroup(tail, S.mgBottom || {}, S.mgLastTop || 0, S.mgLastBottom || 0, S.mgLastGid || null);
         S.mgBottom = placed.bottoms;
@@ -4792,9 +5357,11 @@
         S.mgLastBottom = placed.lastBottom;
         S.mgLastGid = placed.lastGid;
       }
-      hookMgImages();
-      scheduleMgSettle(220);
-      mgObserveAll();
+      if (incremental && batch) batch.nodes = added;
+      hookMgImages(incremental ? new Set(added.map(node => node.closest(".msg-run") || node)) : null);
+      // 新节点定位后复核末端；实际高度变化由图片和 ResizeObserver 触发重排。
+      if (!incremental || typeof ResizeObserver === "undefined" || mgLedgerStale()) scheduleMgSettle(220);
+      mgObserveAll(incremental ? added : null);
     }
     S.renderedLast = newItems.length ? newItems[newItems.length - 1] : S.renderedLast;
     scheduleSeenMark();   // 尾追加后：第一条未读可能刚上屏
@@ -4823,20 +5390,21 @@
     }
     if (needPin) sc.scrollTop = sc.scrollHeight;   // 仅初始加载兜底（其余交给原生锚定）
   }
-  function mgObserveAll() {
+  function mgObserveAll(added) {
     if (!S.merge) return;
     try {
       if (!S.mgRO) S.mgRO = new ResizeObserver(mgOnResize);
       // 只观测**新节点**：以前每次都 disconnect + 把全部 _mgH 置空，等于把「上次高度」
       // 全部忘掉——紧接着发生的一次真实变高会被当成“首次量到”而吞掉（不触发重排）。
       const seen = S.mgObsSet || (S.mgObsSet = new WeakSet());
-      listEl.querySelectorAll(".msg, .msg-system").forEach((n) => {
+      (added || listEl.querySelectorAll(".msg, .msg-system")).forEach((n) => {
         if (seen.has(n)) return;
         seen.add(n);
         n._mgH = null;             // 新节点：第一次量到的高度只作为基准
         S.mgRO.observe(n);
       });
       // 双栏整体高度变化：仅初始加载阶段兜底贴底；其余情况由原生滚动锚定在布局期补偿
+      if (added && S.mgBodyRO && !bootPin) return;
       if (!S.mgBodyRO) {
         S.mgBodyRO = new ResizeObserver(() => {
           if (!S.merge || !listEl.classList.contains("merged-cols")) return;
@@ -4944,8 +5512,9 @@
     };
     mgKeepRAF = requestAnimationFrame(tick);
   }
-  function hookMgImages() {
-    listEl.querySelectorAll("img").forEach((img) => {
+  function hookMgImages(roots) {
+    const images = roots ? [...roots].flatMap(root => [...root.querySelectorAll("img")]) : listEl.querySelectorAll("img");
+    images.forEach((img) => {
       if (img._mgHooked) return;
       img._mgHooked = true;
       img.addEventListener("load", () => {
@@ -5743,6 +6312,11 @@
     // 正在按锚点居中/恢复（首条未读、上次位置、分割线）：跳转有它自己的锚定循环，
     // 这里的贴底会和它来回抢 scrollTop。让位，别启动新的收敛链。
     if (lineHold || S.restoring) return;
+    const v = currentWindow();
+    if (v && v.end < v.items.length) {
+      drawWindow(v,v.items.length-1,null,"end");
+      smooth = false;
+    }
     SCROLL_LOG.push({
       t: Math.round(performance.now()), smooth: !!smooth, force: !!force,
       follow: !!S.follow, boot: bootPin, away: !!S.userAwayBottom, mode: S.mode,
@@ -5789,7 +6363,9 @@
     // 而用户看到的是消息与视口顶部的距离。
     let anchorMid = null, anchorTop = 0, anchorBest = Infinity;
     const r0 = sc.getBoundingClientRect();
-    for (const el of listEl.querySelectorAll(".msg")) {
+    for (const col of scrollNodeColumns()) {
+      const el = firstMessageBetween(col, r0.top + 1, r0.bottom, true);
+      if (!el) continue;
       const r = el.getBoundingClientRect();
       // 取「离视口顶部最近、且真的在视口里」的那条：双栏时 DOM 顺序不等于视觉顺序，
       // 不能拿到第一条跨过视口顶的消息就停。
@@ -5978,7 +6554,9 @@
   function firstUnreadNodeOf(gid, mark) {
     if (!(mark > 0)) return null;
     const g = Number(gid) || 0;
-    for (const m of S.items || []) {
+    const v = currentWindow();
+    if (v && (v.before.get(g) || 0) > mark) return null;
+    for (const m of (v ? v.rows : S.items) || []) {
       if (Number(m.gid) !== g || Number(m.ts) <= mark || isOwnMsg(m)) continue;
       const n = listEl.querySelector(
         `.msg[data-mid="${CSS.escape(String(m.mid))}"], .msg-system[data-mid="${CSS.escape(String(m.mid))}"]`);
@@ -6164,8 +6742,11 @@
     // 边界消息可能被黑名单隐藏/折叠掉：向后找第一条真正渲染出来的消息
     let node = seenMarkNode;
     if (!node || !node.isConnected || node.dataset.mid !== String(m.mid)) {
+      node = null;
       const i = S.items.indexOf(m);
-      for (let k = Math.max(0, i); k < S.items.length; k++) {
+      const v = currentWindow();
+      const end = v && (i < v.start || i >= v.end) ? 0 : (v?.end ?? S.items.length);
+      for (let k = Math.max(0, i); k < end; k++) {
         const n = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(S.items[k].mid))}"], .msg-system[data-mid="${CSS.escape(String(S.items[k].mid))}"]`);
         if (n && n.getClientRects().length) { node = n; break; }
       }
@@ -6272,6 +6853,7 @@
     if (lineHold) releaseLineHold(true);
   }
   function centerSeenLine() {
+    mountMid(seenBoundaryMsg()?.mid);
     const gen = viewGen;
     releaseLineHold(false);
     lineHold = gen;
@@ -6466,6 +7048,7 @@
   }
 
   function restoreScroll(cache) {
+    mountMid(cache.anchorMid || cache.seenAboveMid || cache.seenMid);
     const gen = viewGen;
     cancelScrollPin();               // 恢复锚点接管滚动：别让贴底链把它拽走
     S.restoring = true;
@@ -6609,8 +7192,12 @@
         const oldFirstMsg = S.items[0];
         const oldFirstNode = listEl.querySelector(`.msg[data-mid="${CSS.escape(String(oldFirstMsg.mid))}"]`);
         items.forEach((m) => S.mids.add(String(m.mid)));
+        const anchor = windowAnchor();
         S.items = items.concat(S.items);
-        if (S.merge) {
+        if (!SHARE.on && S.items.length > WINDOW_LIMIT) {
+          const v = windowData(S.items);
+          drawWindow(v,(anchor && v.index.get(anchor.mid)) ?? items.length,anchor);
+        } else if (S.merge) {
           // 双栏：整栏重建后，用「重建前的顶部消息」为锚，在同一个任务里补 scrollTop
           // （同任务设置才会在绘制前生效；直接按 scrollHeight 差补在重建场景会偏）。
           const aSel = `.msg[data-mid="${CSS.escape(String(oldFirstMsg.mid))}"]`;
@@ -6811,11 +7398,7 @@
   let pillHold = null;                // {n, mid, moved}
   const pillPending = new Set();      // 待读新消息的 mid 集合
   const pillMeta = new Map();         // mid → { ts, gid }：重算时按「当前」水位再判一次
-  // mid → 节点缓存。原实现对**每条未读**都做一次 listEl.querySelector（全表扫描），
-  // 成本 = O(未读数 × 消息数)：实测 1650 条 + 210 条未读时单次 pillRefresh 要 111~226ms，
-  // 而它挂在每个 scroll 事件上 —— 这就是「开久了滚动慢半拍」的主因。
-  // 缓存后单次刷新是 O(未读数)；新到的 mid 用一次 querySelectorAll 补齐（每条消息只多几毫秒），
-  // 之后滚动零扫描。节点被重渲染替换（isConnected=false）时自动丢掉重建。
+  // 只保留仍在等待的节点。布局索引只存 mid 和坐标，不持有旧页面节点。
   const pillNodes = new Map();
   let pillPassN = 0;                  // DEBUG：全表补齐次数（正常应≈未读批次，不应随滚动增长）
   // 没有未读时：当前位置距离最新消息 >100 条 → 右下角显示「回到最新」
@@ -6824,25 +7407,16 @@
   function latestBtnMute(ms) { latestBtnMuteUntil = performance.now() + (ms == null ? 2500 : ms); }
   function latestTopVisibleIndex() {
     if (!S.items.length) return -1;
-    const idxMap = new Map();
-    for (let i = 0; i < S.items.length; i++) {
-      const m = S.items[i];
-      if (m && m.mid != null) idxMap.set(String(m.mid), i);
-    }
     const sr = sc.getBoundingClientRect();
-    const topY = sr.top + 1, bottomY = sr.bottom - 1;
-    let best = -1;
-    const nodes = listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]");
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
-      const r = n.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (r.bottom <= topY || r.top >= bottomY) continue;
-      const idx = idxMap.get(String(n.dataset.mid || ""));
-      if (idx === undefined) continue;
-      if (best < 0 || idx < best) best = idx;
+    const visible = new Set();
+    for (const nodes of scrollNodeColumns()) {
+      const first = firstMessageBetween(nodes, sr.top + 1, sr.bottom - 1);
+      if (first) visible.add(first.dataset.mid);
     }
-    return best;
+    if (!visible.size) return -1;
+    const v = currentWindow();
+    if (v) return Math.min(...Array.from(visible,mid => v.index.get(mid) ?? Infinity));
+    return S.items.findIndex(m => m && visible.has(String(m.mid)));
   }
   function latestBtnUpdate() {
     const btn = $("latest-btn");
@@ -6882,7 +7456,7 @@
   function setPill(n) {
     pillCount = Math.max(0, n);
     const num = $("new-pill-n");
-    if (num) num.textContent = pillCount;
+    if (num && num.textContent !== String(pillCount)) num.textContent = String(pillCount);
     updatePillSegments();
   }
   // 胶囊上的数字 = 本视图的「本地未读总数」，和侧栏群角标同一个来源（后端
@@ -6986,27 +7560,90 @@
   // 「一直在最新」模式的导航胶囊：用户往上滚时，原本固定住的数字要跟着阅读进度
   // 一点一点减小。口径：原来算未读的那些消息，一条条滑到视口底边以下（向上翻过
   // 去了）就从数字里扣掉；减过的消息不会因为再往下滚又加回来。
-  function pillHoldTick() {
-    if (!pillHold || !pillHold.moved) return;
-    const fold = sc.getBoundingClientRect().bottom;
-    const gids = pillHold.gids && pillHold.gids.length ? new Set(pillHold.gids) : null;
-    listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]").forEach((node) => {
-      const mid = String(node.dataset.mid || "");
-      if (!mid || pillHold.passed.has(mid)) return;
-      const gid = Number(node.dataset.gid || 0);
-      if (gids && gids.size && !gids.has(gid)) return;
-      const ts = Number(node.dataset.ts || 0);
-      const wm = Number(pillHold.wmarks && pillHold.wmarks[gid]) || 0;
-      if (!(ts > wm)) return;                           // 本来就不是未读消息（已读水位以前）
-      if (!node.getClientRects().length) return;        // 折叠/隐藏/未布局
-      const r = node.getBoundingClientRect();
-      if (r.bottom > fold + 1) {                        // 滑到当前视口底边以下 = 向上翻过
-        pillHold.passed.add(mid);
-        if (pillHold.remaining > 0) pillHold.remaining -= 1;
-      }
+  // 消息在双栏、补抓、折叠后不一定按屏幕位置排序。用列表内的真实下边界
+  // 建索引，滚动只消费跨过视口底边的记录，往返滚动不会重复扣减。
+  let pillIndex = null;
+  function invalidatePillIndex() { pillIndex = null; }
+  const pillChanges = new MutationObserver(invalidatePillIndex);
+  pillChanges.observe(listEl, {
+    subtree: true, childList: true, characterData: true, attributes: true,
+    attributeFilter: ["class", "style", "hidden", "open", "data-mid", "data-gid", "data-ts"],
+  });
+  // 图片解码、字体和窗口变化不一定产生 DOM 修改。
+  if (typeof ResizeObserver !== "undefined") {
+    const resize = new ResizeObserver(entries => {
+      if (!pillIndex) return;
+      const box = listEl.getBoundingClientRect();
+      if (entries.some(e => e.target === sc) || !pillIndexValid(box)) invalidatePillIndex();
     });
+    resize.observe(listEl);
+    resize.observe(sc);
+  }
+  listEl.addEventListener("load", invalidatePillIndex, true);
+  listEl.addEventListener("transitionend", invalidatePillIndex, true);
+  function pillForget(mid) {
+    pillPending.delete(mid);
+    pillNodes.delete(mid);
+    pillMeta.delete(mid);
+  }
+  function pillBuildIndex(box) {
+    const hold = pillHold;
+    const v = currentWindow();
+    const gids = new Set(hold ? hold.gids : []);
+    const rows = [];
+    pillNodes.clear();
+    if (!hold) {
+      for (const mid of pillPending) {
+        const meta = pillMeta.get(mid);
+        if (!unreadSince(meta, S.read)) pillForget(mid);
+        else gids.add(meta.gid);
+      }
+    }
+    if (v && !S.restoring && !bootPin) {
+      if (hold) {
+        for (let i=v.end; i<v.items.length; i++) {
+          const m=v.items[i], mid=String(m.mid), gid=Number(m.gid);
+          if (hold.passed.has(mid) || !gids.has(gid) || !(Number(m.ts) > (Number(hold.wmarks[gid])||0)) || blkDropped(m)) continue;
+          hold.passed.add(mid);
+          if (hold.remaining>0) hold.remaining--;
+        }
+      } else {
+        for (const mid of pillPending) {
+          if (v.index.get(mid) < v.start) pillForget(mid);
+        }
+      }
+    }
+    pillPassN++;
+    for (const node of listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]")) {
+      const mid = node.dataset.mid;
+      if (!mid) continue;
+      if (hold) {
+        if (hold.passed.has(mid)) continue;
+        const gid = Number(node.dataset.gid || 0);
+        if (gids.size && !gids.has(gid)) continue;
+        if (!(Number(node.dataset.ts) > (Number(hold.wmarks[gid]) || 0))) continue;
+      } else {
+        if (!pillPending.has(mid) || pillNodes.has(mid)) continue;
+        pillNodes.set(mid, node);
+      }
+      const rect = node.getClientRects()[0];
+      if (rect) rows.push({ mid, bottom: rect.bottom - box.top });
+    }
+    rows.sort(hold ? (a,b) => a.bottom - b.bottom : (a,b) => b.bottom - a.bottom);
+    const marks = new Map();
+    if (!hold) for (const gid of gids) marks.set(gid, Number(S.read[gid]) || 0);
+    return { hold, rows, marks, width: box.width, height: box.height };
+  }
+  function pillIndexValid(box) {
+    if (!pillIndex || pillIndex.hold !== pillHold || pillIndex.width !== box.width ||
+        pillIndex.height !== box.height) return false;
+    for (const [gid, mark] of pillIndex.marks) {
+      if ((Number(S.read[gid]) || 0) !== mark) return false;
+    }
+    return true;
   }
   function pillClearPending() {
+    invalidatePillIndex();
     pillPending.clear();
     pillMeta.clear();
     pillNodes.clear();
@@ -7014,13 +7651,58 @@
   function pillClearHold(repaint) {
     if (!pillHold) return;
     pillHold = null;
+    invalidatePillIndex();
     if (repaint !== false) pillRefresh();
   }
-  function pillAdd(items) {
+  // 仅当本轮变更全部局限在新建的消息组内，原有位置索引才可复用。
+  // 已有组被重新署名、分割线移动、旧图片变高等情况均回退完整测量。
+  function extendPillIndex(nodes, unread) {
+    if (!nodes || !pillIndex || pillHold || !nodes.length || nodes.length > 128) return false;
+    const roots = new Set(nodes.map(n => n.parentElement));
+    if ([...roots].some(run => !run || !run.classList.contains("msg-run") ||
+        !nodes.includes(run.querySelector(".msg")))) return false;
+    const inserted = new Set();
+    for (const rec of pillChanges.takeRecords()) {
+      if (roots.has(rec.target.closest?.(".msg-run"))) continue;
+      if (rec.type !== "childList" || rec.removedNodes.length) return false;
+      for (const n of rec.addedNodes) {
+        if (!roots.has(n)) return false;
+        inserted.add(n);
+      }
+    }
+    if (inserted.size !== roots.size) return false;
+    const box = listEl.getBoundingClientRect();
+    if (box.width !== pillIndex.width || box.height < pillIndex.height) return false;
+    const fresh = new Set(unread.map(m => String(m.mid)));
+    const rows = [];
+    for (const node of nodes) {
+      const mid = node.dataset.mid;
+      if (!fresh.delete(mid)) continue;
+      if (pillNodes.has(mid)) return false;
+      const r = node.getClientRects()[0];
+      if (!r || r.bottom - box.top < (pillIndex.rows[0]?.bottom ?? 0)) return false;
+      rows.push({mid, bottom:r.bottom - box.top});
+    }
+    if (fresh.size) return false;
+    for (const node of nodes) {
+      const mid = node.dataset.mid;
+      if (pillPending.has(mid)) pillNodes.set(mid, node);
+    }
+    for (const m of unread) {
+      const gid = Number(m.gid) || 0;
+      if (!pillIndex.marks.has(gid)) pillIndex.marks.set(gid, Number(S.read[gid]) || 0);
+    }
+    rows.sort((a,b) => b.bottom - a.bottom);
+    pillIndex.rows.unshift(...rows);
+    pillIndex.height = box.height;
+    return true;
+  }
+  function pillAdd(items, tailNodes) {
     // 只收「真正未读」：晚于该群本地已读水位的才算。重连补抓的历史消息虽然刚进列表，
     // 时间却早于水位 —— 计进去只会让胶囊越涨越大，和侧栏的未读彻底对不上。
     const unread = (items || []).filter((m) => m && m.mid != null && isUnreadMsg(m));
     if (pillHold) {
+      invalidatePillIndex();
       // 「本次 N 条新消息」导航胶囊：新到的消息登记到待读集合/导航计数，
       // 后续向上翻时一起随阅读进度递减；点击仍跳到最早那条未读。
       let grew = false;
@@ -7040,6 +7722,12 @@
       pillPending.add(k);
       pillMeta.set(k, { ts: Number(m.ts) || 0, gid: Number(m.gid) || 0 });
     });
+    const v = currentWindow();
+    if (v && items?.length && items.every(m => v.index.get(String(m.mid)) >= v.end)) {
+      syncPill();
+      return;
+    }
+    if (!extendPillIndex(tailNodes, unread)) invalidatePillIndex();
     pillRefresh();
   }
   // 「回到上次位置」时：锚点下方（更新）的消息都算“还没翻到的新消息”，先计入浮标。
@@ -7049,46 +7737,32 @@
     if (i >= 0 && i < S.items.length - 1) pillAdd(S.items.slice(i + 1));
   }
   function pillRefresh() {
-    if (pillHold) { pillHoldTick(); syncPill(); return; }
-    if (!pillPending.size) { pillNodes.clear(); syncPill(); return; }
-    // 水位可能已经前进（刚读到那里）：先按「当前」水位重判一遍，已读的剔出待读集合
-    pillPending.forEach((mid) => {
-      if (unreadSince(pillMeta.get(mid), S.read)) return;
-      pillPending.delete(mid);
-      pillMeta.delete(mid);
-      pillNodes.delete(mid);
-    });
-    if (!pillPending.size) { pillNodes.clear(); syncPill(); return; }
-    // 有缓存缺失/失效才做一次全表遍历（一次 querySelectorAll + Set 判定），
-    // 而不是「每条未读一次 querySelector」
-    let missing = false;
-    pillPending.forEach((mid) => {
-      const node = pillNodes.get(mid);
-      if (!node) { missing = true; return; }
-      if (!node.isConnected) { pillNodes.delete(mid); missing = true; }
-    });
-    if (missing) {
-      pillPassN++;
-      listEl.querySelectorAll(".msg[data-mid], .msg-system[data-mid]").forEach((node) => {
-        const mid = node.dataset.mid;
-        if (mid && pillPending.has(mid) && !pillNodes.has(mid)) pillNodes.set(mid, node);
-      });
+    if (pillHold ? !pillHold.moved : !pillPending.size) {
+      if (!pillHold) { pillNodes.clear(); invalidatePillIndex(); }
+      syncPill();
+      return;
     }
-    // 位置还在恢复/首屏定位中（S.restoring / bootPin）：此时消息的屏幕坐标是中间态
-    // （双栏还没落定、原生锚定正在纠偏），按视口底边扣减会把还没看到的新消息误删出待读
-    // 集合——症状是「回到上次位置」后浮标虽然显示 N 条，点它却直接跳最新。
-    // 等位置定了（restoring/bootPin 结束）之后，滚动时的刷新再按真实位置扣。
-    if (S.restoring || bootPin) { syncPill(); return; }
-    // 视口判定只用来把「已经翻到」的消息移出待读集合（点胶囊跳转的目标要跟着走），
-    // 不再决定显示的数字：数字来自本地未读总数，跟侧栏角标永远一致。
-    const fold = sc.getBoundingClientRect().bottom;
-    pillPending.forEach((mid) => {
-      const node = pillNodes.get(mid);
-      if (!node) return;                                        // 不在当前列表 / 被精简隐藏 → 留着
-      const rects = node.getClientRects();
-      if (!rects.length) return;
-      if (rects[0].bottom <= fold + 1) { pillPending.delete(mid); pillNodes.delete(mid); }
-    });
+    // 同一任务内可能刚整体替换节点，不能等异步观察回调。
+    if (pillChanges.takeRecords().length) invalidatePillIndex();
+    const box = listEl.getBoundingClientRect();
+    if (!pillIndexValid(box)) pillIndex = pillBuildIndex(box);
+    // 首屏恢复途中只建立节点对应关系，不按临时坐标推进待读位置。
+    if (!pillHold && (S.restoring || bootPin)) {
+      if (currentWindow()) invalidatePillIndex();
+      syncPill(); return;
+    }
+    const fold = sc.getBoundingClientRect().bottom + 1 - box.top;
+    const rows = pillIndex.rows;
+    while (rows.length) {
+      const {mid, bottom} = rows[rows.length - 1];
+      if (pillHold ? bottom <= fold : bottom > fold) break;
+      rows.pop();
+      if (!pillHold) pillForget(mid);
+      else if (!pillHold.passed.has(mid)) {
+        pillHold.passed.add(mid);
+        if (pillHold.remaining > 0) pillHold.remaining--;
+      }
+    }
     syncPill();
   }
   // 滚动中每个 scroll 事件都同步重算没有意义：合并到下一帧只跑一次
@@ -7118,6 +7792,7 @@
   function pillNode(mid, snapshot) {
     const k = String(mid);
     if (snapshot) return snapshot.get(k) || null;
+    mountMid(k);
     const cached = pillNodes.get(k);
     if (cached && cached.isConnected) return cached;
     return listEl.querySelector(
@@ -7172,7 +7847,7 @@
     restoreUserEnd();         // 正在恢复上次位置时：用户主动跳转优先，直接交还控制权
     if (pillHold) {
       const target = String(pillHold.mid || "");
-      pillHold = null;
+      pillClearHold(false);
       let node = target ? pillReveal(target) : null;
       if (!node && target) {
         try {
@@ -7245,9 +7920,55 @@
   //   停在底部 → 各群列表末尾那条；停在历史里 → 视口内已看到的最大 ts。
   // 合并视图必须按群分别算：用列表末尾的 ts 会把两个群的未读一起清零
   // （用户停在上面 → 窗口重新获得焦点时尤其明显）。
+  // 只在每栏顺序与消息数组一一对应时走二分。缺节点、乱序、未布局、
+  // 折叠边界等复杂情况回到下方按消息逐条核对的实现。
+  function orderedReadPositions(box, atBottom) {
+    const cols = scrollNodeColumns();
+    const items = currentWindow()?.rows || S.items;
+    if (!readPlan || readPlan.cols !== cols || readPlan.items !== items || readPlan.size !== items.length) {
+      const plan = { cols, items:items, size:items.length, groups:[], valid:false };
+      readPlan = plan;
+      if (cols.reduce((sum,c) => sum+c.length,0) !== items.length) return null;
+      const groups = new Map();
+      for (const col of cols) {
+        if (!col.length) continue;
+        const gid = Number(col[0].dataset.gid);
+        if (!gid || groups.has(gid)) return null;
+        groups.set(gid, { gid, col, count:0, ts:0 });
+      }
+      for (const m of items) {
+        const g = groups.get(Number(m.gid));
+        const node = g && g.col[g.count++];
+        if (!node || !(Number(m.ts) >= g.ts)) return null;
+        if (node.__msg !== m && (node.dataset.mid !== String(m.mid) ||
+            Number(node.dataset.ts) !== Number(m.ts) || Number(node.dataset.gid) !== Number(m.gid))) return null;
+        g.ts = Number(m.ts);
+      }
+      plan.groups = [...groups.values()];
+      plan.valid = true;
+    }
+    if (!readPlan.valid) return null;
+    const result = new Map();
+    for (const {gid,col} of readPlan.groups) {
+      let lo = 0, hi = col.length;
+      while (lo < hi) {
+        const i = (lo + hi) >>> 1;
+        const node = col[i];
+        const rect = node.getBoundingClientRect();
+        if (!rect.height || !rect.width || node.matches(".compact-hidden,.notice-hidden,.blk-drop,.prc-collapsed,.prc-fold:not(.prc-open)")) return null;
+        if (atBottom || rect.bottom <= box.bottom + 0.5) lo = i+1;
+        else hi = i;
+      }
+      const ts = lo && Number(col[lo-1].dataset.ts);
+      if (ts > 0) result.set(gid, ts);
+    }
+    return result;
+  }
   function readPositionsByGid() {
-    const out = new Map();
-    if (!S.items.length) return out;
+    const v = typeof currentWindow === "function" ? currentWindow() : null;
+    const items = v ? v.rows : S.items;
+    const out = new Map(v ? v.before : []);
+    if (!items.length) return out;
     const bump = (m) => {
       const g = Number(m.gid) || Number(S.current) || 0;
       if (!g) return;
@@ -7261,6 +7982,13 @@
     // 已经在底部（差 <140px）：这一屏就是"看完了"，不再逐条要求下边框完整露出。
     // 否则最后一条只要被输入框/底边切掉几像素就永远不算读，角标一直挂着 1。
     const atBottom = nearBottom();
+    if ((v || items.length >= 256) && typeof orderedReadPositions === "function") {
+      const positions = orderedReadPositions(box, atBottom);
+      if (positions) {
+        for (const [gid,ts] of positions) out.set(gid,Math.max(out.get(gid)||0,ts));
+        return out;
+      }
+    }
     // 切回前台会重新计算已读。逐条 querySelector 会反复遍历整棵消息树。
     // 本轮一次性索引，保留首个匹配节点；不跨重排缓存，也不为缺失节点回扫。
     const nodes = new Map();
@@ -7273,7 +8001,7 @@
     // 旧写法直接 continue，于是它们永远停在未读里——群里最后几条恰好是招呼/反诈时，
     // 角标就永远挂着 1 消不掉。口径改为「**隐藏消息默认已读**」。
     const kind = [];
-    for (const m of S.items) {
+    for (const m of items) {
       const n = pillNode(m.mid, nodes);
       if (!n) {
         // 没有节点通常是黑名单 drop（渲染前就剔除）：同样不该把角标挂住；
@@ -7295,7 +8023,7 @@
     // 却没读到的消息，越过它就会把那批一起清掉。按群各自维护前缀（合并视图两栏
     // 节奏不同，同群子序列本身就是时间序）。
     const prefixOk = new Map();
-    S.items.forEach((m, i) => {
+    items.forEach((m, i) => {
       const g = Number(m.gid) || Number(S.current) || 0;
       const k = kind[i];
       if (k === "seen") { bump(m); prefixOk.set(g, true); return; }
@@ -7340,6 +8068,7 @@
         }
         applyUnreadRead(g, readNow);
       }
+      queueHistoryRelease(currentWindow());
       scheduleUnreadSync();      // 本地增量可能已经偏了：读完一批顺手向服务端校准一次
     } catch (e) { /* 忽略 */ }
     finally { S.sendingRead = false; }
@@ -8325,7 +9054,7 @@
       const avs = mgs.slice(0, 2).map((g, i) => g.avatar
         ? `<img class="g-avatar mg-av mg-av${i}" src="${esc(proxyPic(g.avatar))}" loading="lazy">`
         : `<div class="g-avatar init mg-av mg-av${i}">${esc(initials(g.name))}</div>`).join("");
-      const unread = mgs.reduce((s, g) => s + (g.unread || 0), 0);
+      const unread = mgs.reduce((s, g) => s + (Number(g.unread) || 0), 0);
       const lastTs = Math.max(...mgs.map((g) => g.last_ts || 0));
       item.innerHTML = `<div class="mg-avs">${avs}</div>
         <div class="g-main">
@@ -8334,7 +9063,7 @@
                     aria-label="合并时间线设置">${GEAR_SVG}</button>
             ${lastTs ? `<span class="g-time">${esc(fmtShort(lastTs))}</span>` : ""}</div>
           <div class="g-row2"><span class="g-preview">${esc(mgs.length + " 个群 · " + mgs.map((g) => g.name).join(" + "))}</span>
-            ${unread ? `<span class="g-badge">${unread > 999 ? "999+" : unread}</span>` : ""}</div>
+            ${unread > 0 ? `<span class="g-badge">${unread}</span>` : ""}</div>
         </div>`;
       const gear = item.querySelector(".g-gear");
       if (gear) {
@@ -8357,7 +9086,7 @@
           <div class="g-row1"><span class="g-name">${esc(g.name)}</span>
             <span class="g-time">${esc(fmtShort(g.last_ts))}</span></div>
           <div class="g-row2"><span class="g-preview">${esc(g.preview || "暂无消息")}</span>
-            ${g.unread ? `<span class="g-badge">${g.unread > 999 ? "999+" : g.unread}</span>` : ""}</div>
+            ${Number(g.unread) > 0 ? `<span class="g-badge">${Number(g.unread)}</span>` : ""}</div>
         </div>`;
       item.addEventListener("click", () => selectGroup(g.gid));
       groupListEl.appendChild(item);
@@ -9055,10 +9784,10 @@
     const stick = autoFollowOn() && (bootPin || (!S.userAwayBottom && nearBottom()));   // 只有确实在底部才跟读，滚到历史里不抢视线
     // 补抓结果与实时推送走同一套排序合并：重连时经常是「先收到 82 的推送、
     // 再补回 81」，直接 append 会得到 80,82,81 的错误顺序。
-    mergeLiveItems(fresh, stick);
+    const tailNodes = mergeLiveItems(fresh, stick);
     if (stick) { scrollToBottom(!bootPin); scheduleMarkRead(); }
     else {
-      pillAdd(fresh);
+      pillAdd(fresh, tailNodes);
       const addByGid = new Map();
       fresh.forEach((m) => {
         if (!isUnreadMsg(m)) return;
@@ -9230,6 +9959,10 @@
     const late = !!tail && fresh.some((m) => cmpTsId(m, tail) < 0);
     if (late) c.items = dedupeByMid(c.items.concat(fresh)).sort(cmpTsId);
     else c.items.push(...fresh);
+    if (c.items.length > 360) {
+      c.senders ||= boundedCache(512);
+      fresh.forEach(m=>shareMessageStrings(m,c.senders));
+    }
     c.pending = (c.pending || 0) + fresh.length;
     return fresh.length;
   }
@@ -9335,10 +10068,10 @@
         pinUntil = 0;   // 新消息一到就结束“初始贴底窗口”：此后视图只跟随用户，不自动上顶
         const stick = autoFollowOn() && (bootPin || (!S.userAwayBottom && nearBottom()));   // 不在底部就不滚动，避免正在阅读时被拉走
         // 只决定「插到哪里」；浮标/通知仍按原来的未读、跟读、通知规则走
-        mergeLiveItems(items, stick);
+        const tailNodes = mergeLiveItems(items, stick);
         if (stick) { scrollToBottom(!bootPin); scheduleMarkRead(); }
         else {
-          pillAdd(items);
+          pillAdd(items, tailNodes);
           // 角标是胶囊数字的来源，当前群也要跟着涨（否则停在历史里时胶囊纹丝不动）
           const gU = groupById(gid);
           const addU = items.filter((m) => isUnreadMsg(m)).length;
@@ -9683,7 +10416,7 @@
   // 这样后续追加/重渲染不会改到原窗口。返回时按快照恢复，不借用切群逻辑——
   // 否则会被"打开群定位到第一条未读"的规则带离原位。
 
-  const Q_RES_CACHE = new Map();     // qid -> {v: origin|null, at: 时间戳}
+  const Q_RES_CACHE = boundedCache(2048);     // qid -> {v: origin|null, at: 时间戳}
   const Q_RES_PROMISES = new Map();  // qid -> Promise
   // qid -> 引用层对象（m.quote 里的一层）。解析到的作者写回对象，
   // 下次整表重建（切群/跳日期）首屏就能直接带上作者，不用等 300ms 再插一行。
@@ -10052,6 +10785,7 @@
     if (!origin) { toast("未找到被引用的原消息（可能已撤回或不在本群）"); return; }
 
     // 原消息已经在本窗口：就地跳，保持当前实时/上下文模式，但照样压返回记录
+    mountMid(origin.mid);
     let node = listEl.querySelector(`[data-mid="${CSS.escape(String(origin.mid))}"]`);
     if (node && !node.getClientRects().length) {
       node = pillReveal(String(origin.mid)) || node;   // 折叠/防诈隐藏 → 先展开再定位
@@ -10190,7 +10924,7 @@
   window.__wcd.lbz = () => lbz;                              // DEBUG: 灯箱缩放状态
   window.__wcd.stickyUpdate = () => applyRunAv();            // DEBUG: 立即重算“哪些组要吸顶”
   window.__wcd.stickyRun = () => applyRunAv();               // DEBUG: 同上（同步）
-  window.__wcd.renderMerge = () => { renderMergeCols(S.items); return true; };   // DEBUG: 整表重渲染（验收对照）
+  window.__wcd.renderMerge = () => { renderMergeCols(currentWindow()?.rows || S.items); return true; };   // DEBUG: 整表重渲染（验收对照）
   window.__wcd.regroup = () => mgRegroupAll();               // DEBUG: 按最终全局排序重算署名
   window.__wcd.mgFlags = () => Object.fromEntries(mgFirstFlags(S.items));        // DEBUG: 期望署名表
   window.__wcd.stickyPerf = () => ({ n: 0, p50: 0, p95: 0, max: 0 });   // DEBUG: 已无每帧成本
@@ -11290,6 +12024,7 @@
         ${host ? `<div class="c-url">${esc(host)}</div>` : ""}
       </div>${pic}`;
     // 搜索结果里的微博视频卡片：同样支持就地播放
+    if (isWb) decorateWeiboLinks(a);
     if (c.video && c.video.play) attachCardVideo(a, c.video, null);
     // 点卡片本身是开链接，不要顺带跳到上下文
     a.addEventListener("click", (e) => e.stopPropagation());
@@ -12187,9 +12922,88 @@
     refreshPtimeBtn();
     toast(S.ptime ? "已显示精确时间（右上角）" : "已隐藏精确时间");
   });
+  // 仅测量可见气泡。按轮次统一写入再读布局，滚动过程中不做二分测量。
+  const bubbleSelector = ".msg > .m-body > :is(.m-text,.m-bubble,.m-card)";
+  const bubbleQueue = new Set();
+  let bubbleTimer = 0;
+  function queueBubbleFit(node) {
+    bubbleQueue.add(node);
+    if (!bubbleTimer) bubbleTimer = setTimeout(fitBubbles,80);
+  }
+  function fitBubbles() {
+    clearTimeout(bubbleTimer);
+    bubbleTimer = 0;
+    const nodes = [...bubbleQueue].filter(n=>n.isConnected && n.closest("#msg-list.show-bubble"));
+    bubbleQueue.clear();
+    if (!nodes.length) return;
+    nodes.forEach(n=>n.removeAttribute("data-fit"));
+    const batch = [];
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+      if (!rect.height || rect.width < 32 || node.querySelector("video,.m-video-box,.m-file")) continue;
+      if (node.matches(".m-text") && rect.height < parseFloat(getComputedStyle(node).lineHeight)*2) continue;
+      // 同时保护截断的标题、引用正文和封面，不能通过裁掉文字或缩小图片来抵消增高。
+      const parts = [node,...node.querySelectorAll(".c-title,.c-desc,.c-rt-desc,.m-text,.c-top,.c-url,.c-bili-cover,.c-pics,.c-pic,.quote,.q-text,.c-stats")];
+      const limits = parts.map(p=>[p.scrollHeight,Math.max(0,p.scrollWidth-p.clientWidth)]);
+      batch.push({node,parts,limits,h:rect.height,lo:1,hi:Math.ceil(rect.width)});
+    }
+    for (let i=0;i<14;i++) {
+      let changed = false;
+      for (const b of batch) if (b.lo < b.hi) {
+        b.mid = (b.lo+b.hi)>>1;
+        b.node.dataset.fit = "";
+        b.node.style.setProperty("--bubble-fit",b.mid+"px");
+        changed = true;
+      }
+      if (!changed) break;
+      for (const b of batch) if (b.lo < b.hi) {
+        const ok = b.node.getBoundingClientRect().height <= b.h+0.01 &&
+          b.parts.every((p,j)=>p.scrollHeight<=b.limits[j][0] && p.scrollWidth-p.clientWidth<=b.limits[j][1]);
+        if (ok) b.hi = b.mid;
+        else b.lo = b.mid+1;
+      }
+    }
+    for (const b of batch) b.node.style.setProperty("--bubble-fit",b.hi+"px");
+  }
+  const visibleBubbles = new Set();
+  const bubbleIO = new IntersectionObserver(entries=>{
+    for (const e of entries) {
+      if (e.isIntersecting) {
+        visibleBubbles.add(e.target);
+        queueBubbleFit(e.target);
+      } else visibleBubbles.delete(e.target);
+    }
+  },{root:sc});
+  function watchBubble(node) {
+    for (const b of node.querySelectorAll(":scope > .m-body > :is(.m-text,.m-bubble,.m-card)")) bubbleIO.observe(b);
+  }
+  let bubbleWidth = 0;
+  new ResizeObserver(entries=>{
+    const width = entries[0].contentRect.width;
+    if (width !== bubbleWidth) {
+      bubbleWidth = width;
+      visibleBubbles.forEach(queueBubbleFit);
+    }
+  }).observe(sc);
+  sc.addEventListener("scroll",()=>{
+    if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = setTimeout(fitBubbles,110); }
+  },{passive:true});
+  new MutationObserver(records=>{
+    for (const r of records) {
+      const b = r.target.closest(bubbleSelector);
+      if (b && visibleBubbles.has(b)) queueBubbleFit(b);
+      for (const old of r.removedNodes) {
+        if (old.nodeType!==1 || old.isConnected) continue;
+        const release = n=>{bubbleIO.unobserve(n); visibleBubbles.delete(n); bubbleQueue.delete(n);};
+        if (old.matches(".m-bubble,.m-card,.m-text")) release(old);
+        if (old.matches(".msg,.msg-run,.mg-body,.mg-day,.mg-col")) old.querySelectorAll(bubbleSelector).forEach(release);
+      }
+    }
+  }).observe(listEl,{subtree:true,childList:true});
   function refreshBubbleBtn() {
     $("btn-bubble").classList.toggle("active", S.bubble);
     listEl.classList.toggle("show-bubble", S.bubble);
+    if (S.bubble) visibleBubbles.forEach(queueBubbleFit);
   }
   $("btn-bubble").addEventListener("click", () => {
     S.bubble = !S.bubble;
@@ -12688,7 +13502,6 @@
   function blkEffectiveMode(m) {
     if (SC_STATIC || !m) return "";
     if (m.kind === "system" || m.kind === "recall" || m.kind === "redpacket") return "";
-    if (m.kind === "card" || m.kind === "minicard") return "";   // 分享卡片不套用黑名单
     const gid = Number(m.gid || 0);
     const idx = blkIndexFor(gid);
     if (!idx.set.size) return "";
@@ -15049,6 +15862,31 @@
       url: n.classList.contains("c-thumb") ? (n.dataset.large || n.src) : n.src,
       live: n.dataset.live || null,
     }));
+    // 离屏媒体只保留地址和消息 ID，翻到图片时再加载，不为图集创建整页节点。
+    const v=currentWindow();
+    if (v && !el.classList.contains("ra-img")) {
+      const thumbs=el.classList.contains("c-thumb");
+      const media=presentOpt("mediaCards");
+      const entries=[];
+      for (let j=0; j<v.items.length; j++) {
+        if (j>=v.start && j<v.end) continue;
+        const m=v.items[j];
+        if (!(thumbs ? m.cards?.length : m.images?.length) || !windowSelectable(m)) continue;
+        const mid=String(m.mid);
+        if (thumbs && presentOpt("linkCards")==="enhanced") {
+          for (const card of m.cards.slice(0,8)) {
+            for (let c=card; c; c=c.rt) for (const p of c.pics || []) {
+              if (p?.thumb) entries.push({mid,url:proxyPic(p.large||p.thumb),live:null});
+            }
+          }
+        } else if (!thumbs && media!=="raw") {
+          const live=media==="enhanced" && m.images.length===1 ? m.live?.video : null;
+          for (const url of m.images) entries.push({mid,url,live});
+        }
+      }
+      for (const it of lbGal.items) it.mid = it.el.closest(".msg,.msg-system")?.dataset.mid;
+      lbGal.items=lbGal.items.concat(entries).sort((a,b)=>v.index.get(a.mid)-v.index.get(b.mid));
+    }
     const i = lbGal.items.findIndex((x) => x.el === el);
     lbGal.idx = i >= 0 ? i : 0;
   }
@@ -15063,7 +15901,7 @@
     cnt.classList.toggle("hidden", !multi);
     cnt.textContent = multi ? (i + 1) + " / " + n : "";
     const it = lbGal.items[i];
-    $("lb-jump").classList.toggle("hidden", !(it && it.el && it.el.closest(".msg, .msg-system")));
+    $("lb-jump").classList.toggle("hidden", !(it && (it.mid || it.el?.closest(".msg, .msg-system"))));
   }
   function lbNav(d) {
     const i2 = lbGal.idx + d;
@@ -15075,8 +15913,8 @@
   }
   function lbJumpToMsg() {
     const it = lbGal.items[lbGal.idx];
-    if (!it || !it.el) return;
-    const msg = it.el.closest(".msg, .msg-system");
+    if (!it) return;
+    const msg = it.mid ? pillReveal(it.mid) : it.el?.closest(".msg, .msg-system");
     if (!msg) return;
     closeLightbox({ instant: true });   // 马上跳，别让收起动画和滚动抢位置
     scrollToMsg(msg);
@@ -18539,6 +19377,14 @@
   }
 
   // ── 挑选模式 ───────────────────────────────────────────────
+  function windowSelectable(m) {
+    if (blkDropped(m) || blkIsHidden(m)) return false;
+    const cat = presentCategory(m);
+    if (!cat) return true;
+    const mode = presentTreat(cat);
+    if (mode === "hide") return S.noticeReveal.has(String(m.mid));
+    return mode !== "fold" || S.presentOpen.has("pf:"+cat+":"+String(m.mid));
+  }
   function shareSelectableNodes() {
     return Array.from(listEl.querySelectorAll(".msg, .msg-system"))
       .filter((n) => n.dataset && n.dataset.mid)
@@ -18552,6 +19398,8 @@
                   && !(n.classList.contains("blk-hide") && !n.classList.contains("blk-open")));
   }
   function shareItemOf(mid) {
+    const v = currentWindow();
+    if (v) return v.items[v.index.get(String(mid))] || null;
     return S.items.find((m) => String(m.mid) === String(mid)) || null;
   }
   function updateShareBar() {
@@ -18590,9 +19438,9 @@
   function pickOne(mid) {
     const item = shareItemOf(mid);
     const node = listEl.querySelector(`[data-mid="${CSS.escape(String(mid))}"]`);
-    if (!item || !node) return false;
+    if (!item || (!node && !currentWindow())) return false;
     SHARE.sel.set(String(mid), item);
-    node.classList.add("picked");
+    if (node) node.classList.add("picked");
     return true;
   }
   function unpickOne(mid) {
@@ -18604,6 +19452,21 @@
     const mid = String(node.dataset.mid || "");
     if (!mid || !shareItemOf(mid)) { toast("这条消息不在当前视图里"); return; }
     if (range && SHARE.anchor && SHARE.anchor !== mid) {
+      const v = currentWindow();
+      if (v && v.index.has(SHARE.anchor) && v.index.has(mid)) {
+        const a=v.index.get(SHARE.anchor), b=v.index.get(mid);
+        const want=!SHARE.sel.has(mid);
+        const visible = new Set(shareSelectableNodes().map(n => n.dataset.mid));
+        for (let i=Math.min(a,b); i<=Math.max(a,b); i++) {
+          const m=v.items[i], key=String(m.mid);
+          if (!want) SHARE.sel.delete(key);
+          else if (i>=v.start && i<v.end ? visible.has(key) : windowSelectable(m)) SHARE.sel.set(key,m);
+        }
+        for (const n of shareSelectableNodes()) n.classList.toggle("picked",SHARE.sel.has(n.dataset.mid));
+        SHARE.anchor=mid;
+        updateShareBar();
+        return;
+      }
       const nodes = shareSelectableNodes();
       const a = nodes.findIndex((n) => String(n.dataset.mid) === SHARE.anchor);
       const b = nodes.indexOf(node);

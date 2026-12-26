@@ -19,6 +19,19 @@ HTML = (
 
 
 class InlineLinksTest(unittest.TestCase):
+    def test_repost_photo_limits_redirects(self):
+        redirect = mock.MagicMock(is_redirect=True)
+        redirect.headers = {"Location": "https://photo.weibo.com/h5/repost/reppic_id/1022:123"}
+        page = mock.MagicMock(is_redirect=False)
+        page.iter_content.return_value = iter([b'<div class="img-box"><img\n src="https://wx4.sinaimg.cn/bmiddle/test.jpg"></div>'])
+        with mock.patch.object(linkpreview.requests, "get") as get:
+            get.return_value.__enter__.side_effect = [redirect, page]
+            self.assertEqual(linkpreview.repost_photo("https://t.cn/test")["image"], "https://wx4.sinaimg.cn/bmiddle/test.jpg")
+            self.assertNotIn("Cookie", get.call_args.kwargs["headers"])
+            redirect.headers["Location"] = "https://example.org/"
+            get.return_value.__enter__.side_effect = [redirect]
+            self.assertFalse(linkpreview.repost_photo("https://t.cn/test")["ok"])
+            self.assertEqual(get.call_count, 3)
     def test_extracts_video_and_topic_links(self):
         links = store.inline_links(HTML)
         self.assertEqual([x["text"] for x in links], ["#助推器捕获成功#", "Steed的围脖的微博视频"])

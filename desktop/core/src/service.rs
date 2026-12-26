@@ -531,6 +531,13 @@ impl ChatService {
                 });
                 json!({"items":members,"owner":owner,"admins":[],"guests":[],"member_count":members.len(),"source":"local"})
             }
+            "group_meta" if num("title_day").is_some() => {
+                let day = num("title_day").unwrap_or(0);
+                if day <= 0 || day > 253_402_214_400_000 {
+                    return Err("invalid title day".into());
+                }
+                json!({"gid": gid, "periods": h.title_periods(gid, day, true)?})
+            }
             "group_meta" => {
                 let mut nicks = serde_json::Map::new();
                 if let Some(a) = &self.account {
