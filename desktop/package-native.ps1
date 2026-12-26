@@ -1,4 +1,4 @@
-param([string]$Version="0.6.0")
+param([string]$Version="0.6.1")
 $ErrorActionPreference = "Stop"
 if ($Version -notmatch '^[a-zA-Z0-9.-]+$') {throw "Invalid version"}
 Push-Location $PSScriptRoot

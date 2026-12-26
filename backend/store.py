@@ -1135,11 +1135,16 @@ def _status_brief(st: dict, depth: int = 0) -> dict:
 
 
 def _search_card_from_url_object(obj: dict, info: dict) -> dict | None:
-    """微博「搜索」分享（media_type=13 的 url_object）：把搜索词与讨论数展示出来。
+    """微博「搜索」类分享（media_type=13 的 url_object）：把搜索词与摘要展示出来。
 
-    这类对象的 info.url_long 是旧的 weibo.com/p/230958type=1&q=... 形式，
-    title/description 为空，真正可读的信息在 object.object.display_name（搜索词）、
-    object.object.summary（如「1000+条最新讨论」）和 target_url（s.weibo.com/weibo?q=...）。
+    两种对象共用这张卡：
+    ① 普通「搜索」分享：info.url_long 是旧的 weibo.com/p/230958type=1&q=... 形式，
+       title/description 为空，真正可读的信息在 object.object.display_name（搜索词）、
+       object.object.summary（如「1000+条最新讨论」）和 target_url（s.weibo.com/weibo?q=...）。
+    ② 「微博智搜」分享（object_type=ai_summary）：display_name / title_main 是搜索词，
+       summary 是 AI 摘要，链接只有 sinaweibo://searchall 的 applink（没有 s.weibo.com
+       链接）。不认它就会掉进后面的通用网页分支 —— title/description 都是空的，卡片上
+       只有摘要正文、没有搜索词（也不能拿摘要当搜索词）。
     """
     outer = obj.get("object") if isinstance(obj.get("object"), dict) else {}
     inner = outer.get("object") if isinstance(outer.get("object"), dict) else {}
@@ -1153,7 +1158,24 @@ def _search_card_from_url_object(obj: dict, info: dict) -> dict | None:
             return False
         host = (pu.hostname or "").lower()
         return host == "s.weibo.com" and bool(parse_qs(pu.query).get("q"))
-    is_search = any(str(a).lower() == "search" for a in actions)
+    def _query_of_url(u: str) -> str:
+        """链接里的搜索词：?q=…；applink 包装（?url=sinaweibo://searchall?…&q=…）往里再解一层。"""
+        try:
+            qv = (parse_qs(urlparse(u).query).get("q") or [""])[0].strip()
+            if qv:
+                return qv
+            for nest in parse_qs(urlparse(u).query).get("url") or []:
+                qv = (parse_qs(urlparse(nest).query).get("q") or [""])[0].strip()
+                if qv:
+                    return qv
+        except Exception:
+            pass
+        return ""
+    is_ai_summary = (
+        str(outer.get("object_type") or "").strip().lower() == "ai_summary"
+        or str(inner.get("object_type") or "").strip().lower() == "ai_summary"
+    )
+    is_search = is_ai_summary or any(str(a).lower() == "search" for a in actions)
     if not is_search:
         for a in outer_actions:
             if not isinstance(a, dict):
@@ -1174,23 +1196,23 @@ def _search_card_from_url_object(obj: dict, info: dict) -> dict | None:
         return None
     search_url = next((u for u in targets if _is_search_url(u)), "")
     query = ""
-    for v in (inner.get("display_name"), links.get("display_name")):
+    for v in (inner.get("display_name"), links.get("display_name"),
+              inner.get("title_main"), outer.get("display_name")):
         if isinstance(v, str) and v.strip():
             query = v.strip()
             break
     if not query:
         for u in ([search_url] if search_url else []) + targets:
-            try:
-                qv = (parse_qs(urlparse(u).query).get("q") or [""])[0].strip()
-            except Exception:
-                qv = ""
-            if qv:
-                query = qv
+            query = _query_of_url(u)
+            if query:
                 break
     if not query:
         return None
     if not search_url:
-        search_url = "https://s.weibo.com/weibo?q=" + _urlquote(query, safe="")
+        # 智搜的链接只带 sinaweibo:// 的 applink；给一个浏览器能打开的智搜搜索页
+        base = ("https://s.weibo.com/aisearch?q=" if is_ai_summary
+                else "https://s.weibo.com/weibo?q=")
+        search_url = base + _urlquote(query, safe="")
     summary = inner.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         summary = outer.get("summary") if isinstance(outer.get("summary"), str) else ""

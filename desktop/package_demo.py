@@ -14,7 +14,7 @@ def package():
     for root, name in [(HERE, "weibo-chat-desk"), (HERE/"core", "native")]:
         subprocess.run(["cargo","build","--locked","--release","--bin",name],cwd=root,check=True)
     OUT.mkdir(parents=True,exist_ok=True)
-    archive=OUT/"WeiboChatDesk-0.6.0-Rust-Demo-x64.zip"
+    archive=OUT/"WeiboChatDesk-0.6.1-Rust-Demo-x64.zip"
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         folder=Path(tmp)
         shutil.copy2(HERE/"target/release/weibo-chat-desk.exe",folder/DEMO)

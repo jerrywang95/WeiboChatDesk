@@ -1,1 +1,1 @@
-{"productName":"WeiboChatDesk","version":"0.6.0","identifier":"app.weibochatdesk.desktop","build":{"frontendDist":"ui"},"app":{"windows":[],"withGlobalTauri":true},"bundle":{"active":false}}
+{"productName":"WeiboChatDesk","version":"0.6.1","identifier":"app.weibochatdesk.desktop","build":{"frontendDist":"ui"},"app":{"windows":[],"withGlobalTauri":true},"bundle":{"active":false}}

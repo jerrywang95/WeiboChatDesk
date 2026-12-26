@@ -460,14 +460,27 @@ fn query_param(u: &str, name: &str) -> Option<String> {
         .map(|(_, v)| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
-/// 微博「搜索」分享卡片：展示搜索词 + 讨论数，点击打开 s.weibo.com 搜索结果。
+/// 链接里的搜索词：`?q=…`；applink 包装（`?url=sinaweibo://searchall?…&q=…`）往里再解一层。
+fn search_query(u: &str) -> Option<String> {
+    if let Some(q) = query_param(u, "q") {
+        return Some(q);
+    }
+    query_param(&query_param(u, "url")?, "q")
+}
+/// 微博「搜索」/「智搜」分享卡片：展示搜索词 + 摘要，点击打开 s.weibo.com 搜索结果。
 fn search_card(o: &Value, info: &Value) -> Option<Value> {
     let outer = &o["object"];
     let inner = &outer["object"];
     let links = &inner["links"];
-    let mut is_search = inner["action"]
-        .as_array()
-        .is_some_and(|a| a.iter().any(|x| s(x).eq_ignore_ascii_case("search")));
+    // 微博智搜（object_type=ai_summary）：display_name/title_main 是搜索词，summary 是 AI
+    // 摘要，链接只有 sinaweibo://searchall 的 applink。不认它就会掉进通用网页分支：
+    // title/description 都是空的，卡片只剩摘要正文、没有搜索词。
+    let ai_summary = s(&outer["object_type"]).eq_ignore_ascii_case("ai_summary")
+        || s(&inner["object_type"]).eq_ignore_ascii_case("ai_summary");
+    let mut is_search = ai_summary
+        || inner["action"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| s(x).eq_ignore_ascii_case("search")));
     if !is_search {
         for a in outer["actions"].as_array().into_iter().flatten() {
             let scheme = s(&a["params"]["scheme"]);
@@ -499,15 +512,20 @@ fn search_card(o: &Value, info: &Value) -> Option<Value> {
         .find(|u| is_weibo_search_url(u))
         .cloned()
         .unwrap_or_default();
-    let mut query = first(&[&inner["display_name"], &links["display_name"]])
-        .trim()
-        .to_string();
+    let mut query = first(&[
+        &inner["display_name"],
+        &links["display_name"],
+        &inner["title_main"],
+        &outer["display_name"],
+    ])
+    .trim()
+    .to_string();
     if query.is_empty() {
         for u in std::iter::once(search_url.as_str())
             .filter(|u| !u.is_empty())
             .chain(targets.iter().map(String::as_str))
         {
-            if let Some(q) = query_param(u, "q") {
+            if let Some(q) = search_query(u) {
                 query = q;
                 break;
             }
@@ -517,7 +535,13 @@ fn search_card(o: &Value, info: &Value) -> Option<Value> {
         return None;
     }
     let search_url = if search_url.is_empty() {
-        let mut u = reqwest::Url::parse("https://s.weibo.com/weibo").ok()?;
+        // 智搜的链接只带 sinaweibo:// 的 applink；给一个浏览器能打开的智搜搜索页
+        let base = if ai_summary {
+            "https://s.weibo.com/aisearch"
+        } else {
+            "https://s.weibo.com/weibo"
+        };
+        let mut u = reqwest::Url::parse(base).ok()?;
         u.query_pairs_mut().append_pair("q", &query);
         u.to_string()
     } else {
@@ -703,5 +727,58 @@ mod tests {
         let c = card(&o).expect("card");
         assert_eq!(s(&c["kind"]), "web");
         assert_eq!(s(&c["title"]), "普通文章");
+    }
+
+    #[test]
+    fn ai_summary_share_becomes_search_card_with_query() {
+        let o = serde_json::json!({
+            "url_ori": "http://t.cn/AXQ3ELUd",
+            "info": {
+                "url_long": "http://weibo.com/p/232964914b32638f06306b1e787eda93c21d0d",
+                "title": "",
+                "description": ""
+            },
+            "object": {
+                "object_type": "ai_summary",
+                "object": {
+                    "object_type": "ai_summary",
+                    "display_name": "芯片法案",
+                    "title_main": "芯片法案",
+                    "title_sub": "来自微博智搜深度思考版（DS-R1模型）",
+                    "summary": "美国众议院以331票全票通过《2026年出口管制现代化法案》。",
+                    "target_url": "https://m.s.weibo.com/applink/go2?noclose=1&url=sinaweibo%3A%2F%2Fsearchall%3Fcontainerid%3D230958%26q%3D%25E8%258A%25AF%25E7%2589%2587%25E6%25B3%2595%25E6%25A1%2588",
+                    "short_url": "http://t.cn/AXQ3ReVZ"
+                }
+            }
+        });
+        let c = card(&o).expect("card");
+        assert_eq!(s(&c["kind"]), "search");
+        assert_eq!(s(&c["title"]), "芯片法案");
+        assert_eq!(s(&c["query"]), "芯片法案");
+        assert!(s(&c["desc"]).contains("美国众议院"), "desc={}", s(&c["desc"]));
+        assert_eq!(
+            s(&c["url"]),
+            "https://s.weibo.com/aisearch?q=%E8%8A%AF%E7%89%87%E6%B3%95%E6%A1%88"
+        );
+        assert!(!s(&c["url"]).contains("/p/232964"));
+    }
+
+    #[test]
+    fn ai_summary_query_can_be_decoded_from_applink_url() {
+        let o = serde_json::json!({
+            "url_ori": "http://t.cn/AXQ3ELUd",
+            "info": {"url_long": "http://weibo.com/p/232964914b32638f06306b1e787eda93c21d0d"},
+            "object": {
+                "object_type": "ai_summary",
+                "object": {
+                    "object_type": "ai_summary",
+                    "summary": "摘要正文",
+                    "target_url": "https://m.s.weibo.com/applink/go2?noclose=1&url=sinaweibo%3A%2F%2Fsearchall%3Fcontainerid%3D230958%26q%3D%25E8%258A%25AF%25E7%2589%2587%25E6%25B3%2595%25E6%25A1%2588"
+                }
+            }
+        });
+        let c = card(&o).expect("card");
+        assert_eq!(s(&c["kind"]), "search");
+        assert_eq!(s(&c["title"]), "芯片法案");
     }
 }

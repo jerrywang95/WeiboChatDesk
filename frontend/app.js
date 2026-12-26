@@ -6394,10 +6394,18 @@
   //   有存档但不在底部 → 没有线时也要回到上次位置（历史优先）
   //   其余            → 最新
   // 模式 1「回到上次离开的位置」的落点：只认本机存档，不参考分割线。
-  // 有存档且离开时不在底部 → 完全还原；离开时在底部 / 没有存档 → 最新。
-  function lastLanding(hasSaved, savedAtBottom) {
-    if (hasSaved && !savedAtBottom) return "saved";
-    return "bottom";
+  //   hasSaved=false   → bottom（没有本机存档 → 最新）
+  //   anchorInWindow   → 存档锚点还在最新 80 条里：
+  //                       离开时在底部 → bottom（照旧贴底，新消息直接可见）
+  //                       不在底部     → saved（原地还原那条消息 + 同一屏幕偏移）
+  //   !anchorInWindow  → around（锚点已经被大量新消息挤出首屏）：不管离开时在
+  //                        不在底部，都先载入锚点附近、回到上次那个屏幕；新消息
+  //                        挂在下方「N 条新消息」浮标里。旧的「在底部 → 最新」
+  //                        在有几百上千条未读时会直接跨过全部未读，不能再这么判。
+  function lastLanding(hasSaved, savedAtBottom, anchorInWindow) {
+    if (!hasSaved) return "bottom";
+    if (anchorInWindow) return savedAtBottom ? "bottom" : "saved";
+    return "around";
   }
   function hasUnreadNow(gids) {
     return (gids || []).some((gid) => Number((groupById(gid) || {}).unread) > 0);
@@ -7066,6 +7074,11 @@
         if (mid && pillPending.has(mid) && !pillNodes.has(mid)) pillNodes.set(mid, node);
       });
     }
+    // 位置还在恢复/首屏定位中（S.restoring / bootPin）：此时消息的屏幕坐标是中间态
+    // （双栏还没落定、原生锚定正在纠偏），按视口底边扣减会把还没看到的新消息误删出待读
+    // 集合——症状是「回到上次位置」后浮标虽然显示 N 条，点它却直接跳最新。
+    // 等位置定了（restoring/bootPin 结束）之后，滚动时的刷新再按真实位置扣。
+    if (S.restoring || bootPin) { syncPill(); return; }
     // 视口判定只用来把「已经翻到」的消息移出待读集合（点胶囊跳转的目标要跟着走），
     // 不再决定显示的数字：数字来自本地未读总数，跟侧栏角标永远一致。
     const fold = sc.getBoundingClientRect().bottom;
@@ -8603,14 +8616,10 @@
           if (anchor) { lineAnchorMid = anchor; landing = "line"; } else landing = "bottom";
         } else landing = "bottom";
       } else {
-        const plan = lastLanding(!!saved, !!(saved && saved.atBottom));
-        if (plan === "saved" && saved) {
-          if (d.items.some((m) => String(m.mid) === String(saved.mid)
-              || (saved.seenAboveMid && String(m.mid) === String(saved.seenAboveMid))
-              || (saved.seenMid && String(m.mid) === String(saved.seenMid)))) landing = "saved";
-          else if (!saved.atBottom) landing = "around";
-          else landing = "bottom";
-        } else landing = "bottom";
+        const inWin = (mid) => !!mid && d.items.some((m) => String(m.mid) === String(mid));
+        const anchorInWin = !!saved
+          && (inWin(saved.mid) || inWin(saved.seenAboveMid) || inWin(saved.seenMid));
+        landing = lastLanding(!!saved, !!(saved && saved.atBottom), anchorInWin);
       }
       if (typeof lineGuard !== "undefined") lineGuard = landing === "line";
 
@@ -8848,14 +8857,10 @@
           if (anchor) { lineAnchorMid = anchor; landing = "line"; } else landing = "bottom";
         } else landing = "bottom";
       } else {
-        const plan = lastLanding(!!saved, !!(saved && saved.atBottom));
-        if (plan === "saved" && saved) {
-          if (d.items.some((m) => String(m.mid) === String(saved.mid)
-              || (saved.seenAboveMid && String(m.mid) === String(saved.seenAboveMid))
-              || (saved.seenMid && String(m.mid) === String(saved.seenMid)))) landing = "saved";
-          else if (!saved.atBottom) landing = "around";
-          else landing = "bottom";
-        } else landing = "bottom";
+        const inWin = (mid) => !!mid && d.items.some((m) => String(m.mid) === String(mid));
+        const anchorInWin = !!saved
+          && (inWin(saved.mid) || inWin(saved.seenAboveMid) || inWin(saved.seenMid));
+        landing = lastLanding(!!saved, !!(saved && saved.atBottom), anchorInWin);
       }
       if (typeof lineGuard !== "undefined") lineGuard = landing === "line";
 

@@ -132,6 +132,7 @@ function yAsc(label, ms, mids) {
                  "foldLateSummary", "summaryGluedToFirst", "summarySameTs", "tailAppendPerf", "emptySwitch",
                  "lateBareGreet", "ctxExitToLatest",
                  "resumeMergePos", "resumeMergeSetChanged", "resumeMergeUnread",
+                 "resumeMergeBottomDrift", "resumeMergeBottomNear", "resumeGroupBottomDrift",
                  "ctxBottomUnread", "nearBottomReadTail",
                  "seenMark", "seenMarkAllRead",
                  "seenMarkFold", "seenMarkFoldToggle", "seenMarkAnchor", "seenMarkCont",
@@ -398,6 +399,54 @@ function yAsc(label, ms, mids) {
       assert.strictEqual(d.atBottom, true, `换过合并范围后没有贴底（gap=${d.gap}）`);
       assert.notStrictEqual(d.firstVisibleMid, d.anchorMid,
         "gids 不一致的旧位置档案被错误套用了");
+    });
+    check("resumeMergeBottomDrift: 在底部离开、锚点被新消息挤出首屏 → 回到上次那个屏幕", () => {
+      const d = R.resumeMergeBottomDrift; assert(d, "用例未跑");
+      assert.strictEqual(d.posMode, "last", `阅读位置不是回到上次位置（${d.posMode}）`);
+      assert(d.early, "没有早样本");
+      assert.strictEqual(d.early.mode, "context", `没有载入历史窗口（mode=${d.early.mode}）`);
+      assert(d.early.aroundCalls >= 1, `没走 /api/around 载入锚点附近（calls=${d.early.aroundCalls}）`);
+      assert.strictEqual(d.early.atBottom, false, "刚载入历史窗口就贴底了");
+      assert.strictEqual(d.early.atBottomBanner, false, "恢复上次位置不该弹顶部上下文条");
+      assert.strictEqual(d.atBottom, false,
+        `后台续载到最新后又被拽回底部（gap=${d.gap}）`);
+      assert.strictEqual(d.settled, true, "取样时页面还没真正稳定（settleStable 超时）");
+      assert.strictEqual(d.firstVisibleMid, d.anchorMid,
+        `视口首条不是上次离开时的锚点（first=${d.firstVisibleMid}, anchor=${d.anchorMid}）`);
+      assert(d.anchorTop != null && Math.abs(d.anchorTop + 20) <= 6,
+        `锚点没有停回上次离开时的位置（top=${d.anchorTop}，期望≈-20）`);
+      assert(d.msgCount >= 120, `后台没有续载到最新（msgCount=${d.msgCount}）`);
+      assert(d.pill && d.pill.pending === 80,
+        `新消息没有全部进「N 条新消息」浮标（pill=${JSON.stringify(d.pill)}）`);
+      const bad = (d.readCalls || []).filter((c) => c.ts >= d.newFirstTs);
+      assert.strictEqual(bad.length, 0,
+        `回到上次位置时把新消息自动标已读了（calls=${JSON.stringify(d.readCalls)}）`);
+    });
+    check("resumeGroupBottomDrift: 单群同样回到上次那个屏幕（不贴底、不标已读）", () => {
+      const d = R.resumeGroupBottomDrift; assert(d, "用例未跑");
+      assert.strictEqual(d.posMode, "last", `阅读位置不是回到上次位置（${d.posMode}）`);
+      assert.strictEqual(d.merge, false, "用例没有跑在单群视图里");
+      assert.strictEqual(d.early.mode, "context", `单群没有载入历史窗口（mode=${d.early.mode}）`);
+      assert(d.early.aroundCalls >= 1, `单群没走 /api/around（calls=${d.early.aroundCalls}）`);
+      assert.strictEqual(d.settled, true, "取样时页面还没真正稳定（settleStable 超时）");
+      assert.strictEqual(d.atBottom, false, `单群后台续载到最新后又被拽回底部（gap=${d.gap}）`);
+      assert.strictEqual(d.firstVisibleMid, d.anchorMid,
+        `单群视口首条不是上次离开时的锚点（first=${d.firstVisibleMid}, anchor=${d.anchorMid}）`);
+      assert(d.anchorTop != null && Math.abs(d.anchorTop + 20) <= 6,
+        `单群锚点没有停回上次位置（top=${d.anchorTop}，期望≈-20）`);
+      assert.strictEqual(d.msgCount, 120, `单群没有续载到最新（msgCount=${d.msgCount}）`);
+      assert(d.pill && d.pill.pending === 80,
+        `单群新消息没有全部进浮标（pill=${JSON.stringify(d.pill)}）`);
+      const bad = (d.readCalls || []).filter((c) => c.ts >= d.newFirstTs);
+      assert.strictEqual(bad.length, 0,
+        `单群回到上次位置时把新消息自动标已读了（calls=${JSON.stringify(d.readCalls)}）`);
+    });
+    check("resumeMergeBottomNear: 在底部离开、锚点还在首屏 80 条里 → 照旧贴底最新", () => {
+      const d = R.resumeMergeBottomNear; assert(d, "用例未跑");
+      assert.strictEqual(d.posMode, "last", `阅读位置不是回到上次位置（${d.posMode}）`);
+      assert.strictEqual(d.atBottom, true, `锚点还在首屏时没有贴底（gap=${d.gap}）`);
+      assert.strictEqual(d.aroundCalls, 0, `不该绕 /api/around（calls=${d.aroundCalls}）`);
+      assert.strictEqual(d.msgCount, 80, `不该多载旧消息（msgCount=${d.msgCount}）`);
     });
     const assertUnreadLanding = (label, d) => {
       assert(d, `${label}：用例未跑`);

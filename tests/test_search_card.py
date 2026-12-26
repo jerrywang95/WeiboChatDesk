@@ -27,6 +27,31 @@ SEARCH_OBJ = {
 }
 
 
+# 微博智搜分享（object_type=ai_summary）：title/description 为空，搜索词在 display_name / title_main，
+# 摘要（AI 回答）在 summary，链接只有 sinaweibo://searchall 的 applink。
+AI_SUMMARY_OBJ = {
+    "url_ori": "http://t.cn/AXQ3ELUd",
+    "info": {
+        "url_long": "http://weibo.com/p/232964914b32638f06306b1e787eda93c21d0d",
+        "title": "", "description": "",
+    },
+    "object": {
+        "object_type": "ai_summary",
+        "object": {
+            "object_type": "ai_summary",
+            "display_name": "芯片法案",
+            "title_main": "芯片法案",
+            "title_sub": "来自微博智搜深度思考版（DS-R1模型）",
+            "summary": "美国众议院以331票全票通过《2026年出口管制现代化法案》，参议院此前已一致同意。",
+            "target_url": "https://m.s.weibo.com/applink/go2?noclose=1&url=sinaweibo%3A%2F%2Fsearchall%3Fcontainerid%3D230958%26type%3D200%26q%3D%25E8%258A%25AF%25E7%2589%2587%25E6%25B3%2595%25E6%25A1%2588%26t%3D761",
+            "url": "https://m.s.weibo.com/applink/go2?noclose=1&url=sinaweibo%3A%2F%2Fsearchall%3Fcontainerid%3D230958%26type%3D200%26q%3D%25E8%258A%25AF%25E7%2589%2587%25E6%25B3%2595%25E6%25A1%2588%26t%3D761",
+            "bottom_scheme": "sinaweibo://wbox?id=jrb67tdmvx&page=pages/search/index&cot=1",
+            "short_url": "http://t.cn/AXQ3ReVZ",
+        },
+    },
+}
+
+
 class SearchCardTest(unittest.TestCase):
     def test_search_object_exposes_query_and_clean_url(self):
         cards = store._cards_from_url_objects(json.dumps([SEARCH_OBJ], ensure_ascii=False))
@@ -38,6 +63,29 @@ class SearchCardTest(unittest.TestCase):
         self.assertEqual(c["desc"], "1000+条最新讨论")
         self.assertTrue(c["url"].startswith("https://s.weibo.com/weibo?q="))
         self.assertNotIn("/p/230958", c["url"])
+
+    # 微博智搜（object_type=ai_summary）的分享：display_name / title_main 才是搜索词，
+    # info.title / description 都是空的，链接只有 sinaweibo://searchall 的 applink。
+    # 旧实现不认它 → 掉进通用网页分支：卡片上只有摘要正文，没有搜索词。
+    def test_ai_summary_share_becomes_search_card_with_query(self):
+        cards = store._cards_from_url_objects(json.dumps([AI_SUMMARY_OBJ], ensure_ascii=False))
+        self.assertEqual(len(cards), 1)
+        c = cards[0]
+        self.assertEqual(c["kind"], "search")
+        self.assertEqual(c["title"], "芯片法案")
+        self.assertEqual(c["query"], "芯片法案")
+        self.assertIn("美国众议院以331票全票通过", c["desc"])
+        self.assertEqual(
+            c["url"], "https://s.weibo.com/aisearch?q=%E8%8A%AF%E7%89%87%E6%B3%95%E6%A1%88")
+        self.assertNotIn("/p/232964", c["url"])
+
+    def test_ai_summary_query_can_be_decoded_from_applink_url(self):
+        obj = json.loads(json.dumps(AI_SUMMARY_OBJ))
+        obj["object"]["object"].pop("display_name")
+        obj["object"]["object"].pop("title_main")
+        cards = store._cards_from_url_objects(json.dumps([obj], ensure_ascii=False))
+        self.assertEqual(cards[0]["kind"], "search")
+        self.assertEqual(cards[0]["title"], "芯片法案")
 
     def test_search_query_can_be_decoded_from_target_url(self):
         obj = json.loads(json.dumps(SEARCH_OBJ))

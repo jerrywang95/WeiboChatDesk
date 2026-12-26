@@ -84,6 +84,14 @@ fn open_remote(
     Err("redirect limit".into())
 }
 pub(super) fn fetch(a: &account::Account, source: &str, limit: u64) -> Result<(Vec<u8>, String)> {
+    let (bytes, mime, _) = fetch_meta(a, source, limit)?;
+    Ok((bytes, mime))
+}
+/// 同 `fetch`，额外带回服务端 Content-Disposition 里的文件名（可能为空）。
+pub(super) fn fetch_named(a: &account::Account, source: &str, limit: u64) -> Result<(Vec<u8>, String, String)> {
+    fetch_meta(a, source, limit)
+}
+fn fetch_meta(a: &account::Account, source: &str, limit: u64) -> Result<(Vec<u8>, String, String)> {
     let res = open_remote(a, source, "")?;
     let mime = res
         .headers()
@@ -94,6 +102,12 @@ pub(super) fn fetch(a: &account::Account, source: &str, limit: u64) -> Result<(V
         .next()
         .unwrap_or_default()
         .to_string();
+    let cd = res
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let name = sanitize_name(&filename_from_disposition(cd));
     if res.content_length().is_some_and(|n| n > limit) {
         return Err("too large".into());
     }
@@ -102,7 +116,7 @@ pub(super) fn fetch(a: &account::Account, source: &str, limit: u64) -> Result<(V
     if bytes.len() as u64 > limit || bytes.is_empty() {
         return Err("invalid payload".into());
     }
-    Ok((bytes, mime))
+    Ok((bytes, mime, name))
 }
 const INLINE_FILE_EXTS: &[&str] = &[
     "pdf", "html", "htm", "xhtml", "txt", "md", "markdown", "log", "json", "jsonl", "xml",
@@ -113,6 +127,14 @@ const BLOCKED_OPEN_EXTS: &[&str] = &[
     "exe", "bat", "cmd", "com", "scr", "pif", "msi", "msp", "ps1", "psm1", "vbs", "vbe", "js",
     "jse", "wsf", "wsh", "hta", "lnk", "reg", "cpl", "jar", "inf", "scf", "url",
 ];
+
+/// 文件消息的占位文本（与网页版 weibo_im/db.py 的 _GENERIC_FILE_TEXT 保持一致）。
+const GENERIC_FILE_TEXT: &[&str] = &[
+    "", "文件消息", "分享文件", "文件", "群文件", "下载文件", "未命名文件", "[文件]", "File message",
+];
+pub(super) fn is_generic_file_text(text: &str) -> bool {
+    GENERIC_FILE_TEXT.contains(&text.trim())
+}
 
 pub(super) fn file_ext(name: &str) -> String {
     name.trim()
@@ -1114,22 +1136,31 @@ impl account::Account {
             "UPDATE media_files SET attempts=attempts+1,status='failed' WHERE fid=?",
             [&fid],
         )?;
-        let (bytes, mime) = fetch(self, &url, 100 * 1024 * 1024)?;
+        let (bytes, mime, server_name) = fetch_named(self, &url, 100 * 1024 * 1024)?;
         if mime.starts_with("text/html") || mime.starts_with("application/json") {
             return Err("not media".into());
         }
+        // 文件消息：真实文件名优先取服务端 Content-Disposition，其次消息文本（网页版同款兜底）。
+        let display = if kind == 1 {
+            String::new()
+        } else if !file_ext(&server_name).is_empty() {
+            server_name
+        } else if !file_ext(&title).is_empty() {
+            sanitize_name(&title)
+        } else {
+            String::new()
+        };
         let ext = if kind == 1 {
             image::guess_format(&bytes)?
                 .extensions_str()
                 .first()
                 .copied()
                 .unwrap_or("jpg")
+                .to_string()
+        } else if !display.is_empty() && !file_ext(&display).is_empty() {
+            file_ext(&display)
         } else {
-            title
-                .rsplit_once('.')
-                .map(|v| v.1)
-                .filter(|v| v.len() <= 10 && v.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .unwrap_or("bin")
+            "bin".to_string()
         };
         let root = self.root.join("media").join(gid.to_string());
         fs::create_dir_all(&root)?;
@@ -1143,10 +1174,18 @@ impl account::Account {
         save(&path, &bytes)?;
         let tx = conn.transaction()?;
         tx.execute("UPDATE media_files SET local_path=?,status='done',downloaded_at=?,file_size=? WHERE fid=?",params![relative,now(),bytes.len() as i64,fid])?;
-        tx.execute(
-            "UPDATE messages SET media_local_path=? WHERE fid=? AND gid=?",
-            params![relative, fid, gid],
-        )?;
+        if kind == 5 && !display.is_empty() && is_generic_file_text(&title) {
+            // 消息文本还是「分享文件」这类占位符：下载拿到真实文件名后顺手改回，免得不显示扩展名。
+            tx.execute(
+                "UPDATE messages SET media_local_path=?, text=? WHERE fid=? AND gid=?",
+                params![relative, &display, fid, gid],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE messages SET media_local_path=? WHERE fid=? AND gid=?",
+                params![relative, fid, gid],
+            )?;
+        }
         tx.commit()?;
         Ok(true)
     }

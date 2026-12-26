@@ -6,7 +6,7 @@
 
 | 我想了解 | 阅读 |
 | --- | --- |
-| 两个版本怎么选，怎样从旧版升级 | [0.6.0 下载、升级与已知问题](0.6.0.md) |
+| 两个版本怎么选，怎样从旧版升级 | [0.6.1 下载、升级与已知问题](0.6.1.md) |
 | Windows 安装、扫码、多账号和迁移 | [桌面版指南](https://github.com/jerrywang95/WeiboChatDesk/blob/main/desktop/README.md) |
 | Windows 或 macOS 上配置和运行网页版 | [网页版指南](WEB.md) · [常见问题](WEB.md#常见问题) |
 | 聊天、搜索、收藏、通知和分享 | [功能指南](FEATURES.md) |

@@ -64,7 +64,10 @@
         var arr = typeof FIX.newer === "function" ? FIX.newer(after, lim, gid) : (FIX.newer || []);
         return delay(jsonResp({ items: arr }));
       }
-      if (u.indexOf("/api/around") === 0) return delay(jsonResp({ items: FIX.around || [] }));
+      if (u.indexOf("/api/around") === 0) {
+        FIX.aroundCalls = (FIX.aroundCalls || 0) + 1;
+        return delay(jsonResp({ items: FIX.around || [] }));
+      }
       if (u.indexOf("/api/read") === 0) {
         var rb = {};
         try { rb = JSON.parse((opts && opts.body) || "{}"); } catch (e) {}
@@ -209,6 +212,41 @@
       }));
     } else if (SC === "resumeMergeUnread") {
       localStorage.setItem("wcd.posmode", "unread");
+    }
+  } catch (e) {}
+
+  // 「离开时停在底部」的正下方那条锚点漂移回归（A 方案）：
+  //   旧档案 atBottom=true 也存了当时的视口顶锚点；如果这锚点还在最新 80 条里 →
+  //   照旧贴底（resumeMergeBottomNear）；被大量新消息挤出首屏 →
+  //   载入锚点附近、停回上次那个屏幕（resumeMergeBottomDrift）。
+  var BOTTOM_DRIFT = null;
+  try {
+    if (SC === "resumeMergeBottomDrift" || SC === "resumeMergeBottomNear" || SC === "resumeGroupBottomDrift") {
+      var bold = [], bnew = [];
+      var single = SC === "resumeGroupBottomDrift";
+      for (var bo = 1; bo <= 40; bo++) bold.push(msg(single ? G1 : (bo % 2 ? G1 : G2), bo, "旧 " + bo));
+      for (var bn = 100; bn < 180; bn++) bnew.push(msg(single ? G1 : (bn % 2 ? G1 : G2), bn, "新 " + bn));
+      BOTTOM_DRIFT = { old: bold, latest: bnew, single: single };
+      var near = SC === "resumeMergeBottomNear";
+      localStorage.setItem("wcd.posmode", "last");
+      if (single) {
+        // 单群视图：gid 直接写进 wcd.gid（合并视图写 "merge"），位置档案按群号存
+        localStorage.setItem("wcd.gid", String(G1));
+        localStorage.setItem("wcd.posmap", JSON.stringify({
+          "111": {
+            mid: bold[10].mid, top: -20, scrollTop: 99999, atBottom: true, ts: Date.now(),
+            seenMid: "", seenAboveMid: "", historyAbove: false
+          }
+        }));
+      } else {
+        localStorage.setItem("wcd.posmap", JSON.stringify({
+          "merge:111,222": {
+            mid: near ? bnew[10].mid : bold[10].mid, top: -20, scrollTop: 99999,
+            atBottom: true, gids: [111, 222], ts: Date.now(),
+            seenMid: "", seenAboveMid: "", historyAbove: false
+          }
+        }));
+      }
     }
   } catch (e) {}
 
@@ -884,6 +922,129 @@
       anchorMid: RESUME_POS[19].mid,
       atBottom: atBottom(),
       gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
+    };
+  });
+
+  // 17b. 「回到上次离开的位置」：离开时停在底部（atBottom=true），但锚点已经被
+  //      大量新消息挤出首屏 80 条。旧规则直接贴最新（跨过中间全部未读）；
+  //      现在必须走 /api/around 载回锚点附近、停回上次那个屏幕、不自动标已读，
+  //      新消息只进「N 条新消息」浮标，后台续载到最新后视口不动。
+  def("resumeMergeBottomDrift", async function () {
+    var B = BOTTOM_DRIFT || { old: [], latest: [] };
+    FIX.items = B.latest;
+    FIX.around = B.old;
+    FIX.newer = function (afterTs, limit) {
+      if (limit === 1) return [];
+      if (afterTs < B.latest[0].ts) return B.latest;   // 后台续载到最新
+      return [];
+    };
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 50 * 1000, 222: BASE + 50 * 1000 };   // 旧 40 条都已读
+    FIX.bootstrap.groups[0].unread = 40;
+    FIX.bootstrap.groups[1].unread = 40;
+    for (var i = 0; i < 100; i++) {
+      if (window.__wcd && listNode() && listNode().children.length && st().mode === "context") break;
+      await wait(50);
+    }
+    var anchor = B.old[10];
+    var an = byMid(anchor.mid);
+    var fv0 = firstVisible();
+    var early = {
+      mode: st().mode,
+      ctxRestore: !!st().ctxRestore,
+      atBottom: atBottom(),
+      aroundCalls: FIX.aroundCalls || 0,
+      msgCount: document.querySelectorAll("#msg-list .msg").length,
+      anchorTop: an ? anchorOff(an) : null,
+      firstVisibleMid: fv0 && fv0.n.dataset.mid,
+      readCalls: (FIX.readCalls || []).length,
+      atBottomBanner: !document.getElementById("context-banner").classList.contains("hidden"),
+    };
+    var settled = await settleStable();
+    var an2 = byMid(anchor.mid);
+    var fv = firstVisible();
+    return {
+      posMode: st().posMode,
+      anchorMid: anchor.mid,
+      newFirstTs: B.latest[0].ts,
+      early: early,
+      settled: settled,
+      mode: st().mode,
+      atBottom: atBottom(),
+      gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
+      anchorTop: an2 ? anchorOff(an2) : null,
+      firstVisibleMid: fv && fv.n.dataset.mid,
+      msgCount: document.querySelectorAll("#msg-list .msg").length,
+      pill: window.__wcd.pillDbg(),
+      readCalls: (FIX.readCalls || []).slice(),
+      scH: scNode().clientHeight,
+    };
+  });
+
+  // 17b2. 单群视图的同一场景（单群 / 合并都要走通）：离开时在底部、锚点被挤出首屏 →
+  //       用 /api/around?gid=… 载回锚点附近，停回原屏幕，不自动标已读。
+  def("resumeGroupBottomDrift", async function () {
+    var B = BOTTOM_DRIFT || { old: [], latest: [] };
+    FIX.items = B.latest;
+    FIX.around = B.old;
+    FIX.newer = function (afterTs, limit) {
+      if (limit === 1) return [];
+      if (afterTs < B.latest[0].ts) return B.latest;
+      return [];
+    };
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 50 * 1000 };
+    FIX.bootstrap.groups[0].unread = 80;
+    FIX.bootstrap.groups[1].unread = 0;
+    for (var i = 0; i < 100; i++) {
+      if (window.__wcd && listNode() && listNode().children.length && st().mode === "context") break;
+      await wait(50);
+    }
+    var anchor = B.old[10];
+    var early = {
+      mode: st().mode, ctxRestore: !!st().ctxRestore, merge: !!st().merge,
+      aroundCalls: FIX.aroundCalls || 0,
+    };
+    var settled = await settleStable();
+    var an = byMid(anchor.mid);
+    var fv = firstVisible();
+    return {
+      posMode: st().posMode,
+      anchorMid: anchor.mid,
+      newFirstTs: B.latest[0].ts,
+      early: early,
+      settled: settled,
+      merge: !!st().merge,
+      mode: st().mode,
+      atBottom: atBottom(),
+      gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
+      anchorTop: an ? anchorOff(an) : null,
+      firstVisibleMid: fv && fv.n.dataset.mid,
+      msgCount: document.querySelectorAll("#msg-list .msg").length,
+      pill: window.__wcd.pillDbg(),
+      readCalls: (FIX.readCalls || []).slice(),
+    };
+  });
+
+  // 17c. 同样的 atBottom=true 档案，但锚点还在最新 80 条里（只多了几条新消息）→
+  //      保持原来的行为：直接贴底看最新，不绕 /api/around。
+  def("resumeMergeBottomNear", async function () {
+    var B = BOTTOM_DRIFT || { old: [], latest: [] };
+    FIX.items = B.latest;
+    FIX.around = B.old;
+    FIX.bootstrap = groupsFix();
+    FIX.bootstrap.read = { 111: BASE + 50 * 1000, 222: BASE + 50 * 1000 };
+    FIX.bootstrap.groups[0].unread = 40;
+    FIX.bootstrap.groups[1].unread = 40;
+    await booted();
+    await wait(600);
+    return {
+      posMode: st().posMode,
+      mode: st().mode,
+      atBottom: atBottom(),
+      gap: Math.round(scNode().scrollHeight - scNode().scrollTop - scNode().clientHeight),
+      aroundCalls: FIX.aroundCalls || 0,
+      msgCount: document.querySelectorAll("#msg-list .msg").length,
     };
   });
 

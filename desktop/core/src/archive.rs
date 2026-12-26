@@ -29,6 +29,12 @@ fn number(v: &Value) -> Result<i64> {
         _ => v.as_i64().ok_or(rusqlite::Error::InvalidQuery),
     }
 }
+/// 形如 `xxx.pdf` 的带扩展名文本（1~8 位字母数字）。
+fn has_ext(s: &str) -> bool {
+    s.trim().rsplit_once('.').is_some_and(|(_, e)| {
+        (1..=8).contains(&e.len()) && e.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
 // Keep the pre-existing JSON spacing: SQLite partial indexes match serialized fragments.
 fn dump(v: &Value) -> String {
     match v {
@@ -200,11 +206,24 @@ impl Archive {
             "INSERT OR IGNORE INTO messages ({FIELDS}) VALUES ({})",
             crate::history::marks(values.len())
         );
-        Ok(self
+        let changed = self
             .0
             .prepare_cached(&sql)?
-            .execute(params_from_iter(values))?
-            != 0)
+            .execute(params_from_iter(values))?;
+        if changed == 0 {
+            // 直播推送的文件/媒体消息只有占位文本（「分享文件」等），真实文件名要等历史回填。
+            // INSERT OR IGNORE 会让占位文本永久留下，UI 只能显示「未命名文件」。
+            // 这里允许用带扩展名的历史文本升级占位行。
+            let new_text = text(&msg["text"]);
+            if has_ext(&new_text) {
+                self.0.execute(
+                    "UPDATE messages SET text=?1 WHERE mid=?2 AND (text IS NULL OR text='' \
+                     OR text IN ('分享文件','分享图片','分享视频','分享语音','File message'))",
+                    rusqlite::params![new_text, text(&msg["mid"])],
+                )?;
+            }
+        }
+        Ok(changed != 0)
     }
 }
 
@@ -229,5 +248,31 @@ mod tests {
         assert!(!db.save(&msg, 3).unwrap());
         db.0.execute_batch("PRAGMA query_only=ON").unwrap();
         assert!(db.save(&msg, 4).is_err());
+    }
+
+    #[test]
+    fn placeholder_file_text_is_upgraded_from_history() {
+        let db = Archive(Connection::open_in_memory().unwrap());
+        db.0.execute_batch(&format!("CREATE TABLE messages({FIELDS}, UNIQUE(mid))"))
+            .unwrap();
+        let live = parse(
+            &json!({"id":7,"media_type":5,"content":"分享文件","time":1700000000}),
+            12,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(db.save(&live, 1).unwrap());
+        let hist = parse(
+            &json!({"id":7,"media_type":5,"content":"报告.pdf","time":1700000000}),
+            12,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!db.save(&hist, 2).unwrap());
+        let text: String = db
+            .0
+            .query_row("SELECT text FROM messages WHERE mid='7'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(text, "报告.pdf");
     }
 }
