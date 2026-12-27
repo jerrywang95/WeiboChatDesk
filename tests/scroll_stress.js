@@ -374,7 +374,7 @@ async function scenario(n, merge, memoryOnly, restoreMemory, mixed) {
       check(!find(0).querySelector(".m-title-badge") && find(1).querySelector(".m-title-badge") &&
         find(2).querySelectorAll(".m-title-badge").length===1 && !find(3).querySelector(".m-title-badge"),"historical badge rendering");
       const wb=find(0).querySelector(".m-card");
-      check(wb.tagName==="DIV" && wb.querySelector(".c-desc a")?.href===short && wb.querySelector(".c-rt-desc a")?.href==="https://example.org/post?a=1&b=2","bare links failed");
+      check(wb.tagName==="DIV" && wb.querySelector(".c-desc .c-inline-photo") && !wb.querySelector(".c-desc a") && wb.querySelector(".c-rt-desc a")?.href==="https://example.org/post?a=1&b=2","inline photo or original post link missing: "+wb.outerHTML.slice(0,1500));
       check(wb.querySelectorAll(".c-thumb").length===1 && wb.querySelector(".c-thumb").dataset.large.includes("sinaimg"),"photo missing");
       const dims=[];
       for(const i of [1,2,3]){
