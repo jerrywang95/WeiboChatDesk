@@ -38,7 +38,7 @@ INCLUDE_FILES = {
     "README.md", "LICENSE", ".gitignore", ".gitattributes",
 }
 REQUIRED = {
-    "backend/tlschain.py",
+    "backend/tlschain.py", "backend/file_settings.py",
     "start.command", "setup.command", "demo.command", "scripts/launch_macos.sh",
     "start.bat", "setup.bat", "demo.bat", "demo-config.json",
     "start-background.vbs", "stop.bat",

@@ -459,6 +459,29 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn file_settings_defer_and_resume() {
+        let home = tempfile::tempdir().unwrap();
+        let d = session(home.path(), 77);
+        let a = d.account.as_ref().unwrap();
+        let row = json!({"id":"69","gid":101,"time":1700011113,"media_type":5,"fids":["doc"],"content":"附件.pdf"});
+        let incoming = a.ingest(101, &[row]).unwrap();
+        #[cfg(windows)]
+        assert_eq!(incoming[0]["file"]["file_mid"],"69");
+        let cfg = json!({"auto":false,"limit":5,"click":"save"});
+        d.api("files/settings", Params::new(), cfg.clone()).unwrap();
+        let conn = Connection::open(&d.db).unwrap();
+        assert_eq!(media::file_settings(&conn),cfg);
+        conn.execute("UPDATE media_files SET orig_url='invalid-url' WHERE fid='doc'",[]).unwrap();
+        assert!(a.download_one().unwrap());
+        let status = || conn.query_row("SELECT status,attempts FROM media_files WHERE fid='doc'",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).unwrap();
+        assert_eq!(status(),("deferred".into(),0));
+        assert!(!a.download_one().unwrap());
+        assert!(d.api("files/settings",Params::new(),json!({"auto":true,"limit":0,"click":"open"})).is_err());
+        assert_eq!(media::file_settings(&conn),cfg);
+        d.api("files/settings",Params::new(),json!({"auto":true,"limit":5,"click":"open"})).unwrap();
+        assert_eq!(status(),("pending".into(),0));
+    }
+    #[test]
     fn recall_and_attachment() {
         let home = tempfile::tempdir().unwrap();
         let d = session(home.path(), 77);

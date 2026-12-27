@@ -49,6 +49,11 @@
   window.fetch = function (url, opts) {
     var u = String(url);
     if (u.indexOf("/api/") === 0) {
+      if (u === "/api/files/settings") return Promise.resolve(jsonResp(JSON.parse(opts.body)));
+      if (u === "/api/files/open") {
+        FIX.opens.push(JSON.parse(opts.body).file_mid);
+        return Promise.resolve(jsonResp({ok:true}));
+      }
       if (u.indexOf("/api/bootstrap") === 0) {
         return Promise.resolve(jsonResp(FIX.bootstrap || {
           groups: [], read: {}, owners: {}, ai: null,
@@ -74,6 +79,9 @@
         FIX.readCalls = FIX.readCalls || [];
         FIX.readCalls.push({ gid: Number(rb.gid) || 0, ts: Number(rb.ts) || 0 });
         return Promise.resolve(jsonResp({ gid: Number(rb.gid) || 0, ts: Number(rb.ts) || 0 }));
+      }
+      if (u.indexOf("/api/rtvideo?") === 0) {
+        return Promise.resolve(jsonResp(FIX.rtvideo ? FIX.rtvideo(decodeURIComponent(u)) : {ok:false}));
       }
       if (u.indexOf("/api/linkpreview") === 0) {
         FIX.linkpreviewCalls = (FIX.linkpreviewCalls || 0) + 1;
@@ -179,6 +187,16 @@
     if (SC === "blacklistTiers") {
       localStorage.setItem("wcd.blacklist", JSON.stringify({ "111": { mode: "compact", ids: [{ id: 77, name: "黑名单人" }] } }));
     }
+    if (SC === "blacklistRecall") {
+      localStorage.setItem("wcd.blacklist", JSON.stringify({ "111": { mode: "hide", ids: [{ id: 77, name: "黑名单人" }] } }));
+    }
+    if (SC === "presentationContent") {
+      // 「按内容减弱」：预置自定义列表（v6）
+      localStorage.setItem("wcd.present", JSON.stringify({
+        v: 6,
+        custom: { festival: ["🎉 中秋快乐，月圆人团圆！"], keyword: ["关键字", "早安"] },
+      }));
+    }
     if (["foldLateSummary", "foldAffectsOld", "summaryGluedToFirst", "summarySameTs"].indexOf(SC) >= 0) {
       localStorage.setItem("wcd.present", JSON.stringify({
         v: 3, reduce: { greet: "raw", night: "raw", "rp:thanks": "raw" },
@@ -253,6 +271,35 @@
   // ── 用例准备 ─────────────────────────────────────────────
   var SCEN = {};
   function def(name, fn) { SCEN[name] = fn; }
+  def("attachmentSettings", async function () {
+    FIX.bootstrap.file_settings = {auto:true,limit:100,click:"save"};
+    FIX.opens = [];
+    var saves = 0;
+    window.showSaveFilePicker = async function(){ saves++; throw new DOMException("cancel","AbortError"); };
+    var files = ["local.txt","remote.pdf"].map(function(name,i) {
+      return msg(G1,i+1,name,{kind:"file",file:{name:name,local:!i,url:"/mock/"+name,file_mid:String(51+i)}});
+    });
+    FIX.items = files;
+    await booted();
+    var get = function(id){return document.getElementById("st-files-"+id);};
+    var clickFile = function(i){ byMid(files[i].mid).querySelector(".m-file").click(); };
+    document.getElementById("btn-open-settings").click();
+    document.querySelector('[data-st-tab="reading"]').click();
+    var visible = get("limit").getBoundingClientRect().width>0;
+    get("limit").value="8";
+    get("limit").dispatchEvent(new Event("change",{bubbles:true}));
+    await wait(40);
+    get("auto").click();
+    await wait(40);
+    var disabled = get("limit").disabled;
+    clickFile(0);clickFile(1);
+    get("click").value="open";
+    get("click").dispatchEvent(new Event("change",{bubbles:true}));
+    await wait(40);
+    clickFile(1);
+    await wait(50);
+    return {visible:visible,disabled:disabled,settings:st().fileSettings,opens:FIX.opens,saves:saves};
+  });
 
   function groupsFix() {
     // total 必须给数值：单群视图会读 g.total.toLocaleString()（缺了就是 TypeError）
@@ -1516,11 +1563,21 @@
     var card = document.querySelector(".m-card.searchcard");
     var out = { exists: !!card, linkpreviewCalls: FIX.linkpreviewCalls || 0 };
     if (card) {
+      var tagBox = card.querySelector(".c-badge").getBoundingClientRect();
+      var term = card.querySelector(".c-search-q");
+      var termBox = term.getBoundingClientRect();
+      out.sameRow = termBox.left > tagBox.right && termBox.top < tagBox.bottom &&
+        termBox.bottom > tagBox.top && termBox.height < 1.5*parseFloat(getComputedStyle(term).lineHeight);
+      out.below = card.querySelector(".c-desc").getBoundingClientRect().top >= termBox.bottom;
       out.badge = (card.querySelector(".c-badge") || {}).textContent || "";
       out.title = (card.querySelector(".c-title") || {}).textContent || "";
       out.desc = (card.querySelector(".c-desc") || {}).textContent || "";
       out.href = card.getAttribute("href") || "";
       out.host = (card.querySelector(".c-url") || {}).textContent || "";
+      card.style.maxWidth = "230px";
+      term.textContent = "LongSearchTerm".repeat(12);
+      out.wraps = term.clientHeight > 2*termBox.height && term.scrollHeight <= term.clientHeight+1 &&
+        card.scrollWidth <= card.clientWidth+1;
     }
     return out;
   });
@@ -1802,6 +1859,259 @@
     return out;
   });
 
+  // 「按内容减弱」：固定节日祝福语（整条相等）/ 关键词过滤（包含）+ 面板输入与五档
+  def("presentationContent", async function () {
+    var FEST = "🎉 中秋快乐，月圆人团圆！";
+    var f1 = msg(G1, 1, FEST);
+    var f2 = msg(G1, 2, FEST, { sender_id: 12, sender_name: "丙" });
+    var kw = msg(G1, 3, "这条消息里有关键字，应该被减弱");
+    var plain = msg(G1, 4, "普通消息，不命中");
+    var kg = msg(G1, 5, "早安");                                          // 关键词「早安」优先于 greet
+    var sys = msg(G1, 6, "群友 加入了群 关键字", { kind: "system", sender_id: 5394206608, sender_name: "粉丝群", system_text: "群友 加入了群 关键字" });
+    var quoteKw = msg(G1, 7, "我的回复 //@甲：含关键字", { quote: { text: "含关键字", author: "甲" }, own_text: "我的回复" });
+    var kw2 = msg(G1, 8, "这里包含新的密语哦");
+    FIX.items = [f1, f2, kw, plain, kg, sys, quoteKw, kw2];
+    await booted();
+    await wait(260);
+    function node(m) { return document.querySelector('.msg[data-mid="' + m.mid + '"], .msg-system[data-mid="' + m.mid + '"]'); }
+    function pcat(m) { var n = node(m); return n ? (n.dataset.pcat || "") : "MISSING"; }
+    function tx(n, sel) { var e = n && n.querySelector(sel); return e ? (e.textContent || "") : ""; }
+    function summaries() {
+      return Array.prototype.map.call(document.querySelectorAll(".compact-summary"), function (n) { return n.textContent || ""; });
+    }
+    var out = {};
+    out.initial = {
+      f1pcat: pcat(f1), f2pcat: pcat(f2),
+      kwPcat: pcat(kw), kwClass: node(kw) ? node(kw).className : "", kwPill: tx(node(kw), ".prc-pillbtn"),
+      plainPcat: pcat(plain), plainText: tx(node(plain), ".m-text"),
+      greetKwPcat: pcat(kg),
+      sysPcat: pcat(sys),
+      quotePcat: pcat(quoteKw),
+      kw2Pcat: pcat(kw2),
+      summaries: summaries(),
+      festCollapsed: !!(node(f1) && node(f1).classList.contains("prc-collapsed")),
+    };
+    document.getElementById("btn-present").click();
+    await wait(140);
+    var taF = document.getElementById("pr-custom-festival");
+    var taK = document.getElementById("pr-custom-keyword");
+    out.ui = {
+      hasFestivalInput: !!taF, hasKeywordInput: !!taK,
+      festivalVal: taF ? taF.value : "",
+      keywordVal: taK ? taK.value : "",
+      festivalCount: (document.getElementById("pr-custom-festival-count") || {}).textContent || "",
+      keywordCount: (document.getElementById("pr-custom-keyword-count") || {}).textContent || "",
+      contentTracks: document.querySelectorAll('.pr-track[data-pr-track^="content:"]').length,
+      contentLabels: Array.prototype.map.call(document.querySelectorAll('.pr-track[data-pr-track^="content:"]'), function (t) {
+        var row = t.closest(".pr-row");
+        return row ? ((row.querySelector(".pr-row-label") || {}).textContent || "") : "";
+      }),
+    };
+    function pick(cat, val) {
+      document.querySelector('.pr-track[data-pr-track="' + cat + '"] [data-pr-val="' + val + '"]').click();
+    }
+    pick("content:festival", "hide"); await wait(220);
+    out.festHide = { f1: !!node(f1), f2: !!node(f2), kw: !!node(kw) };
+    pick("content:festival", "raw"); await wait(220);
+    out.festRaw = { exists: !!node(f1), text: tx(node(f1), ".m-text"), collapsed: !!(node(f1) && node(f1).classList.contains("prc-collapsed")) };
+    pick("content:festival", "compact"); await wait(220);
+    out.festCompact = { cover: !!node(f1) && !!node(f1).querySelector(".prc-cover"), hint: tx(node(f1), ".prc-hint") };
+    pick("content:festival", "fold"); await wait(220);
+    out.festFold = { summaries: summaries() };
+    pick("content:keyword", "hide"); await wait(220);
+    out.kwHide = { kw: !!node(kw), kg: !!node(kg), plain: !!node(plain), kw2: !!node(kw2) };
+    pick("content:keyword", "capsule"); await wait(220);
+    out.kwCapsule = { covered: !!node(kw) && node(kw).classList.contains("prc-capsule"), pill: tx(node(kw), ".prc-pillbtn") };
+    // 面板里改文本：新祝福语 + 新关键词；输入后 debounce 落盘、立即生效
+    taF.focus();
+    taF.value = FEST + "\n春节快乐，万事如意！";
+    taF.dispatchEvent(new Event("input", { bubbles: true }));
+    await wait(520);
+    taK.focus();
+    taK.value = "不命中词, 新的密语";
+    taK.dispatchEvent(new Event("input", { bubbles: true }));
+    await wait(520);
+    var saved = {};
+    try { saved = JSON.parse(localStorage.getItem("wcd.present") || "{}").custom || {}; } catch (e) {}
+    out.afterInput = {
+      saved: saved,
+      kw2Capsule: !!node(kw2) && node(kw2).classList.contains("prc-capsule"),
+      kw2Pcat: pcat(kw2),
+      kwPcat: pcat(kw),
+      kgPcat: pcat(kg),
+      plainPcat: pcat(plain),
+      countAfter: (document.getElementById("pr-custom-keyword-count") || {}).textContent || "",
+    };
+    // 「恢复默认」：档位回默认（节日=折叠），文本列表保留
+    document.getElementById("pr-reset").click();
+    await wait(240);
+    var saved2 = {};
+    try { saved2 = JSON.parse(localStorage.getItem("wcd.present") || "{}").custom || {}; } catch (e) {}
+    out.afterReset = {
+      custom: saved2,
+      festTier: (document.querySelector('.pr-track[data-pr-track="content:festival"]') || {}).dataset ? document.querySelector('.pr-track[data-pr-track="content:festival"]').dataset.t : "",
+      kwTier: (document.querySelector('.pr-track[data-pr-track="content:keyword"]') || {}).dataset ? document.querySelector('.pr-track[data-pr-track="content:keyword"]').dataset.t : "",
+    };
+    // 清空按钮
+    var clr = document.querySelector('.pr-custom-clear[data-pr-custom-clear="keyword"]');
+    if (clr) clr.click();
+    await wait(240);
+    var saved3 = {};
+    try { saved3 = JSON.parse(localStorage.getItem("wcd.present") || "{}").custom || {}; } catch (e) {}
+    out.afterClear = { keyword: saved3.keyword || [], keywordCount: (document.getElementById("pr-custom-keyword-count") || {}).textContent || "" };
+    return out;
+  });
+
+  // 微博头条文章卡片：标题 / 发布时间 / 作者 / 摘要（有则显示）/ 封面；信息全部来自离线字段，不联网补全
+  def("cardArticle", async function () {
+    var cov = "https://wx2.sinaimg.cn/wap720/cov.jpg";
+    var a1 = msg(G1, 1, "http://t.cn/AX8wrB61", {
+      kind: "card", media_type: 13,
+      cards: [{ url: "https://weibo.com/ttarticle/p/show?id=2309405380449886667130",
+        title: "灵气是一种穿透力", desc: "", pic: cov, kind: "article",
+        author: "吴苏媚", author_uid: "1645820930", author_url: "https://weibo.com/u/1645820930",
+        created: "2026-12-26 18:57:59", platform: "weibo" }],
+    });
+    var a2 = msg(G1, 2, "http://t.cn/AX8wrB62", {
+      kind: "card", media_type: 13,
+      cards: [{ url: "https://weibo.com/ttarticle/p/show?id=2309400000000000000001",
+        title: "有摘要的文章", desc: "这是文章摘要正文，会显示在标题下面。", pic: "", kind: "article",
+        author: "作者甲", author_uid: "12345", author_url: "https://weibo.com/u/12345",
+        created: "2025-01-02 03:04:05", platform: "weibo" }],
+    });
+    FIX.items = [a1, a2];
+    FIX.linkpreviewCalls = 0;
+    await booted();
+    await wait(240);
+    function card(m) { var n = document.querySelector('.msg[data-mid="' + m.mid + '"]'); return n ? n.querySelector(".m-card") : null; }
+    function tx(root, sel) { var e = root && root.querySelector(sel); return e ? (e.textContent || "") : ""; }
+    var c1 = card(a1), c2 = card(a2);
+    return {
+      badge1: tx(c1, ".c-badge"), title1: tx(c1, ".c-title"), byline1: tx(c1, ".c-byline"),
+      time1: tx(c1, ".c-time"), desc1: tx(c1, ".c-desc"), hasDescEl1: !!(c1 && c1.querySelector(".c-desc")),
+      pic1: (c1 && c1.querySelector(".c-pic")) ? c1.querySelector(".c-pic").getAttribute("src") : "",
+      href1: c1 ? (c1.getAttribute("data-href") || c1.getAttribute("href") || "") : "",
+      badge2: tx(c2, ".c-badge"), title2: tx(c2, ".c-title"), byline2: tx(c2, ".c-byline"),
+      time2: tx(c2, ".c-time"), desc2: tx(c2, ".c-desc"),
+      previewCalls: FIX.linkpreviewCalls || 0,
+    };
+  });
+
+  // 卡片正文里指向微博图片的 t.cn 链接：解析成功后原地替换成图片（不再补到段落 / 转发链末尾）
+  def("photoLinkReplace", async function () {
+    var desc = "又搜了下，有点逻辑问题—— http://t.cn/AX8AF4sz //@来去之间:“假设上海只有100辆网约车。” 另见 http://example.com/x";
+    var m = msg(G1, 1, "http://weibo.com/1111681197/RxM5hbUXL", {
+      kind: "card", media_type: 14,
+      cards: [{ url: "https://weibo.com/1111681197/RxM5hbUXL", title: "来去之间", desc: desc,
+        kind: "weibo", author: "来去之间", author_uid: "1111681197", author_url: "https://weibo.com/u/1111681197",
+        created: "Sat Dec 26 22:03:44 +0800 2026", truncated: false,
+        rt: { author: "北漂民工的日常", text: "原博正文", url: "https://weibo.com/5140428384/RxJUJ8Fvx" } }],
+    });
+    FIX.items = [m];
+    FIX.linkpreview = function (u) {
+      if (u.indexOf("AX8AF4sz") >= 0) return { ok: true, image: "https://wx2.sinaimg.cn/bmiddle/4242e8adgy1ikemjjyw8yj20l419dnp0.jpg" };
+      return { ok: false };
+    };
+    await booted();
+    await wait(650);
+    var n = document.querySelector('.msg[data-mid="' + m.mid + '"]');
+    var card = n ? n.querySelector(".m-card") : null;
+    var descEl = card ? card.querySelector(".c-desc") : null;
+    var img = descEl ? descEl.querySelector("img.c-inline-photo") : null;
+    return {
+      img: !!img,
+      imgSrc: img ? img.getAttribute("src") : "",
+      bound: img ? img.dataset.bound : "",
+      linkCount: descEl ? descEl.querySelectorAll("a.c-inline-link").length : -1,
+      linkTexts: descEl ? Array.prototype.map.call(descEl.querySelectorAll("a.c-inline-link"), function (a) { return a.textContent; }) : [],
+      cpicRows: card ? card.querySelectorAll(".c-main > .c-pics").length : -1,
+      inlinePics: card ? card.querySelectorAll(".c-inline-photo").length : -1,
+      descText: descEl ? descEl.textContent : "",
+      display: img ? getComputedStyle(img).display : "",
+      maxH: img ? getComputedStyle(img).maxHeight : "",
+    };
+  });
+
+  // 黑名单也要覆盖「某某某 撤回了一条消息」（kind=recall 的撤回通知跟随撤回人的黑名单档位）
+  def("blacklistRecall", async function () {
+    var B = msg(G1, 1, "黑名单消息", { sender_id: 77, sender_name: "黑名单人" });
+    var rB = msg(G1, 2, "黑名单人 撤回了一条消息", { kind: "recall", msg_type: 331, sender_id: 77, sender_name: "黑名单人",
+      system_text: "黑名单人 撤回了一条消息", raw_text: "黑名单人 撤回了一条消息", recall_mids: ["a"] });
+    var rN = msg(G1, 3, "普通人 撤回了一条消息", { kind: "recall", msg_type: 331, sender_id: 88, sender_name: "普通人",
+      system_text: "普通人 撤回了一条消息", raw_text: "普通人 撤回了一条消息", recall_mids: ["b"] });
+    var sys = msg(G1, 4, "某人 开启了全员禁言", { kind: "system", sender_id: 5394206608, sender_name: "粉丝群",
+      system_text: "某人 开启了全员禁言", raw_text: "某人 开启了全员禁言" });
+    FIX.items = [B, rB, rN, sys];
+    await booted();
+    await wait(220);
+    function node(m) { return document.querySelector('.msg[data-mid="' + m.mid + '"], .msg-system[data-mid="' + m.mid + '"]'); }
+    function out() {
+      return {
+        b: !!node(B), recallB: !!node(rB), recallN: !!node(rN), sysNode: !!node(sys),
+        pcat: node(rB) ? node(rB).dataset.pcat : "", cls: node(rB) ? node(rB).className : "",
+        text: node(rB) ? (node(rB).textContent || "") : "",
+        cover: !!(node(rB) && node(rB).querySelector(".prc-cover")),
+      };
+    }
+    var res = {};
+    res.initial = out();
+    document.getElementById("btn-present").click();
+    await wait(100);
+    function pickBlk(v) { document.querySelector('#pr-blk-body .pr-track[data-blk-mode] [data-pr-val="' + v + '"]').click(); }
+    pickBlk("capsule"); await wait(220); res.capsule = out();
+    pickBlk("compact"); await wait(220); res.compact = out();
+    pickBlk("raw"); await wait(220); res.raw = out();
+    pickBlk("hide"); await wait(220); res.hide = out();
+    return res;
+  });
+
+  // 卡片正文 4 行截断溢出 → 显示「展开全文」，点开看完整正文（再点收起）；短正文不出按钮；展开态重渲染不丢
+  def("cardDescMore", async function () {
+    var longText = "长文测试段落，".repeat(40) + "结尾标记END";
+    function wbCard(mid, desc, rt) {
+      return msg(G1, mid, "http://weibo.com/1111681197/RxM5hbUXL", {
+        kind: "card", media_type: 14,
+        cards: [{ url: "https://weibo.com/1111681197/RxM5hbUXL", title: "", desc: desc, kind: "weibo",
+          author: "来去之间", author_uid: "1111681197", author_url: "https://weibo.com/u/1111681197",
+          created: "Sat Dec 26 22:03:44 +0800 2026", truncated: false, rt: rt || null }],
+      });
+    }
+    var m1 = wbCard(1, longText);
+    var m2 = wbCard(2, "短正文");
+    var m3 = wbCard(3, "转发语", { author: "原作者", text: longText + "RT", url: "https://weibo.com/5140428384/RxJUJ8Fvx" });
+    window.__opened = [];
+    window.open = function (u) { window.__opened.push(String(u)); return null; };
+    FIX.items = [m1, m2, m3];
+    await booted();
+    await wait(320);
+    function cardOf(m) { var n = document.querySelector('.msg[data-mid="' + m.mid + '"]'); return n ? n.querySelector(".m-card") : null; }
+    function snap(m, sel) {
+      var c = cardOf(m), d = c ? c.querySelector(sel) : null;
+      var b = d ? d.nextElementSibling : null;
+      if (b && !b.classList.contains("c-more")) b = null;
+      return { has: !!d, h: d ? d.clientHeight : 0, sh: d ? d.scrollHeight : 0,
+        open: d ? d.classList.contains("c-open") : false,
+        hasBtn: !!b, btn: b ? (b.hidden ? "" : b.textContent) : "" };
+    }
+    var out = { before: { m1: snap(m1, ".c-desc"), m2: snap(m2, ".c-desc"), m3: snap(m3, ".c-rt-desc") } };
+    var b1 = cardOf(m1).querySelector(".c-more");
+    if (b1) { b1.click(); await wait(220); }
+    out.afterOpen = { m1: snap(m1, ".c-desc"), m3: snap(m3, ".c-rt-desc"), opened: window.__opened.length };
+    var b1b = cardOf(m1).querySelector(".c-more");
+    if (b1b) { b1b.click(); await wait(220); }
+    out.afterClose = { m1: snap(m1, ".c-desc"), opened: window.__opened.length };
+    var b1c = cardOf(m1).querySelector(".c-more");
+    if (b1c) { b1c.click(); await wait(160); }
+    await window.__wcd.select(G1);
+    for (var ci = 0; ci < 40; ci++) {
+      if (document.querySelector('.msg[data-mid="' + m1.mid + '"] .c-desc.c-open')) break;
+      await wait(100);
+    }
+    await wait(300);
+    out.afterReload = { m1: snap(m1, ".c-desc"), opened: window.__opened.length, mode: window.__wcd.state().mode };
+    return out;
+  });
+
   // 纯文本消息里的链接卡片：卡面只能呈现链接解析出的内容（标题/摘要/域名），
   // 不能把原消息正文当标题——用户报「带评论语的 B 站链接，卡片把整段原文又显示了一遍」。
   def("linkFallbackCard", async function () {
@@ -1887,7 +2197,21 @@
       cards: [{ url: "https://weibo.com/1649586835/Rx40glTUa", author: "Steed的围脖",
                 desc: desc, kind: "weibo", has_video: true, truncated: false }],
     });
-    FIX.items = [hit];
+    var repost = function (sec, id) {
+      return msg(G1,sec,"转发微博",{kind:"card",cards:[{kind:"weibo",desc:"转发微博",
+        url:"https://weibo.com/111/repost"+sec,rt:{author:"原作者",text:"内容 http://t.cn/Test"+sec,url:"https://weibo.com/222/"+id}}]});
+    };
+    var duplicate = repost(4,"movie");
+    duplicate.cards[0].video = {play:"/mock.mp4",cover:cover};
+    var marked = repost(5,"marked");
+    Object.assign(marked.cards[0],{truncated:true,desc:"转发评论"});
+    Object.assign(marked.cards[0].rt,{text:"原博正文无短链",has_video:true});
+    var offline = repost(6,"offline");
+    Object.assign(offline.cards[0].rt,{text:"原博正文",video:{play:"/offline.mp4",cover:cover}});
+    FIX.items = [hit,repost(2,"movie"),repost(3,"article"),duplicate,marked,offline];
+    FIX.rtvideo = function(u) {
+      return u.endsWith("/movie") ? {ok:true,video:true,play:"/mock.mp4",cover:{url:cover},duration:35} : {ok:true,video:false};
+    };
     FIX.linkpreview = {
       ok: true, kind: "weibo", v: 2, author: "Steed的围脖", text: desc,
       links: [
@@ -1906,7 +2230,19 @@
     var links = card ? Array.prototype.slice.call(card.querySelectorAll(".c-desc a.c-inline-link")) : [];
     var first = links[0] || null;
     var last = links[links.length - 1] || null;
+    var preview = document.querySelector('.c-rt .m-video-card[data-rt-url]');
+    var positioned = [duplicate,marked,offline].every(function(row){
+      var root = document.querySelector('.msg[data-mid="' + row.mid + '"]');
+      return root.querySelectorAll(".m-video-card").length===1 &&
+        !!root.querySelector(".c-rt > .c-rt-desc + .c-video .m-video-card");
+    });
+    var autoCover = !!(preview && preview.dataset.rtUrl.endsWith("/movie") &&
+      preview.querySelector(".v-cover img") && preview.querySelector(".v-dur") &&
+      document.querySelectorAll(".c-rt .m-video-card[data-rt-url]").length === 1 && !document.querySelector(".c-rt video"));
+    if (preview) preview.click();
+    await wait(80);
     return {
+      positioned: positioned, autoCover: autoCover, inlinePlayer: !!document.querySelector(".c-rt video.c-rt-player"),
       card: !!card,
       cardTag: card ? card.tagName : "",
       nestedA: card ? card.querySelectorAll("a a").length : -1,
@@ -1931,7 +2267,12 @@
       raw_text: text,
       links: [{ u: "http://t.cn/A6ghTest", l: "https://github.com/jerrywang95/WeiboChatDesk", p: "github" }],
     });
-    FIX.items = [hit];
+    var book = msg(G1,2,"推荐 http://t.cn/BookTest",{links:[{u:"http://t.cn/BookTest", l:"https://book.douban.com/subject/34874597/"}]});
+    var savedBook = msg(G1,3,"图书分享",{kind:"card",cards:[{kind:"web",url:book.links[0].l,
+      title:"摄影师手册",desc:"玛格南成员大卫·赫恩谈艺录 / [英]大卫·赫恩 / 新星出版社"}]});
+    var movie = msg(G1,4,"电影分享",{kind:"card",cards:[{kind:"web",url:"https://movie.douban.com/subject/123/",
+      title:"电影名 (2025)",desc:"导演 甲 主演 乙"}]});
+    FIX.items = [hit,book,savedBook,movie];
     FIX.linkpreview = { ok: true, kind: "web", title: "jerrywang95/WeiboChatDesk", desc: "Weibo group chat desk", image: "" };
     await booted();
     await wait(400);
@@ -1940,7 +2281,22 @@
     var tx = function (sel) { var e = c && c.querySelector(sel); return e ? (e.textContent || "") : ""; };
     var chip = node ? node.querySelector(".lnk-chip") : null;
     var badge = c ? c.querySelector(".c-badge") : null;
+    var bn = document.querySelector('.msg[data-mid="' + book.mid + '"]');
+    var db = bn.querySelector(".c-badge.douban");
+    var saved = document.querySelector('.msg[data-mid="' + savedBook.mid + '"]');
+    var title = saved.querySelector(".c-top .c-badge.douban + .c-link-title");
+    var film = document.querySelector('.msg[data-mid="' + movie.mid + '"]');
+    var summary = saved.querySelector(".c-desc");
     return {
+      bookLayout: !!(title && summary && title.textContent==="摄影师手册" &&
+        summary.textContent.startsWith("玛格南") && title.getBoundingClientRect().bottom <= summary.getBoundingClientRect().top &&
+        Number(getComputedStyle(title).fontWeight)>Number(getComputedStyle(summary).fontWeight)),
+      fetchedBookTitle: !!bn.querySelector(".c-top .c-badge.douban + .c-link-title"),
+      movieTitle: film.querySelector(".c-top .c-badge.douban + .c-link-title")?.textContent,
+      movieDesc: film.querySelector(".c-desc")?.textContent,
+      githubTitle: c.querySelector(".c-top .c-badge.gh + .c-link-title")?.textContent,
+      bookBadge: db && db.textContent, bookChip: bn.querySelector(".lnk-chip.douban")?.textContent,
+      bookColor: db && getComputedStyle(db).color,
       chip: chip ? chip.textContent : "", chipCls: chip ? chip.className : "",
       chipHref: chip ? (chip.getAttribute("href") || "") : "",
       card: !!c, badge: badge ? badge.textContent : "", badgeCls: badge ? badge.className : "",

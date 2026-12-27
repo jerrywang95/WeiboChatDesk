@@ -104,6 +104,10 @@ async function runScenario(serverPort, sc, profileRoot) {
   const port = srv.address().port;
   const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcd-linkui-"));
   try {
+    {
+      const d = await runScenario(port, "attachmentSettings", profileRoot);
+      assert.deepStrictEqual(d,{visible:true,disabled:true,settings:{auto:false,limit:8,click:"open"},opens:["51","52"],saves:1});
+    }
     // ── 1) 正文 + 卡片同一个气泡；多条链接多张卡片 ──────────────
     {
       const d = await runScenario(port, "linkBubble", profileRoot);

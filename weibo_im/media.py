@@ -15,7 +15,7 @@ import urllib3
 
 from .db import (
     bump_media_attempt, update_media_status, update_message_media_local_path,
-    get_pending_media,
+    get_pending_media, get_conn,
 )
 
 # 带 Cookie 的下载请求必须校验证书（可用 WEIBO_IM_TLS_VERIFY=0 为自签代理兜底）
@@ -146,7 +146,8 @@ def _open_stream(url: str, headers: dict, timeout: int = 60):
     for _hop in range(_MAX_REDIRECTS + 1):
         h = dict(headers)
         p = urlparse(cur)
-        if p.scheme != "https" or not _host_allows_cookie(p.hostname or ""):
+        if (p.scheme != "https" or not _host_allows_cookie(p.hostname or "")
+                or p.username is not None or p.port not in (None, 443)):
             h.pop("Cookie", None)
         resp = requests.get(cur, headers=h, timeout=timeout,
                             verify=TLS_VERIFY, stream=True, allow_redirects=False)
@@ -175,11 +176,27 @@ def set_cookie(c: str):
     _COOKIE = c
 
 
+def _attachment_limit(policy, title, disposition=""):
+    from backend import file_settings
+    from email.message import Message
+    msg = Message()
+    msg["Content-Disposition"] = disposition
+    name = msg.get_filename() or ""
+    ext = file_settings.file_ext(name) or file_settings.file_ext(title)
+    return file_settings.limit_bytes(policy, ext)
+
+
 def download_file(fid: str, url: str, media_type: int,
-                  timeout: int = 60) -> dict:
+                  timeout: int = 60, *, auto_policy=None, title="") -> dict:
     """下载单个媒体文件，返回 {status, local_path, file_size, md5}"""
     # 确定文件类型和扩展名
     file_type, ext = _file_ext_from_url(url, media_type)
+    limited = media_type == 5 and auto_policy is not None
+    if limited:
+        from backend import file_settings
+        if (file_settings.file_ext(title)
+                and _attachment_limit(auto_policy, title) is None):
+            return {"status": "deferred"}
 
     # 跳过视频（用户要求不保存视频文件）
     if file_type == "skip":
@@ -210,6 +227,7 @@ def download_file(fid: str, url: str, media_type: int,
     # 「已存在」直接标 done（图永远是半截，且再也不会重下）。
     part = save_dir / f"{fid}{ext}.{os.getpid()}.{threading.get_ident()}.part"
     _cleanup_stale_parts(save_dir, fid, ext)
+    resp = None
     try:
         log.info("下载: %s", url)
         h = dict(HEADERS)
@@ -221,20 +239,30 @@ def download_file(fid: str, url: str, media_type: int,
             log.warning("下载失败 [HTTP %d]: %s", resp.status_code, url)
             return {"status": "failed", "local_path": "", "file_size": 0, "md5": ""}
 
-        # 写入临时文件
+        # 使用同一条下载流，头部只做早退，实际字节数才是硬上限。
+        expect = str(resp.headers.get("Content-Length") or "").strip()
+        cd = resp.headers.get("Content-Disposition", "")
+        cap = _attachment_limit(auto_policy, title, cd) if limited else None
+        if limited and (cap is None or (expect.isdigit() and int(expect) > cap)):
+            return {"status": "deferred"}
         file_size = 0
         with open(part, "wb") as f:
             for chunk in resp.iter_content(chunk_size=8192):
                 if chunk:
+                    if limited and file_size + len(chunk) > cap:
+                        return {"status": "deferred"}
                     f.write(chunk)
                     file_size += len(chunk)
 
         # Content-Length 对不上 = 传输中断（连接被掐时 requests 不一定抛异常）
-        expect = str(resp.headers.get("Content-Length") or "").strip()
-        if expect.isdigit() and int(expect) != file_size:
+        if not resp.headers.get("Content-Encoding") and expect.isdigit() and int(expect) != file_size:
             raise IOError(f"incomplete download: {file_size}/{expect} bytes")
         if file_size <= 0:
             raise IOError("empty download")
+        if limited:
+            latest = _attachment_limit(file_settings.download_policy(get_conn()), title, cd)
+            if latest is None or file_size > latest:
+                return {"status": "deferred"}
 
         # 根据响应头修正扩展名（需要文件已在正式路径上才能改名）
         os.replace(part, local_path)
@@ -253,6 +281,11 @@ def download_file(fid: str, url: str, media_type: int,
         log.warning("下载异常: %s — %s", url, e)
         return {"status": "failed", "local_path": "", "file_size": 0, "md5": ""}
     finally:
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
         # 半成品一律不留在磁盘上（成功时 part 已被 replace 掉）
         try:
             if part.is_file():
@@ -286,8 +319,23 @@ def download_pending(limit: int = 10, cookie: str = "", max_attempts: int = MAX_
     get_cookie_or_default()  # 确保 cookie 被加载
     files = get_pending_media(limit, max_attempts=max_attempts)
     for f in files:
+        if f["media_type"] == 5:
+            from backend import file_settings
+            conn = get_conn()
+            row = conn.execute(
+                "SELECT m.text FROM media_files f LEFT JOIN messages m ON m.mid=f.mid AND m.gid=f.gid "
+                "WHERE f.fid=? AND f.status='pending' AND f.media_type=5", (f["fid"],)).fetchone()
+            if row is None:
+                continue
+            policy = file_settings.download_policy(conn)
+            result = download_file(f["fid"], f["orig_url"], 5,
+                                   auto_policy=policy, title=row[0] or "")
+            if result["status"] == "deferred":
+                file_settings.defer(conn, f["fid"], policy)
+                continue
+        else:
+            result = download_file(f["fid"], f["orig_url"], f["media_type"])
         attempt = bump_media_attempt(f["fid"])
-        result = download_file(f["fid"], f["orig_url"], f["media_type"])
         ok = result["status"] == "done"
         update_media_status(
             f["fid"],

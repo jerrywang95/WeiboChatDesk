@@ -94,6 +94,16 @@ class SearchCardTest(unittest.TestCase):
         cards = store._cards_from_url_objects(json.dumps([obj], ensure_ascii=False))
         self.assertEqual(cards[0]["title"], "领导要求43秒无删减剪成30秒")
 
+    def test_web_title_and_summary(self):
+        for host in ("book.douban.com", "movie.douban.com", "example.org"):
+            inner = {"display_name": "标题", "summary": "摘要"}
+            obj = {"info": {"url_long": "https://" + host + "/subject/123/"},
+                   "object": {"object": inner}}
+            card = store._cards_from_url_objects(json.dumps([obj]))[0]
+            self.assertEqual((card["title"], card["desc"]), ("标题", "摘要"))
+            inner.pop("display_name")
+            self.assertEqual(store._cards_from_url_objects(json.dumps([obj]))[0]["title"], "")
+
     def test_ordinary_webpage_not_misclassified(self):
         obj = {"url_ori": "https://example.com/post?q=abc",
                "info": {"url_long": "https://example.com/post?q=abc",
@@ -102,6 +112,52 @@ class SearchCardTest(unittest.TestCase):
         cards = store._cards_from_url_objects(json.dumps([obj], ensure_ascii=False))
         self.assertEqual(cards[0]["kind"], "web")
         self.assertEqual(cards[0]["title"], "普通文章")
+
+    def test_weibo_article_card_exposes_title_time_author_and_summary(self):
+        obj = {
+            "url_ori": "http://t.cn/AX8wrB61",
+            "info": {"url_long": "http://weibo.com/p/2309405380449886667130",
+                     "title": "", "description": ""},
+            "object": {
+                "object_type": "article",
+                "object": {
+                    "object_type": "article",
+                    "display_name": "灵气是一种穿透力\n",
+                    "create_at": "2026-12-26 18:57:59",
+                    "summary": "我们往往会因太过熟悉，而忽略身边最亲近的存在；光，就是斥力的伪装。",
+                    "image": {"url": "https://wx2.sinaimg.cn/wap720/cov.jpg"},
+                    "author": {"id": "1645820930", "display_name": "吴苏媚"},
+                    "url": "https://weibo.com/ttarticle/p/show?id=2309405380449886667130",
+                },
+            },
+        }
+        c = store._cards_from_url_objects(json.dumps([obj], ensure_ascii=False))[0]
+        self.assertEqual(c["kind"], "article")
+        self.assertEqual(c["title"], "灵气是一种穿透力")
+        self.assertEqual(c["created"], "2026-12-26 18:57:59")
+        self.assertEqual(c["desc"], "我们往往会因太过熟悉，而忽略身边最亲近的存在；光，就是斥力的伪装。")
+        self.assertEqual(c["author"], "吴苏媚")
+        self.assertEqual(c["author_uid"], "1645820930")
+        self.assertEqual(c["author_url"], "https://weibo.com/u/1645820930")
+        self.assertEqual(c["pic"], "https://wx2.sinaimg.cn/wap720/cov.jpg")
+        self.assertEqual(c["url"], "https://weibo.com/ttarticle/p/show?id=2309405380449886667130")
+
+    def test_weibo_article_without_summary_keeps_empty_desc_and_article_summary_fallback(self):
+        base = {
+            "url_ori": "http://t.cn/AX8wrB61",
+            "info": {"url_long": "http://weibo.com/p/2309405380449886667130"},
+            "object": {"object_type": "article", "object": {
+                "object_type": "article", "display_name": "灵气是一种穿透力",
+                "create_at": "2026-12-26 18:57:59", "summary": "",
+                "author": {"id": 1645820930, "display_name": "吴苏媚"}}},
+        }
+        c = store._cards_from_url_objects(json.dumps([base], ensure_ascii=False))[0]
+        self.assertEqual(c["kind"], "article")
+        self.assertEqual(c["desc"], "")
+        self.assertEqual(c["url"], "https://weibo.com/p/2309405380449886667130")
+        base["object"]["object"]["article_summary"] = "文章摘要正文"
+        c2 = store._cards_from_url_objects(json.dumps([base], ensure_ascii=False))[0]
+        self.assertEqual(c2["desc"], "文章摘要正文")
 
 
 if __name__ == "__main__":

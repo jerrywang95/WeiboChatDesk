@@ -230,6 +230,7 @@ impl ChatService {
         Ok(
             json!({"groups":groups,"read":water,"demo":self.account.is_none(),"owners":owners,"admins":admins,"guests":guests,"live":self.live(),
             "ai":self.ai_info(),"send":self.send_info(),"server_time":now(),
+            "file_settings":self.account.as_ref().filter(|_| cfg!(windows)).map(|_| media::file_settings(&h.0)),
             "version":{"version":env!("CARGO_PKG_VERSION")},"update":null,"started_at":self.started,"instance":self.started.to_string(),
             "view_state":self.view_state()}),
         )
@@ -380,6 +381,11 @@ impl ChatService {
         let out = match route {
             "bootstrap" => self.bootstrap(&h)?,
             "view_state" => self.save_view_state(&body)?,
+            #[cfg(windows)]
+            "files/open" if body.get("file_mid").is_some() => {
+                self.open_attachment(&h, body["file_mid"].as_str().ok_or("缺少附件消息编号")?)?
+            }
+            "files/settings" if self.account.is_some() => self.save_file_settings(&body)?,
             "files/open" => self.open_file(body["url"].as_str().ok_or("missing url")?)?,
             "sync" if self.account.is_some() => self.account.as_ref().unwrap().manual(),
             "ws_kick" if self.account.is_some() => {

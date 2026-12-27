@@ -1229,6 +1229,54 @@ def _search_card_from_url_object(obj: dict, info: dict) -> dict | None:
     }
 
 
+def _article_card_from_url_object(obj: dict, info: dict) -> dict | None:
+    """微博头条文章分享（url_objects.object.object_type == "article"）。
+
+    raw 的 object.object 里带 display_name（标题）、create_at（发布时间）、author（作者）、
+    summary / article_summary（摘要正文，有时为空）、image（封面）、url；
+    老的新浪博客文章也走这个结构（summary 通常有摘要正文）。离线提取，无需联网。
+    """
+    outer = obj.get("object") if isinstance(obj.get("object"), dict) else {}
+    inner = outer.get("object") if isinstance(outer.get("object"), dict) else {}
+    is_article = (str(outer.get("object_type") or "").strip().lower() == "article"
+                  or str(inner.get("object_type") or "").strip().lower() == "article")
+    if not is_article:
+        return None
+    title = str(inner.get("display_name") or inner.get("title") or "").strip()
+    if not title:
+        return None
+    desc = ""
+    for k in ("summary", "article_summary"):
+        v = inner.get(k)
+        if isinstance(v, str) and v.strip():
+            desc = v.strip()
+            break
+    author = inner.get("author") if isinstance(inner.get("author"), dict) else {}
+    author_name = str(author.get("display_name") or author.get("screen_name") or "").strip()
+    author_uid = str(author.get("id") or "").strip()
+    if not author_uid.isdigit():
+        author_uid = ""
+    img = inner.get("image") if isinstance(inner.get("image"), dict) else {}
+    pic = str(img.get("url") or "").strip()
+    if not pic:
+        fi = inner.get("full_image") if isinstance(inner.get("full_image"), dict) else {}
+        pic = str(fi.get("url") or "").strip()
+    url = str(inner.get("url") or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        url = str(info.get("url_long") or obj.get("url_ori") or "").strip()
+    return {
+        "url": share_https_url(url),
+        "title": title[:200],
+        "desc": desc[:500],
+        "pic": pic,
+        "kind": "article",
+        "author": author_name,
+        "author_uid": author_uid,
+        "author_url": ("https://weibo.com/u/%s" % author_uid) if author_uid else "",
+        "created": str(inner.get("create_at") or "").strip(),
+    }
+
+
 def _cards_from_url_objects(uo_json: str) -> list[dict]:
     cards = []
     for obj in _jload(uo_json, []) or []:
@@ -1275,12 +1323,29 @@ def _cards_from_url_objects(uo_json: str) -> list[dict]:
             cards.append(sc)
             continue
 
+        # 微博头条文章：标题 / 发布时间 / 作者 / 摘要（summary 或 article_summary）/ 封面
+        art = _article_card_from_url_object(obj, info if isinstance(info, dict) else {})
+        if art:
+            cards.append(art)
+            continue
+
         # 其他链接：info 字段 + 浅层 walk 兜底
 
         title = desc = pic = ""
         if isinstance(info, dict):
             title = str(info.get("title") or info.get("content_title") or "")
             desc = str(info.get("description") or info.get("desc") or info.get("content") or "")
+
+        outer = obj.get("object")
+        inner = outer.get("object") if isinstance(outer, dict) else None
+        if isinstance(inner, dict):
+            name = next((inner[k].strip() for k in ("title", "display_name", "title_main")
+                         if isinstance(inner.get(k), str) and inner[k].strip()), "")
+            summary = inner["summary"].strip() if isinstance(inner.get("summary"), str) else ""
+            if name and (not title.strip() or title.strip() == summary):
+                title = name
+            if not desc.strip() and summary:
+                desc = summary
 
         def walk(d, depth=0):
             nonlocal title, desc, pic, url
@@ -1304,7 +1369,6 @@ def _cards_from_url_objects(uo_json: str) -> list[dict]:
         walk(obj)
         url = share_https_url(url)
         # 没有标题就不要拿 URL 顶替（卡片底部已有域名一行；裸 URL 当标题很丑）
-        title = title or desc or ""
         cards.append({"url": url, "title": title[:200], "desc": desc[:300], "pic": pic,
                       "kind": "web"})
     for c in cards:
@@ -1529,6 +1593,9 @@ def enrich_row(row: sqlite3.Row, cfg: dict | None = None) -> dict:
                     # 否则浏览器会拿 /media 下的落盘名或代理 URL 当文件名。
                     url += ("&" if "?" in url else "?") + "name=" + _urlquote(name, safe="")
                 out["file"] = {"name": name, "url": url, "local": bool(local_url),
+                               # 附件消息编号：前端的「文件设置」点击行为（下载后打开 / 打开本地文件）
+                               # 靠它调 /api/files/open；与桌面版同字段
+                               "file_mid": str(d.get("mid") or ""),
                                "size": _file_size(d.get("fid") or "",
                                                   d.get("media_local_path") or "")}
         elif mtype == 14:

@@ -1109,6 +1109,31 @@
             <p class="st-sec-note">切换群聊时停在哪里；只影响本机阅读位置，选完立即生效。合并时间线使用同一套规则。</p>
             <div id="st-readpos-list" class="st-radio-list" role="radiogroup" aria-label="切换群聊时的阅读位置"></div>
           </div>
+          <div class="st-sec" id="st-files" hidden>
+            <h3 class="st-sec-title">文件</h3>
+            <p class="st-sec-note">仅作用于当前账号的文件消息。图片、动态照片和视频不受影响。</p>
+            <div class="st-rows">
+              <div class="st-row">
+                <label class="st-row-main st-row-label" for="st-files-auto">自动下载文件</label>
+                <label class="nf-switch"><input id="st-files-auto" type="checkbox"><span class="nf-switch-track" aria-hidden="true"><span></span></span></label>
+              </div>
+              <div class="st-row">
+                <div class="st-row-main">
+                  <label class="st-row-label" for="st-files-limit">自动下载上限</label>
+                  <div class="st-row-desc">可设置 1–100 MiB，超过上限仍可手动下载。</div>
+                </div>
+                <div class="st-row-ctl"><input class="st-input" type="number" id="st-files-limit" min="1" max="100" step="1" required style="width:84px"> MiB</div>
+              </div>
+              <div class="st-row">
+                <label class="st-row-main st-row-label" for="st-files-click">点击未下载的文件时</label>
+                <select class="st-select" id="st-files-click">
+                  <option value="save">另存为</option>
+                  <option value="open">下载后打开</option>
+                </select>
+              </div>
+            </div>
+            <p class="st-sec-note">已下载文件直接用默认程序打开。HTML 可在浏览器中运行脚本，请只打开可信附件。程序、脚本和快捷方式仅支持另存为。</p>
+          </div>
           <div class="st-sec">
             <h3 class="st-sec-title">阅读与互动</h3>
             <div class="st-rows">
@@ -1149,55 +1174,19 @@
           </div>
         </section>
 
-        <!-- 通知与过滤 -->
+        <!-- 通知与过滤：桌面通知 / 提醒规则 / 黑名单 / 减弱统一在「消息呈现」面板里设置 -->
         <section class="st-pane" data-st-pane="notify" role="tabpanel" hidden>
           <div class="st-sec">
-            <h3 class="st-sec-title">桌面通知</h3>
-            <p class="st-sec-note">页面在后台时用系统通知提醒；是否提醒哪些消息，可以再按群细调。</p>
+            <h3 class="st-sec-title">通知与呈现</h3>
+            <p class="st-sec-note">桌面通知开关、按群提醒规则（特别提醒）、本群黑名单，以及各类消息的减弱 / 加强方式，统一在「消息呈现」面板里设置：减弱 → 按发言人黑名单 / 按内容减弱（节日祝福语、关键词）；加强 → 桌面通知 / 提醒规则。</p>
             <div class="st-rows">
               <div class="st-row">
                 <div class="st-row-main">
-                  <div class="st-row-label">新消息桌面通知</div>
-                  <div class="st-row-desc">开启时页面隐藏才弹系统通知；关闭后所有群都不弹。</div>
+                  <div class="st-row-label">消息呈现设置</div>
+                  <div class="st-row-desc">桌面通知与提醒规则在「加强」页；本群黑名单与各类减弱（含按内容减弱）在「减弱」页。改完立即生效，设置只存本机。</div>
                 </div>
                 <div class="st-row-ctl">
-                  <label class="nf-switch" title="新消息桌面通知">
-                    <input type="checkbox" id="st-notify" aria-label="新消息桌面通知">
-                    <span class="nf-switch-track" aria-hidden="true"><span></span></span>
-                  </label>
-                </div>
-              </div>
-            </div>
-          </div>
-          <div class="st-sec">
-            <h3 class="st-sec-title">本群规则</h3>
-            <p class="st-sec-note">先选择要设置的群，再编辑提醒规则或黑名单；不要求当前聊天停在该群，合并视图下也能直接改。</p>
-            <div class="st-rows">
-              <div class="st-row">
-                <div class="st-row-main">
-                  <div class="st-row-label">设置对象</div>
-                  <div class="st-row-desc">选择一个群，下面的提醒规则和黑名单都针对它生效。</div>
-                </div>
-                <div class="st-row-ctl">
-                  <select id="st-rule-group" class="st-select" aria-label="提醒规则设置对象"></select>
-                </div>
-              </div>
-              <div class="st-row">
-                <div class="st-row-main">
-                  <div class="st-row-label">本群提醒规则</div>
-                  <div class="st-row-desc" id="st-notify-group-desc">关注的人 / @我 / 群主管理员 / 特邀嘉宾 / 关键字 / 红包。</div>
-                </div>
-                <div class="st-row-ctl">
-                  <button type="button" id="st-open-notif" class="mini-btn">编辑提醒规则…</button>
-                </div>
-              </div>
-              <div class="st-row">
-                <div class="st-row-main">
-                  <div class="st-row-label">本群黑名单</div>
-                  <div class="st-row-desc" id="st-block-group-desc">指定成员的发言默认隐藏；可选原文 / 胶囊 / 精简 / 折叠，仍可在原位点开。</div>
-                </div>
-                <div class="st-row-ctl">
-                  <button type="button" id="st-open-block" class="mini-btn">打开黑名单…</button>
+                  <button type="button" id="st-open-present-notify" class="mini-btn">打开消息呈现设置…</button>
                 </div>
               </div>
             </div>

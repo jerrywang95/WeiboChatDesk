@@ -79,6 +79,7 @@ function parseResult(dom) {
     const d = r.data;
     assert.strictEqual(d.exists, true, "搜索卡片没有渲染");
     assert.strictEqual(d.badge, "微博搜索");
+    assert(d.sameRow && d.below && d.wraps, "搜索词应在徽章右边，摘要在下，窄栏长词可换行：" + JSON.stringify(d));
     assert.strictEqual(d.title, "领导要求43秒无删减剪成30秒", "搜索词没有展示：" + JSON.stringify(d));
     assert.strictEqual(d.desc, "1000+条最新讨论");
     assert(d.href.indexOf("https://s.weibo.com/weibo?q=") === 0, "卡片链接不是搜索结果页：" + d.href);

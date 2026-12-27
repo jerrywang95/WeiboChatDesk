@@ -778,7 +778,11 @@ button { font-family: inherit; }
   background: var(--system-bg); color: var(--text-2);
 }
 .m-card .c-badge.search { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
-.m-card.searchcard .c-title.c-search-q { font-size: 14px; color: var(--text); }
+.m-card.searchcard .c-top { align-items: baseline; }
+.m-card.searchcard .c-title.c-search-q {
+  min-width: 0; margin: 0; font-size: 14px; color: var(--text);
+  display: block; overflow-wrap: anywhere; -webkit-line-clamp: unset;
+}
 .result-item .m-card.searchcard .c-title.c-search-q { font-size: 13.5px; }
 .m-card .c-badge.wb { background: rgba(230, 22, 45, .10); color: #d8342f; }
 [data-theme="dark"] .m-card .c-badge.wb { background: rgba(255, 105, 97, .15); color: #ff7a70; }
@@ -798,17 +802,36 @@ button { font-family: inherit; }
 .m-card .c-badge.dy { background: rgba(254, 44, 85, .11); color: #cf2547; }
 [data-theme="dark"] .m-card .c-badge.dy { background: rgba(254, 44, 85, .20); color: #ff8a9e; }
 .m-card .c-badge.gh { background: rgba(23, 23, 23, .07); color: #24292f; }
+.lnk-chip.douban, .m-card .c-badge.douban { background: rgba(0, 181, 29, .10); color: #007722; }
+[data-theme="dark"] .lnk-chip.douban, [data-theme="dark"] .m-card .c-badge.douban { background: rgba(0, 181, 29, .18); color: #64df83; }
 [data-theme="dark"] .m-card .c-badge.gh { background: rgba(255, 255, 255, .16); color: #e6edf3; }
 .m-card .c-byline { font-size: 12.5px; font-weight: 600; color: var(--text-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 窄栏先让发布时间换行，保留微博作者名。 */
+.m-card .c-top:has(> .c-badge.wb):has(> .c-byline) { flex-wrap: wrap; row-gap: 2px; }
+.m-card .c-badge.wb + .c-byline { max-width: 100%; }
 /* 博文发布时间：钉在顶行右侧，浅灰小字，不参与作者名的省略 */
 .m-card .c-time { flex: none; margin-left: auto; font-size: 11.5px; color: var(--text-3);
   font-variant-numeric: tabular-nums; white-space: nowrap; }
 .m-card .c-title { font-size: 13.5px; font-weight: 600; line-height: 1.4;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.m-card .c-top:has(> .c-link-title) { align-items: baseline; }
+.m-card .c-top > .c-link-title { min-width: 0; overflow-wrap: anywhere; font-weight: 700; }
+.m-card .c-link-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 7px; }
 .m-card .c-desc { font-size: 12.3px; color: var(--text-2); margin-top: 4px; line-height: 1.45;
   white-space: pre-wrap; word-break: break-word;
   display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+/* 卡片正文（博文正文 / 转发原博正文）4 行截断后溢出：正文下方补一个「展开全文 / 收起」小按钮（JS 量出溢出才显示） */
+.m-card .c-desc.c-open, .m-card .c-rt-desc.c-open {
+  display: block; -webkit-line-clamp: unset; overflow: visible;
+}
+.m-card .c-more {
+  display: block; margin: 3px 0 0; padding: 0; border: 0; background: none;
+  font: inherit; font-size: 12px; line-height: 1.5; color: var(--accent);
+  cursor: pointer; text-align: left;
+}
+.m-card .c-more:hover { text-decoration: underline; }
+.m-card .c-more[hidden] { display: none; }
 /* 卡片正文/转发链里的微博表情：按字号等比缩放（原来没有尺寸规则，img 按原图尺寸撑得巨大）；
    用 em 让它在消息文字大小调节时也一起缩放。 */
 .m-card .c-desc .emoji, .m-card .c-rt-desc .emoji {
@@ -836,6 +859,9 @@ button { font-family: inherit; }
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 带配图的卡片放宽宽度，让缩略图在宽屏上尽量排满一行（9/12 图单行） */
 .m-card.has-pics { max-width: min(100%, 840px); }
+/* 消息里的卡片宽度随内容走，夹在 [下限 360, 上限 520 / 带图 840] 之间：
+   内容少就停在下限 360，内容多再变宽，到上限后换行（不再一律铺满上限）。 */
+#msg-list .msg .m-card { width: fit-content; min-width: min(100%, 360px); }
 /* 搜索结果里的链接卡片：沿用聊天卡片的 .m-card 样式，按结果栏宽度收窄 */
 .result-item .m-card { max-width: 100%; margin-top: 7px; padding: 8px 10px; gap: 10px; }
 .result-item .m-card .c-title { font-size: 13px; -webkit-line-clamp: 2; }
@@ -910,16 +936,17 @@ button { font-family: inherit; }
 #msg-list.show-bubble .msg .m-bubble > .m-share-card:first-child {
   margin-top: 0; padding-top: 0; border-top: 0;
 }
-/* 统一从可用宽度开始测量，避免引用与原消息采用不同的固定宽度。 */
-#msg-list.show-bubble .msg .m-body > .m-bubble:where(:has(> .m-card:not(.has-pics))) {
-  width: min(100%, 546px);
-}
-#msg-list.show-bubble .msg .m-body > :is(.m-text,.m-bubble,.m-card)[data-fit] {
-  width: var(--bubble-fit);
+/* 气泡/卡片宽度完全由 CSS 决定（不再由 JS 量完再收窄）：
+   多行文字占满可用宽度（行数最少），短句保持自然宽度，卡片铺满到自己的上限（520 / 带图 840）。 */
+/* 正文/引用 + 卡片共用一个气泡时，气泡按卡片下限保底（360 + 左右内边距 24 + 边框 2），
+   短正文的卡片不会被内容挤成细条；容器更窄时按容器宽。 */
+#msg-list.show-bubble .msg .m-body > .m-bubble:where(:has(> .m-card)) { min-width: min(100%, 386px); }
+/* 连发 + 精确时间时为右上角时间留的 64px 不能被下限顶掉（窄栏才可能触发） */
+#msg-list.show-ptime.show-bubble .msg.grouped .m-body > .m-bubble:where(:has(> .m-card)) {
+  min-width: min(386px, calc(100% - 64px));
 }
 #msg-list.show-bubble .msg .m-bubble > .m-card:hover { border-color: transparent; border-top-color: var(--border-strong); }
 #msg-list.show-bubble .msg .m-bubble > .m-card:hover .c-title { color: var(--accent); }
-#msg-list.show-bubble .msg .m-bubble > .m-card.has-pics { max-width: min(100%, 840px); }
 /* 文件消息是 inline-flex 卡片：同样拍平，但保留收缩宽度 */
 #msg-list.show-bubble .msg .m-bubble > .m-file {
   background: transparent; border: 0; border-top: 1px solid var(--bubble-line);
@@ -970,11 +997,12 @@ button { font-family: inherit; }
 .m-card .c-rt-time { flex: none; font-size: 11.5px; color: var(--text-3);
   font-variant-numeric: tabular-nums; white-space: nowrap; }
 .m-card .c-rt-acts { margin-left: auto; flex: none; display: flex; align-items: center; gap: 10px; }
-.m-card .c-rt-link, .m-card .c-rt-video {
+.m-card .c-rt-link {
   flex: none; font-size: 11.5px; color: var(--accent); cursor: pointer; white-space: nowrap;
 }
 .m-card .c-rt-video[hidden] { display: none !important; }   /* 未探明是视频前不占位、不可点 */
-.m-card .c-rt-link:hover, .m-card .c-rt-video:hover { text-decoration: underline; }
+.m-card .c-rt-link:hover { text-decoration: underline; }
+.m-card .c-rt .m-video-card { display: block; }
 .m-card .c-rt-player {
   display: block; margin-top: 8px; width: 100%; max-height: 420px;
   border-radius: 8px; background: #000;
@@ -995,6 +1023,17 @@ button { font-family: inherit; }
   color: var(--accent); text-decoration: none; cursor: pointer;
 }
 .m-card .c-desc .c-inline-link:hover, .m-card .c-rt-desc .c-inline-link:hover { text-decoration: underline; }
+/* 卡片正文里指向微博图片的链接：解析成功后原地换成图片（点击看大图），不再补到段落 / 转发链末尾 */
+.m-card .c-desc .c-inline-photo, .m-card .c-rt-desc .c-inline-photo {
+  display: block; width: auto; height: auto;
+  max-width: min(100%, 320px); max-height: 280px;
+  object-fit: contain; margin: 8px 0;
+  border-radius: 8px; background: var(--hover); cursor: zoom-in;
+}
+/* 正文里有内联图片时取消 4 行截断，否则图下面的文字会被裁掉 */
+.m-card .c-desc:has(.c-inline-photo), .m-card .c-rt-desc:has(.c-inline-photo) {
+  -webkit-line-clamp: unset; display: block; overflow: visible;
+}
 /* 多层转发链：内层缩进一点、底色浅一层 */
 .m-card .c-rt .c-rt-sub {
   margin-top: 6px; background: var(--bg-elev); border-left-color: var(--border);
@@ -3427,6 +3466,19 @@ body.pick-mode .msg-system.picked .sys-inner::before { content: "✓ "; color: v
 .pr-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap; }
 .pr-actions .mini-btn { flex: 0 0 auto; }
 
+/* 按内容减弱：自定义文本列表（固定节日祝福语 / 关键词过滤） */
+.pr-custom { padding: 2px 12px 9px; border-top: 1px solid var(--border); }
+.pr-custom-input {
+  display: block; width: 100%; box-sizing: border-box; min-height: 46px; resize: vertical;
+  padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--bg-elev); color: var(--text); font: inherit; font-size: 12.5px; line-height: 1.5;
+}
+.pr-custom-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: var(--accent); }
+.pr-custom-input::placeholder { color: var(--text-3); }
+.pr-custom-meta { display: flex; align-items: center; gap: 8px; margin-top: 5px; }
+.pr-custom-count { flex: 1; min-width: 0; font-size: 11.5px; color: var(--text-3); }
+.pr-custom-clear { flex: 0 0 auto; }
+
 /* 消息呈现：胶囊条（收起态）/ 折叠消息（正文收成一行，点开看原文） */
 .msg.prc-collapsed, .msg-system.prc-collapsed { display: none !important; }
 .msg.prc-fold { position: relative; }
@@ -3478,7 +3530,7 @@ body.pick-mode .msg-system.picked .sys-inner::before { content: "✓ "; color: v
 #msg-list .m-card .c-url { font-size: calc(11.5px * var(--msg-fs, 1)); }
 #msg-list .m-card .c-rt-by { font-size: calc(12.5px * var(--msg-fs, 1)); }
 #msg-list .m-card .c-rt-time { font-size: calc(11.5px * var(--msg-fs, 1)); }
-#msg-list .m-card .c-rt-link, #msg-list .m-card .c-rt-video { font-size: calc(11.5px * var(--msg-fs, 1)); }
+#msg-list .m-card .c-rt-link { font-size: calc(11.5px * var(--msg-fs, 1)); }
 #msg-list .m-card .c-rt-desc { font-size: calc(12.3px * var(--msg-fs, 1)); }
 #msg-list .m-video-note { font-size: calc(13px * var(--msg-fs, 1)); }
 #msg-list .v-loading { font-size: calc(13px * var(--msg-fs, 1)); }

@@ -37,7 +37,7 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from . import (aihelper, ai_settings, config_store, favorites, group_settings, linkpreview,
+from . import (aihelper, ai_settings, config_store, favorites, file_settings, group_settings, linkpreview,
                official_stickers, profile_ai, profiles, quoting, readstate, send, settings,
                stickers, store, update, version, videofix, weibo_groups)
 from . import storage as storage_mod
@@ -290,7 +290,7 @@ async def _broadcaster():
                 log.info("push %d new msg(s) gid=%s", len(items), ev["gid"])
                 await _send_all({"type": "messages", "gid": ev["gid"], "items": items,
                                  "live": True})
-        elif typ in ("messages", "status", "read", "sync", "notice", "attitude"):
+        elif typ in ("messages", "status", "read", "sync", "notice", "attitude", "file_ready"):
             await _send_all(ev)
 
 
@@ -339,7 +339,15 @@ def _download_tick():
         # 下载实现在 weibo_im/media.py（db 模块里没有 download_pending，
         # 旧代码调 PIPELINE.wdb.download_pending 每次都 AttributeError，
         # 被下面的 except 静默吞掉 → 内置队列从来没被消费过）。
-        return media.download_pending(limit=6, cookie=cookie or "")
+        started = int(time.time() * 1000)
+        n = media.download_pending(limit=6, cookie=cookie or "")
+        try:
+            # 刚下载完成的文件消息 → 推 file_ready，页面卡片即时变「已下载」
+            for gid, mid in file_settings.newly_ready(started):
+                _emit_threadsafe({"type": "file_ready", "gid": gid, "mid": mid})
+        except Exception as e:
+            log.debug("file_ready: %s", e)
+        return n
     except Exception as e:
         log.debug("download tick: %s", e)
         return 0
@@ -1070,6 +1078,8 @@ async def api_bootstrap(request):
                "model": ai.get("model") or ""},
         # 发送能力（没有 cookie / 演示模式 / 未配置群时前端不显示输入框）
         "send": _send_info(),
+        # 文件设置（自动下载 / 上限 / 点击未下载文件的行为；与桌面版同一套字段）
+        "file_settings": await run_in_threadpool(file_settings.read),
         # 版本与更新：version.json 由打包脚本写入；update 是缓存结果（不联网）
         "version": version.info(),
         "update": None if DEMO else update.cached(),
@@ -2760,12 +2770,106 @@ def _open_with_default_app(path: str) -> None:
     subprocess.Popen(["xdg-open", path])
 
 
+def _media_local_file(raw: str) -> Path | None:
+    """messages.media_local_path → 存在的本地文件（绝对路径或相对 media_root），越界返回 None。"""
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    try:
+        root = Path(CFG["media_root"]).resolve()
+        p = Path(raw)
+        if not p.is_absolute():
+            p = root / p
+        p = p.resolve()
+        p.relative_to(root)
+        return p if p.is_file() else None
+    except Exception:
+        return None
+
+
+def _download_attachment_sync(mid: str, gid: int, fid: str, url: str) -> str:
+    """「点击未下载的文件 → 下载后打开」：同步下载这条文件消息的附件并回写库，返回本地路径。"""
+    media = getattr(PIPELINE, "wmedia", None)
+    if media is None or not hasattr(media, "download_file"):
+        raise RuntimeError("下载组件不可用")
+    cookie, _src = settings.read_cookie()
+    try:
+        if cookie and hasattr(media, "set_cookie"):
+            media.set_cookie(cookie)
+    except Exception:
+        pass
+    res = media.download_file(fid, url, 5)
+    if not isinstance(res, dict) or res.get("status") != "done" or not res.get("local_path"):
+        raise RuntimeError("附件获取失败")
+    path = str(res["local_path"])
+    try:
+        import weibo_im.db as wdb
+        wdb.update_media_status(fid, "done", path, int(res.get("file_size") or 0), res.get("md5") or "")
+        wdb.update_message_media_local_path(mid, path)
+    except Exception as e:
+        log.debug("attachment db update: %s", e)
+    return path
+
+
+def _open_attachment_sync(mid: str):
+    """按消息 mid 打开文件附件（与桌面版 open_attachment 同口径）：本地有就打开；
+    本地没有时只有「点击未下载的文件=下载后打开」才先下载（手动下载不受自动下载上限限制）。"""
+    mid = str(mid or "").strip()
+    if not mid or len(mid) > 64:
+        return {"error": "附件不可用"}, 400
+    conn = store.connect_ro()
+    try:
+        row = conn.execute(
+            "SELECT gid, COALESCE(fid,'') AS fid, COALESCE(text,'') AS text, "
+            "COALESCE(media_local_path,'') AS media_local_path, "
+            "COALESCE(media_orig_url,'') AS media_orig_url "
+            "FROM messages WHERE mid=? AND media_type=5", (mid,)).fetchone()
+        known = bool(row) and conn.execute(
+            "SELECT 1 FROM groups WHERE gid=?", (row["gid"],)).fetchone() is not None
+    except Exception:
+        row, known = None, False
+    finally:
+        conn.close()
+    if not row or not known or not row["fid"]:
+        return {"error": "附件不可用"}, 404
+    gid, fid = int(row["gid"]), str(row["fid"])
+    url = str(row["media_orig_url"] or "")
+    local = _media_local_file(row["media_local_path"])
+    name = store._file_display_name(row["text"] or "", row["media_local_path"] or "", url)
+    if local is None:
+        if file_settings.read().get("click") != "open":
+            return {"error": "文件尚未下载，请另存为"}, 400
+        try:
+            path = _download_attachment_sync(mid, gid, fid, url)
+        except Exception as e:
+            return {"error": str(e) or "附件获取失败"}, 400
+        local = Path(path)
+        name = store._file_display_name(row["text"] or "", path, url)
+    ext = file_settings.file_ext(name)
+    stored = file_settings.file_ext(local.name)
+    if (not ext or not stored or ext in file_settings.BLOCKED_EXTS
+            or stored in file_settings.BLOCKED_EXTS):
+        return {"error": "此类型文件仅支持另存为"}, 403
+    try:
+        if ext in ("html", "htm", "xhtml"):
+            # HTML 交给默认浏览器（不依赖 .html 的文件关联，可能是编辑器）
+            webbrowser.open(local.resolve().as_uri())
+        else:
+            _open_with_default_app(str(local))
+    except Exception as e:
+        log.warning("open attachment failed: %s", e)
+        return {"error": f"打开失败：{e}"}, 500
+    return {"ok": True}, 200
+
+
 async def api_files_open(request):
-    """POST /api/files/open {url:"/media/<rel>?name=..."}
+    """POST /api/files/open {url:"/media/<rel>?name=..."} 或 {file_mid:"<mid>"}
 
     打开 media_root 下的本地文件，而不是让浏览器再下载一份副本（文件已经在
     media 目录里，下载只会多复制一份到默认下载目录）。只接受本机同源请求，
     且只允许 media_root 下的文件。
+
+    file_mid：按文件消息打开（文件设置：已下载直接打开；未下载且设置为「下载后打开」时先下载）。
     """
     if not _gs_request_ok(request):
         return JSONResponse({"error": "forbidden"}, status_code=403)
@@ -2773,6 +2877,9 @@ async def api_files_open(request):
         body = await request.json()
     except Exception:
         body = {}
+    if isinstance(body, dict) and body.get("file_mid") is not None:
+        payload, code = await run_in_threadpool(_open_attachment_sync, str(body.get("file_mid") or ""))
+        return JSONResponse(payload, status_code=code)
     raw = str((body if isinstance(body, dict) else {}).get("url") or "").strip()
     if not raw:
         return JSONResponse({"error": "缺少文件地址"}, status_code=400)
@@ -2797,6 +2904,24 @@ async def api_files_open(request):
         log.warning("open media file failed: %s", e)
         return JSONResponse({"error": f"打开失败：{e}"}, status_code=500)
     return JSONResponse({"ok": True})
+
+
+async def api_files_settings(request):
+    """POST /api/files/settings {auto, limit, click} → 保存并返回规范化后的文件设置。"""
+    if not _gs_request_ok(request):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    try:
+        saved = await run_in_threadpool(file_settings.save, body)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    except Exception as e:
+        log.warning("files/settings: %s", e)
+        return JSONResponse({"error": "保存失败"}, status_code=500)
+    return JSONResponse(saved)
 
 
 async def media_file(request):
@@ -4568,6 +4693,7 @@ routes = [
     Route("/api/explain", api_explain, methods=["POST"]),
     Route("/api/media", api_media_by_fid),
     Route("/api/files/open", api_files_open, methods=["POST"]),
+    Route("/api/files/settings", api_files_settings, methods=["POST"]),
     Route("/media/{path:path}", media_file),
     WebSocketRoute("/ws", ws_endpoint),
     Mount("/assets", app=StaticFiles(directory=str(FRONTEND_DIR))),

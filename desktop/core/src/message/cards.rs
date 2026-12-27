@@ -564,6 +564,56 @@ fn search_card(o: &Value, info: &Value) -> Option<Value> {
         "query": cut(&query, 200)
     }))
 }
+fn article_card(o: &Value, info: &Value) -> Option<Value> {
+    // 微博头条文章（object.object.object_type == "article"）：标题 / 发布时间 / 作者 /
+    // 摘要（summary 或 article_summary，可能为空）/ 封面，离线字段直接提取（与 Python 同口径）
+    let outer = &o["object"];
+    let inner = &outer["object"];
+    let is_article = s(&outer["object_type"]).trim().eq_ignore_ascii_case("article")
+        || s(&inner["object_type"]).trim().eq_ignore_ascii_case("article");
+    if !is_article {
+        return None;
+    }
+    let title = first(&[&inner["display_name"], &inner["title"]]).trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let desc = first(&[&inner["summary"], &inner["article_summary"]]).trim().to_owned();
+    let author = &inner["author"];
+    let author_name = first(&[&author["display_name"], &author["screen_name"]]).trim().to_owned();
+    let raw_uid = string(&author["id"]);
+    let raw_uid = raw_uid.trim();
+    let author_uid = if !raw_uid.is_empty() && raw_uid.chars().all(|c| c.is_ascii_digit()) {
+        raw_uid.to_string()
+    } else {
+        String::new()
+    };
+    let author_url = if author_uid.is_empty() {
+        String::new()
+    } else {
+        format!("https://weibo.com/u/{author_uid}")
+    };
+    let mut pic = s(&inner["image"]["url"]).trim().to_owned();
+    if pic.is_empty() {
+        pic = s(&inner["full_image"]["url"]).trim().to_owned();
+    }
+    let mut url = s(&inner["url"]).trim().to_owned();
+    let low = url.to_ascii_lowercase();
+    if !low.starts_with("http://") && !low.starts_with("https://") {
+        url = first(&[&info["url_long"], &o["url_ori"]]).trim().to_owned();
+    }
+    Some(json!({
+        "url": share(&url),
+        "title": cut(&title, 200),
+        "desc": cut(&desc, 500),
+        "pic": pic,
+        "kind": "article",
+        "author": author_name,
+        "author_uid": author_uid,
+        "author_url": author_url,
+        "created": s(&inner["create_at"]).trim(),
+    }))
+}
 fn card(o: &Value) -> Option<Value> {
     let info = &o["info"];
     let mut url = share(s(&o["url_ori"]));
@@ -593,6 +643,8 @@ fn card(o: &Value) -> Option<Value> {
         b
     } else if let Some(sc) = search_card(o, info) {
         sc
+    } else if let Some(ac) = article_card(o, info) {
+        ac
     } else {
         let mut fields = [
             first(&[&info["title"], &info["content_title"]]).into(),
@@ -600,13 +652,22 @@ fn card(o: &Value) -> Option<Value> {
             String::new(),
             url,
         ];
+        // 仅取分享对象本身的名称，避免把嵌套作者、图片的 display_name 当成标题。
+        let inner = &o["object"]["object"];
+        let name = first(&[&inner["title"], &inner["display_name"], &inner["title_main"]]).trim();
+        let summary = s(&inner["summary"]).trim();
+        if !name.is_empty() && (fields[0].trim().is_empty() || fields[0].trim() == summary) {
+            fields[0] = name.to_owned();
+        }
+        if fields[1].trim().is_empty() && !summary.is_empty() {
+            fields[1] = summary.to_owned();
+        }
         walk(o, 0, &mut fields);
         let [title, desc, pic, url] = fields;
-        let title = if title.is_empty() { &desc } else { &title };
-        if title.is_empty() && url.is_empty() {
+        if title.is_empty() && desc.is_empty() && url.is_empty() {
             return None;
         }
-        json!({"url":share(&url),"title":cut(title,200),"desc":cut(&desc,300),"pic":pic,"kind":"web"})
+        json!({"url":share(&url),"title":cut(&title,200),"desc":cut(&desc,300),"pic":pic,"kind":"web"})
     };
     card["platform"] = json!(reqwest::Url::parse(s(&card["url"]))
         .ok()
@@ -658,6 +719,22 @@ pub(super) fn fill(out: &mut Value, media: i64, d: &Value, raw: &Value, objects:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_cards_keep_name_and_summary_separate() {
+        let mut obj = json!({"info":{"url_long":"https://book.douban.com/subject/123/"},
+            "object":{"object":{"display_name":"书名","summary":"副标题 / 作者 / 出版社"}}});
+        let c = card(&obj).unwrap();
+        assert_eq!(c["title"], "书名");
+        assert_eq!(c["desc"], "副标题 / 作者 / 出版社");
+        obj["info"]["url_long"] = json!("https://movie.douban.com/subject/123/");
+        obj["object"]["object"]["display_name"] = json!("片名");
+        assert_eq!(card(&obj).unwrap()["title"], "片名");
+        obj["info"]["url_long"] = json!("https://example.org/page");
+        assert_eq!(card(&obj).unwrap()["title"], "片名");
+        obj["object"]["object"]["display_name"] = json!("");
+        assert_eq!(card(&obj).unwrap()["title"], "");
+    }
 
     #[test]
     fn inline_links_keep_video_topic_and_skip_mentions_and_scripts() {
@@ -780,5 +857,38 @@ mod tests {
         let c = card(&o).expect("card");
         assert_eq!(s(&c["kind"]), "search");
         assert_eq!(s(&c["title"]), "芯片法案");
+    }
+
+    #[test]
+    fn weibo_article_card_exposes_title_time_author_and_summary() {
+        let o = serde_json::json!({
+            "url_ori": "http://t.cn/AX8wrB61",
+            "info": {"url_long": "http://weibo.com/p/2309405380449886667130", "title": "", "description": ""},
+            "object": {
+                "object_type": "article",
+                "object": {
+                    "object_type": "article",
+                    "display_name": "灵气是一种穿透力\n",
+                    "create_at": "2026-12-26 18:57:59",
+                    "summary": "",
+                    "image": {"url": "https://wx2.sinaimg.cn/wap720/cov.jpg"},
+                    "author": {"id": 1645820930, "display_name": "吴苏媚"},
+                    "url": "https://weibo.com/ttarticle/p/show?id=2309405380449886667130"
+                }
+            }
+        });
+        let c = card(&o).expect("card");
+        assert_eq!(s(&c["kind"]), "article");
+        assert_eq!(s(&c["title"]), "灵气是一种穿透力");
+        assert_eq!(s(&c["created"]), "2026-12-26 18:57:59");
+        assert_eq!(s(&c["desc"]), "");
+        assert_eq!(s(&c["author"]), "吴苏媚");
+        assert_eq!(s(&c["author_uid"]), "1645820930");
+        assert_eq!(s(&c["author_url"]), "https://weibo.com/u/1645820930");
+        assert_eq!(s(&c["pic"]), "https://wx2.sinaimg.cn/wap720/cov.jpg");
+        assert_eq!(s(&c["url"]), "https://weibo.com/ttarticle/p/show?id=2309405380449886667130");
+        let mut o2 = o.clone();
+        o2["object"]["object"]["summary"] = serde_json::json!("文章摘要正文");
+        assert_eq!(s(&card(&o2).unwrap()["desc"]), "文章摘要正文");
     }
 }

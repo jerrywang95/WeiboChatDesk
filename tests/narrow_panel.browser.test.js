@@ -65,7 +65,7 @@ function runChrome(url, profileDir) {
 }
 
 function parseResult(dom) {
-  const m = /<pre id="np-result">([\s\S]*?)<\/pre>/.exec(dom);
+  const m = /<pre id="np-result"[^>]*>([\s\S]*?)<\/pre>/.exec(dom);
   if (!m) return null;
   const txt = m[1].replace(/&quot;/g, '"').replace(/&amp;/g, "&")
     .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'");

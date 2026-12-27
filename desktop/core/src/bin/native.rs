@@ -190,7 +190,7 @@ async fn api(
     let ai_route = route == "ai/settings";
     let write = matches!(
         route.as_str(),
-        "read" | "quote_resolve" | "sync" | "ws_kick" | "files/open" | "view_state"
+        "read" | "quote_resolve" | "sync" | "ws_kick" | "files/open" | "files/settings" | "view_state"
             | "profile-ai/update"
     ) || route == "groups/settings" && method == Method::POST;
     if storage_route || ai_route {

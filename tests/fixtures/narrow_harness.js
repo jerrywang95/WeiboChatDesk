@@ -133,6 +133,8 @@
     if (!pre) {
       pre = document.createElement("pre");
       pre.id = "np-result";
+      // 布局测量期间也可能写入告警，避免结果文本撑宽页面。
+      pre.hidden = true;
       document.body.appendChild(pre);
     }
     pre.textContent = JSON.stringify(RES);

@@ -123,7 +123,7 @@ fn image_file(name: &str) -> bool {
         )
     })
 }
-fn filename(text: &str, path: &str, url: &str) -> String {
+pub(crate) fn filename(text: &str, path: &str, url: &str) -> String {
     let title = basename(text.trim().strip_prefix("[文件]").unwrap_or(text).trim());
     if ext(title) {
         return title.to_string();
@@ -486,6 +486,10 @@ pub fn display(
                     }
                     out["kind"] = json!("file");
                     out["file"] = json!({"name":name,"url":url,"local":!local.is_empty(),"size":size});
+                    #[cfg(windows)]
+                    if !mid.is_empty() {
+                        out["file"]["file_mid"] = json!(mid);
+                    }
                 }
             }
             16 => out["kind"] = json!("redpacket"),

@@ -94,6 +94,8 @@ function parseResult(dom) {
     assert.notStrictEqual(d.linkColor, d.descColor, "链接颜色应与正文灰色不同（链接色）：" + d.linkColor + " vs " + d.descColor);
     assert.strictEqual(d.linkDecoration, "none", "链接默认不应带下划线：" + d.linkDecoration);
     assert(d.hasVideo, "补到 video 后卡片里仍应有播放器（.c-video）");
+    assert(d.positioned, "原博视频应仅出现一次，位于原博正文下方");
+    assert(d.autoCover && d.inlinePlayer, "仅视频原博自动显示封面，点击后才就地播放 "+JSON.stringify(d));
     assert(d.descText.indexOf("Michael Baylor（@michaelbaylor）") >= 0, "其余正文不能丢：" + d.descText);
     assert(d.descText.indexOf("Steed的围脖的微博视频") >= 0, "链接文字仍在正文里：" + d.descText);
     console.log("OK card_inline_link browser");

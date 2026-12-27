@@ -136,6 +136,14 @@
         ["night", "晚安消息", "晚安 / 晚上好 / 安安…"],
       ],
     },
+    {
+      id: "content", title: "按内容减弱（自定义）",
+      note: "按消息正文匹配：整条等于节日祝福语，或正文包含任一关键词，就套用对应档位；列表为空时不生效。",
+      rows: [
+        ["content:festival", "固定节日祝福语", "APP 节日按钮发出的整句祝福语：整条完全一致才命中（忽略首尾空白 / 换行）"],
+        ["content:keyword", "关键词过滤", "正文包含下面任意一个关键词就命中（英文不分大小写）"],
+      ],
+    },
   ];
   const PRESENT_LABEL = {
     "greet": "打招呼信息", "night": "晚安消息", "rp:thanks": "红包感谢",
@@ -145,6 +153,7 @@
     "sys:title:dragon": "龙王提醒", "sys:title:koi": "锦鲤提醒", "sys:title:other": "称号提醒",
     "sys:mute": "全员禁言提醒", "sys:checkin": "签到提醒", "sys:weibo": "微博分享",
     "recall": "撤回提醒", "sys:other": "系统提示",
+    "content:festival": "节日祝福语", "content:keyword": "关键词消息",
   };
   function presentLabelOf(cat) {
     if (String(cat || "").indexOf("blk:") === 0) return "黑名单消息";
@@ -153,6 +162,8 @@
   function presentDefaultTier(k) {
     if (k === "greet" || k === "night") return "fold";       // 连续多条问候默认折叠
     if (k === "rp:thanks") return "compact";                 // 红包感谢语默认精简
+    if (k === "content:festival") return "fold";             // 节日祝福语默认折叠
+    if (k === "content:keyword") return "capsule";           // 关键词命中默认收成胶囊
     return "capsule";                                        // 系统 / 红包 / 撤回等默认胶囊
   }
   function presentDefaults() {
@@ -160,7 +171,8 @@
     PRESENT_SECTIONS.forEach((sec) => sec.rows.forEach(([k]) => { reduce[k] = presentDefaultTier(k); }));
     const optimize = {};
     PRESENT_OPT_DEFS.forEach(([k]) => { optimize[k] = "enhanced"; });
-    return { v: 5, reduce, enhance: { ownerBubble: true, antiRecall: true }, optimize };
+    return { v: 6, reduce, enhance: { ownerBubble: true, antiRecall: true }, optimize,
+      custom: { festival: [], keyword: [] } };
   }
   function presentAllowedMap() {
     const m = {};
@@ -171,7 +183,8 @@
     const def = presentDefaults();
     let raw = null;
     try { raw = JSON.parse(localStorage.getItem(PRESENT_LS) || "null"); } catch (e) { raw = null; }
-    if (!raw || typeof raw !== "object" || !(Number(raw.v) === 3 || Number(raw.v) === 4 || Number(raw.v) === 5)) return def;
+    const ver = raw && typeof raw === "object" ? Number(raw.v) : 0;
+    if (!(ver === 3 || ver === 4 || ver === 5 || ver === 6)) return def;
     const src = raw;
     const allow = presentAllowedMap();
     const reduce = {};
@@ -181,28 +194,45 @@
     });
     const enh = src.enhance && typeof src.enhance === "object" ? src.enhance : {};
     const optimize = {};
-    if (Number(src.v) === 5) {
+    if (ver === 5 || ver === 6) {
       const opt = src.optimize && typeof src.optimize === "object" ? src.optimize : {};
       PRESENT_OPT_DEFS.forEach(([k]) => {
         const v = opt[k];
         optimize[k] = PRESENT_OPT_MODES.indexOf(v) >= 0 ? v : "enhanced";
       });
-    } else if (Number(src.v) === 3) {
+    } else if (ver === 3) {
       // v3 是布尔开关（true=我们的增强）：保留用户显式关掉的项，其余用优化。
       const opt = src.optimize && typeof src.optimize === "object" ? src.optimize : {};
       PRESENT_OPT_DEFS.forEach(([k]) => { optimize[k] = opt[k] === false ? "official" : "enhanced"; });
     } else {
-      // v4 默认「官方」是上一版的默认口径，升级 v5 统一回到默认「优化」；五档/加强设置保留。
+      // v4 默认「官方」是上一版的默认口径，升级后统一回到默认「优化」；五档/加强设置保留。
       PRESENT_OPT_DEFS.forEach(([k]) => { optimize[k] = "enhanced"; });
     }
-    return { v: 5, reduce, enhance: {
+    // v6 新增「按内容减弱」自定义列表（festival=整条祝福语，keyword=关键词）；v5 及更早为空
+    const custom = { festival: [], keyword: [] };
+    if (ver === 6 && src.custom && typeof src.custom === "object") {
+      ["festival", "keyword"].forEach((k) => {
+        const arr = Array.isArray(src.custom[k]) ? src.custom[k] : [];
+        const out = [], seen = {};
+        arr.forEach((x) => {
+          const t = String(x == null ? "" : x).trim();
+          if (!t) return;
+          const low = t.toLowerCase();
+          if (seen[low]) return;
+          seen[low] = 1;
+          out.push(t);
+        });
+        custom[k] = out;
+      });
+    }
+    return { v: 6, reduce, enhance: {
       ownerBubble: enh.ownerBubble === undefined ? true : !!enh.ownerBubble,
       antiRecall: enh.antiRecall === undefined ? true : !!enh.antiRecall,
-    }, optimize };
+    }, optimize, custom };
   }
   function writePresent() {
     try {
-      S.present.v = 5;
+      S.present.v = 6;
       localStorage.setItem(PRESENT_LS, JSON.stringify(S.present));
     } catch (e) {}
   }
@@ -229,6 +259,60 @@
     const o = (S.present && S.present.optimize) || {};
     const v = o[key];
     return PRESENT_OPT_MODES.indexOf(v) >= 0 ? v : "enhanced";   // 展示优化默认「优化」
+  }
+
+  // ── 按内容减弱（自定义）：固定节日祝福语（整条相等）/ 关键词过滤（包含）────
+  // 只存本机 wcd.present.custom：festival=整条祝福语数组，keyword=关键词数组；列表为空时不生效。
+  function presentCustomNorm(s) {
+    return String(s == null ? "" : s).replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
+  }
+  function presentCustomParse(key, raw) {
+    const src = String(raw == null ? "" : raw);
+    const parts = key === "festival" ? src.split(/\r?\n/) : src.split(/[\r\n,，、;；]+/);
+    const out = [], seen = {};
+    parts.forEach((x) => {
+      const t = key === "festival" ? presentCustomNorm(x) : String(x == null ? "" : x).replace(/\u00a0/g, " ").trim();
+      if (!t) return;
+      const low = t.toLowerCase();
+      if (seen[low]) return;
+      seen[low] = 1;
+      out.push(t);
+    });
+    return out;
+  }
+  let PR_CUSTOM_CACHE = null;
+  function presentCustomRules() {
+    const c = (S.present && S.present.custom) || {};
+    const fv = Array.isArray(c.festival) ? c.festival : [];
+    const kw = Array.isArray(c.keyword) ? c.keyword : [];
+    const sig = fv.join("\u0001") + "\u0002" + kw.join("\u0001");
+    if (PR_CUSTOM_CACHE && PR_CUSTOM_CACHE.sig === sig) return PR_CUSTOM_CACHE;
+    const fest = Object.create(null);
+    fv.forEach((x) => { const n = presentCustomNorm(x); if (n) fest[n] = 1; });
+    const kws = [];
+    kw.forEach((x) => { const t = String(x || "").trim().toLowerCase(); if (t) kws.push(t); });
+    PR_CUSTOM_CACHE = { sig, fest, kws };
+    return PR_CUSTOM_CACHE;
+  }
+  // 一条消息命中的「按内容减弱」分类（"" = 不命中）；黑名单在 renderMsg 里另行覆盖
+  function presentCustomCategory(m) {
+    if (!m) return "";
+    const kind = String(m.kind || "normal");
+    if (kind === "system" || kind === "recall" || kind === "redpacket") return "";
+    if (m.template || Number(m.msg_type || 0) === 100) return "";
+    if (Number(m.sender_id || 0) === FRAUD_SENDER_ID) return "";
+    const c = (S.present && S.present.custom) || {};
+    if (!((c.festival && c.festival.length) || (c.keyword && c.keyword.length))) return "";
+    const raw = m.own_text != null ? String(m.own_text) : String(m.text || "");
+    const norm = presentCustomNorm(raw);
+    if (!norm) return "";
+    const R = presentCustomRules();
+    if (R.fest[norm]) return "content:festival";
+    if (R.kws.length) {
+      const low = norm.toLowerCase();
+      for (let i = 0; i < R.kws.length; i++) if (low.indexOf(R.kws[i]) >= 0) return "content:keyword";
+    }
+    return "";
   }
 
   // ── 状态 ────────────────────────────────────────────────
@@ -286,7 +370,6 @@
     chatBg: null,             // 聊天背景 {global:{mode,color,image}, groups:{gid:{...}}}（稍后从 localStorage 读）
     stTab: "appearance",      // 设置面板当前分类
     stBgTarget: "",           // 聊天背景当前编辑对象：__global__ 或 gid
-    stRuleGid: "",            // 通知与过滤里当前编辑的群（提醒规则 / 黑名单）
     attOv: new Map(),         // "gid:mid" -> 最新表态（WS 推送覆盖；[]=明确清除；有上限）
     attMine: new Map(),       // "gid:mid" -> Set(表态名)：本会话里自己点过的表态（用于再点取消）
     jumpStack: [],            // 引用跳转返回栈（帧=来源视图快照：items/锚点/模式/气泡状态）
@@ -466,7 +549,7 @@
   // 实时文件消息先入库、后下载：下载完成前只有「分享文件」占位文本，没有扩展名。
   // 这时显示「文件接收中…」，等 /api/bymids 拿到落盘名后自动换成真实卡片。
   function filePending(f) {
-    if (!f || f.local || f._giveUp) return false;
+    if (!f || f.local || f._giveUp || (f.file_mid && f._info?.name)) return false;
     const n = String(f.name || "").trim();
     return !n || n === "未命名文件" || !/\.[A-Za-z0-9]{1,8}$/.test(n);
   }
@@ -692,7 +775,7 @@
     pv.src = src;
     ratioProbeHost.appendChild(pv);
   }
-  function videoCard(m, v) {
+  function videoCard(m, v, onPlay = null) {
     const d = el("div", "m-video-card");
     const cover = el("div", "v-cover");
     if (v.cover) {
@@ -730,7 +813,8 @@
       // 已经有播放器就别再重建：否则点一下画面/进度条就会把 video 整个换掉、进度归零，
       // 30 秒的视频看起来就像「播完又自动从头开始」。
       if (d.querySelector("video")) return;
-      startVideo(d, v, m);
+      if (onPlay) onPlay(d);
+      else startVideo(d, v, m);
     });
     return d;
   }
@@ -1033,7 +1117,19 @@
     youtube: ["YouTube", "yt"],
     douyin: ["抖音", "dy"],
     github: ["GitHub", "gh"],
+    douban: ["豆瓣", "douban"],
+    doubanBook: ["豆瓣图书", "douban"],
+    doubanMovie: ["豆瓣电影", "douban"],
+    doubanMusic: ["豆瓣音乐", "douban"],
   };
+  function doubanPlatform(host) {
+    const h = String(host || "").toLowerCase().replace(/\.$/, "");
+    if (!/(^|\.)douban\.com$/.test(h)) return "";
+    if (h === "book.douban.com") return "doubanBook";
+    if (h === "movie.douban.com") return "doubanMovie";
+    if (h === "music.douban.com") return "doubanMusic";
+    return "douban";
+  }
   // 链接归一化键（只用于「正文短链 → 平台品牌标签 / 展开长链」的平台记忆，不用于多链接去重）：
   // · 只把主机名转小写（域名不分大小写）；路径与查询参数保留原始大小写 —— t.cn 短码、xhslink 码、
   //   B 站 BV 号、YouTube v=、微信 sn 都区分大小写。
@@ -1075,9 +1171,14 @@
     const arr = m && Array.isArray(m.links) ? m.links : null;
     if (!arr || !arr.length) return;
     arr.forEach((it) => {
-      if (!it || !LINK_BADGE[it.p]) return;
+      if (!it) return;
+      let p = it.p;
+      if (!LINK_BADGE[p]) {
+        try { p = doubanPlatform(new URL(it.l || it.u).hostname); } catch (_) { return; }
+        if (!p) return;
+      }
       const k = linkKey(it.u) || linkKey(it.l);
-      if (k) LINK_PLAT.set(k, { p: it.p, l: it.l || "" });
+      if (k) LINK_PLAT.set(k, { p, l: it.l || "" });
     });
     while (LINK_PLAT.size > LINK_PLAT_MAX) LINK_PLAT.delete(LINK_PLAT.keys().next().value);
   }
@@ -1318,6 +1419,7 @@
   function basicFileEl(f) {
     const a = el("a", "m-file basic");
     if (f && f.url) { a.href = f.url; a.target = "_blank"; a.rel = "noopener"; }
+    if (f?.file_mid) bindAttachment(a, f, f._info?.name || f.name);
     a.textContent = "📄 " + ((f && f.name) || "文件");
     return a;
   }
@@ -1504,6 +1606,10 @@
   function fileClickAction(f, viewable, name) {
     if (!f || !f.url) return "";
     const label = String(name || f.name || "");
+    if (f.file_mid && S.fileSettings && !/\.(png|jpe?g|gif|webp|bmp|ico|svg|avif|heic|heif|tiff?|mp4|webm|m4v|mov|avi|mkv|flv|wmv|mpe?g|3gp|m2ts)$/i.test(label.trim())) {
+      if (fileOpenUnsafe(label) || !/\.[a-z0-9]{1,8}$/i.test(label.trim())) return "save";
+      return f.local ? "local" : (S.fileSettings?.click === "open" ? "download-open" : "save");
+    }
     // 本地 PDF 交给系统默认程序打开：不经过浏览器，下载软件（IDM 等连 fetch 都截）
     // 没有插手的余地。在线 PDF 才走应用内预览。
     if (viewable) return (f.local && isPdfName(label)) ? "open" : "tab";
@@ -1516,6 +1622,8 @@
     if (!f || !f.url) return "文件尚未保存到本地";
     const label = String(name || f.name || "");
     const action = fileClickAction(f, viewable, label);
+    if (action === "local") return "已下载 · 点击用默认程序打开";
+    if (action === "download-open") return "点击下载后用默认程序打开";
     if (action === "tab") {
       // PDF 走应用内预览（openPdfPreview）：提示语跟真实动作对齐
       if (isPdfName(label)) return f.local ? "本地文件 · 点击预览" : "在线获取 · 点击预览";
@@ -1524,6 +1632,51 @@
     if (action === "open") return isPdfName(label) ? "本地文件 · 用本机程序打开" : "本地文件 · 点击打开";
     if (f.local) return canSaveAs ? "本地文件 · 点击另存为" : "本地文件 · 点击下载";
     return canSaveAs ? "在线获取 · 点击另存为" : "在线获取 · 点击下载";
+  }
+  const openingAttachments = new Set();
+  function bindAttachment(a, f, name) {
+    if (!f.file_mid || !f.url || !S.fileSettings) return false;
+    const viewable = fileViewable(name);
+    const action = fileClickAction(f, viewable, name);
+    if (action === "tab" || action === "open") return false;
+    a.title = fileClickHint(f, viewable, typeof window.showSaveFilePicker === "function", name);
+    if (viewable) { a.target = "_blank"; a.rel = "noopener"; }
+    else a.setAttribute("download", name || "download");
+    a.addEventListener("click", (ev) => {
+      if (ev.defaultPrevented || ev.button > 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      ev.preventDefault();
+      if (fileClickAction(f, viewable, name) === "save") saveFileAs({...f,name});
+      else openAttachment(f);
+    });
+    return true;
+  }
+  async function openAttachment(f) {
+    const mid = f.file_mid;
+    if (openingAttachments.has(mid)) return;
+    openingAttachments.add(mid);
+    try {
+      if (!f.local) toast("正在下载文件…");
+      await api("/api/files/open", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({file_mid:mid}),
+      });
+    } catch (e) {
+      toast("打开失败：" + (e?.message || e), 3600);
+    } finally {
+      openingAttachments.delete(mid);
+      if (!f.local) refreshAttachment(mid).catch(() => {});
+    }
+  }
+  async function refreshAttachment(mid) {
+    const instance = S.instance;
+    const items = (await api("/api/bymids?mids="+encodeURIComponent(mid))).items || [];
+    if (instance !== S.instance) return;
+    const row = items.find(x => String(x.mid) === String(mid));
+    if (row?.file?.local) syncFileReady(row);
+    else if (row?.kind === "image" && row.images?.length) {
+      const msg = S.items.find(m => String(m.mid) === String(mid));
+      if (msg?.file) syncFileBecameImage(msg, row);
+    }
   }
   // 本地文件：交给后端用系统默认程序打开。服务只接受本机同源请求，
   // 且只允许 media_root 下的文件。
@@ -1584,7 +1737,9 @@
       a.title = "文件正在下载，完成后自动显示文件名";
     } else if (f.url) {
       a.href = f.url;
-      if (viewable) {
+      if (bindAttachment(a, f, displayName)) {
+        // 桌面端按文件设置处理。
+      } else if (viewable) {
         const isPdf = isPdfName(displayName);
         // 已经落盘的 PDF：交给系统默认程序打开（后端 os.startfile），浏览器完全不参与，
         // IDM 这类连 fetch 都截的下载软件也就无从下手。在线 PDF 才走应用内 blob 预览。
@@ -1907,6 +2062,21 @@
     });
     return b;
   }
+  function cardHeading(bd, c, extras, title) {
+    const badge = '<span class="c-badge' + (bd.cls ? " "+bd.cls : "") + '">' + esc(bd.text) + '</span>';
+    if (!bd.isWb && !bd.isSearch && title) {
+      return '<div class="c-top">' + badge +
+        '<span class="c-title c-link-title">' + esc(title) + '</span></div>' +
+        (extras ? '<div class="c-link-meta">' + extras + '</div>' : "");
+    }
+    if (bd.isSearch) {
+      const q = c.query || c.title || "";
+      return '<div class="c-top">' + badge +
+        (q ? '<span class="c-title c-search-q">' + esc(q) + '</span>' : "") + '</div>';
+    }
+    return '<div class="c-top">' + badge + extras + '</div>' +
+      (title ? '<div class="c-title">' + esc(title) + '</div>' : "");
+  }
   function basicCardEl(c) {
     const curl = c && c.url ? shareHttpsUrl(c.url) : "";
     const a = el("a", "m-card basic");
@@ -1914,12 +2084,11 @@
     let host = "";
     try { host = curl ? new URL(curl).hostname : ""; } catch (e) {}
     const bd = cardBadge(c || {}, host);
-    const badge = bd.text, badgeCls = bd.cls ? " " + bd.cls : "";
+    if (bd.isSearch) a.classList.add("searchcard");
     const title = c && c.title && c.title !== host ? c.title : "";
     const desc = c && c.desc ? shortTextExcerpt(c.desc, 120) : "";
-    a.innerHTML = `<div class="c-main"><div class="c-top"><span class="c-badge${badgeCls}">${esc(badge)}</span>` +
-      `${c && (c.account || c.author) ? `<span class="c-byline">${esc(c.account || c.author)}</span>` : ""}</div>` +
-      `${title ? `<div class="c-title">${esc(title)}</div>` : ""}` +
+    const extra = c && (c.account || c.author) ? `<span class="c-byline">${esc(c.account || c.author)}</span>` : "";
+    a.innerHTML = `<div class="c-main">${cardHeading(bd,c,extra,title)}` +
       `${desc ? `<div class="c-desc">${esc(desc)}</div>` : ""}` +
       `${host ? `<div class="c-url">${esc(host)}</div>` : ""}</div>`;
     return a;
@@ -1947,7 +2116,8 @@
     const recalledSys = recalledAsSystem(m);
     const sysNode = m.kind === "system" || m.kind === "recall" || m.kind === "redpacket" || recalledSys;
     let pcat = recalledSys ? "recall" : presentCategory(m);
-    const blkMode = (!sysNode && !SC_STATIC && typeof blkEffectiveMode === "function")
+    // 黑名单按发言人覆盖（撤回通知也跟随黑名单：blkEffectiveMode 里只豁免系统 / 红包）
+    const blkMode = (!SC_STATIC && typeof blkEffectiveMode === "function")
       ? (blkEffectiveMode(m) || "") : "";
     if (blkMode) pcat = "blk:" + blkMode + ":" + String(m.sender_id || 0);
     wrap.dataset.pcat = pcat;
@@ -2169,10 +2339,7 @@
         try { host = curl ? new URL(curl).hostname : ""; } catch (e) {}
         const bd = cardBadge(c, host);
         const isWb = bd.isWb, isWx = bd.isWx, isSearch = bd.isSearch;
-        const badge = bd.text;
-        const badgeCls = bd.cls ? " " + bd.cls : "";
-        const byline = c.account || c.author
-          || (isWb || isWx || isSearch ? "" : (c.title && c.title !== host ? c.title : ""));
+        const byline = c.account || c.author || "";
         const byUrl = byline ? weiboUserUrl(byline, c.author_uid, c.author_url, isWb) : "";
         const bylineHtml = byline
           ? (byUrl
@@ -2181,9 +2348,12 @@
           : "";
         // 博文发布时间：只有微博卡片能拿到（库内 status.created_at / 联网补全），解析不出不显示
         const pub = isWb ? pubTimeText(c.created) : "";
+        // 微博文章卡片要露出标题（微博博文卡片没有独立标题，正文就是博文）
+        const headTitle = c.kind === "article" ? (c.title || "")
+          : (!isWb && c.title !== byline ? c.title : "");
         a.innerHTML = `<div class="c-main">
-            <div class="c-top"><span class="c-badge${badgeCls}">${esc(badge)}</span>${bylineHtml}${pub ? `<span class="c-time">${esc(pub)}</span>` : ""}</div>
-            ${!isWb && c.title && c.title !== byline ? `<div class="c-title${isSearch ? " c-search-q" : ""}">${esc(c.title)}</div>` : ""}
+            ${cardHeading(bd,c,bylineHtml + (pub ? `<span class="c-time">${esc(pub)}</span>` : ""),
+              headTitle)}
             ${c.desc && !(c.rt && c.desc.trim() === "转发微博") ? `<div class="c-desc">${textRichHtml(c.desc, { noLinks: true, links: c.links, noMention: !isWb }, m)}</div>` : ""}
             ${picsHTML(cardPics)}
             ${rtHTML(c.rt)}
@@ -2191,21 +2361,12 @@
           </div>${pic}`;
         if (isWb) decorateWeiboLinks(a);
         bindThumbs(a);
-        if (c.video && c.video.play) attachCardVideo(a, c.video, m);   // 离线 status 自带 page_info 时直接可播
-        const rtl = a.querySelector(".c-rt-link");
-        if (rtl) rtl.addEventListener("click", (e) => {
-          e.preventDefault(); e.stopPropagation();
-          window.open(shareHttpsUrl(rtl.dataset.rtUrl), "_blank", "noopener");
-        });
-        const rtv = a.querySelector(".c-rt-video");
-        if (rtv) rtv.addEventListener("click", (e) => {
-          e.preventDefault(); e.stopPropagation();
-          rtPlayVideo(rtv);
-        });
+        attachPostVideos(a, c, c, m);
+        bindOriginalLink(a);
         pbody.appendChild(a);
         if (!SC_STATIC && !isSearch) {      // 卡片是静态快照/搜索卡片：不做链接预览/视频探测，避免无谓请求与 DOM 变动
           enhanceCard(a, c, isWb, m);
-          probeRtVideos(a);   // 原博视频 chip：先探明再决定显不显示
+          probeRtVideos(a);
         }
       });
       }
@@ -2353,7 +2514,6 @@
       if (acts.children.length) wrap.appendChild(acts);
     }
     scheduleQuoteResolve();
-    if (!SC_STATIC) watchBubble(wrap);
     return wrap;
   }
 
@@ -2447,10 +2607,10 @@
     const rtUrl = shareHttpsUrl(rt.url);
     const pics = (rt.pics || []).filter((p) => p && p.thumb);
     const hasTcn = /https?:\/\/t\.cn\/\w+/.test(rt.text || "");   // 视频原博通常带 t.cn 视频链接
-    // 这个 chip 默认藏着：渲染后由 probeRtVideos() 去探一下，确认是视频才显示。
+    // 探测标记不占位，只有确认可播放后才挂载预览。
     // 只凭「正文里有 t.cn」就当视频会骗人（实测 24 条里 10 条不是视频：文章/已删/无权限）。
     const acts = depth > 0 ? "" : (
-      (hasTcn && rtUrl ? `<span class="c-rt-video" hidden data-rt-url="${esc(rtUrl)}" title="解析并播放原博视频">▶ 原博视频</span>` : "") +
+      ((hasTcn || rt.has_video) && rtUrl && !rt.video?.play ? `<span class="c-rt-video" hidden data-rt-url="${esc(rtUrl)}"></span>` : "") +
       (rtUrl ? `<span class="c-rt-link" data-rt-url="${esc(rtUrl)}" title="在新标签打开原博">原博 ↗</span>` : ""));
     const rtPub = pubTimeText(rt.created);
     const nested = depth < 4 ? rtHTML(rt.rt, depth + 1) : "";
@@ -2508,7 +2668,7 @@
         // 视频缩略图/播放器自己处理（就地播放）；只放过真正的视频区域。
         // 不能用整个 .c-video：它是占满卡片宽度的块容器，缩略图右侧同高的空白
         // 也属于 .c-video，点那里既不会播放也不该“没反应”——那应当打开原博。
-        if (clickWithin(e, ".m-video-card, .m-video-box, .c-rt-player, .c-video video, .mention, .c-user-link, .c-inline-link")) return;
+        if (clickWithin(e, ".m-video-card, .m-video-box, .c-rt-player, .c-video video, .mention, .c-user-link, .c-inline-link, .c-more")) return;
         window.open(shareHttpsUrl(url), "_blank", "noopener");
       });
     }
@@ -2531,22 +2691,57 @@
     if (v.title) d.title = v.title;
     return d;
   }
-  function attachCardVideo(cardEl, v, m) {
+  function bindOriginalLink(cardEl) {
+    const rtl = cardEl.querySelector(".c-rt-link");
+    if (rtl) rtl.addEventListener("click", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      window.open(shareHttpsUrl(rtl.dataset.rtUrl), "_blank", "noopener");
+    });
+  }
+  function attachPostVideos(cardEl, card, data, m) {
+    // 联网返回的 page_info 有时把原博视频挂在转发层。按原博标记定位，
+    // 不因转发正文中恰好有短链就移动独立视频。
+    let parent = cardEl.querySelector(".c-main");
+    let owner = null, local = card.rt, remote = data.rt;
+    while (parent && local) {
+      const box = parent.querySelector(":scope > .c-rt");
+      if (!box) break;
+      const video = local.video?.play ? local.video : remote?.video;
+      if (video?.play || local.has_video || remote?.has_video) owner = box;
+      if (video?.play) attachCardVideo(cardEl, video, m, box);
+      parent = box;
+      local = local.rt;
+      remote = remote?.rt;
+    }
+    if (!data.video?.play) return cardEl;
+    return attachCardVideo(cardEl, data.video, m, card.has_video ? null : owner);
+  }
+  function attachCardVideo(cardEl, v, m, owner = null) {
     if (!cardEl || !v || !v.play) return cardEl;
-    if (cardEl.querySelector(".c-video")) return cardEl;
     cardEl = unlinkCard(cardEl);
     const main = cardEl.querySelector(".c-main");
     if (!main) return cardEl;
+    const outer = main.querySelector(":scope > .c-video");
+    if (owner) {
+      if (outer?._rtPlay === v.play) outer.remove();
+      if (owner.querySelector(":scope > .c-video, :scope > .m-video-card, :scope > .c-rt-player")) return cardEl;
+      owner.querySelector(":scope > .c-rt-head .c-rt-video")?.remove();
+    } else if (outer) return cardEl;
     const box = el("div", "c-video");
+    // 外层预览和原博探测可能以任意顺序返回同一个视频。
+    if (!owner && [...main.querySelectorAll(".c-rt .c-video, .c-rt .m-video-card, .c-rt .c-rt-player")]
+        .some(node => node._rtPlay === v.play)) return cardEl;
     const d = cardVideoEl(m, v);
     if (!d) return cardEl;
+    box._rtPlay = v.play;
     box.appendChild(d);
-    const ref = main.querySelector(".c-pics") || main.querySelector(".c-rt") || main.querySelector(".c-url");
-    main.insertBefore(box, ref || null);
+    const target = owner || main;
+    const ref = target.querySelector(":scope > .c-pics, :scope > .c-rt, :scope > .c-url");
+    target.insertBefore(box, ref);
     return cardEl;
   }
 
-  // 原博视频 chip 的「先探测再显示」：队列 + 4 并发，别一次打十几个请求
+  // 原博视频确认后才展示封面，探测队列最多 4 并发。
   const RTV_QUEUE = [];
   let RTV_RUNNING = 0;
   function probeRtVideos(root) {
@@ -2568,14 +2763,33 @@
       });
     }
   }
+  function rtCover(value) {
+    const raw = typeof value === "string" ? value : value?.url;
+    if (typeof raw !== "string") return "";
+    const s = raw.trim();
+    if (s.startsWith("/api/proxy?")) return s;
+    if (/^[a-zA-Z0-9]{10,}$/.test(s)) return "https://wx1.sinaimg.cn/large/" + s + ".jpg";
+    return shareHttpsUrl(s.startsWith("//") ? "https:" + s : s);
+  }
   async function rtvProbe(chip) {
     const url = shareHttpsUrl(chip.dataset.rtUrl);
     if (!url) return;
     const apply = (r) => {
-      if (!chip.isConnected || !r || !r.video || !r.play) return;   // 不是视频：chip 一直藏着
-      const dur = Math.floor(Number(r.duration) || 0);
-      if (dur) chip.title = `播放原博视频（${Math.floor(dur / 60)}:${String(dur % 60).padStart(2, "0")}）`;
-      chip.hidden = false;
+      if (!chip.isConnected || !r?.ok || !r.video || !r.play) return;
+      const box = chip.closest(".c-rt");
+      if (!box) return;
+      const outer = box.closest(".c-main")?.querySelector(":scope > .c-video");
+      if (outer?._rtPlay === r.play) {
+        chip.remove();
+        box.insertBefore(outer, box.querySelector(":scope > .c-pics, :scope > .c-rt"));
+        return;
+      }
+      const preview = videoCard({}, {...r, cover:rtCover(r.cover)}, rtPlayVideo);
+      preview._rtPlay = r.play;
+      preview.dataset.rtUrl = url;
+      preview.title = "播放原博视频";
+      chip.remove();
+      box.insertBefore(preview, box.querySelector(":scope > .c-pics, :scope > .c-rt"));
     };
     if (S.rtvCache.has(url)) return apply(S.rtvCache.get(url));
     try {
@@ -2650,7 +2864,7 @@
     if (!(w > 0 && h > 0)) return;
     fsLayoutLock = { width: app.style.width, height: app.style.height, w: w, h: h };
     // 冻结整个应用外壳尺寸：全屏窗口变宽/变高时，背后的聊天页保持原尺寸不变。
-    // 这样既不会因 #msg-list 变宽（双栏 max-width 1520）触发气泡重排，也不会因
+    // 这样既不会因 #msg-list 变宽触发气泡重排，也不会因
     // 滚动视口变高把接近底部的 scrollTop 夹小（退出后要等 600ms 才还原 → 小跳一下）。
     app.style.width = w + "px";
     app.style.height = h + "px";
@@ -2693,38 +2907,40 @@
     }
   }
 
-  // 原博视频：点击「原博视频」→ 后端联网解析 mp4 → 在卡片内就地播放
-  async function rtPlayVideo(chip) {
-    if (chip.dataset.busy) return;
-    const box = chip.closest(".c-rt");
-    const url = shareHttpsUrl(chip.dataset.rtUrl);
-    const label = chip.textContent;
-    chip.dataset.busy = "1";
-    chip.textContent = "解析中…";
+  // 预览可复用会话缓存，点击时再刷新有时效的播放地址。
+  async function rtPlayVideo(preview) {
+    if (preview.dataset.busy) return;
+    const url = shareHttpsUrl(preview.dataset.rtUrl);
+    const icon = preview.querySelector(".v-play");
+    preview.dataset.busy = "1";
+    icon.textContent = "…";
     const reset = (txt, ms) => {
-      chip.textContent = txt;
-      setTimeout(() => { chip.textContent = label; delete chip.dataset.busy; }, ms || 1800);
+      icon.textContent = "↻";
+      preview.title = txt;
+      setTimeout(() => { icon.textContent = "▶"; preview.title = "播放原博视频"; delete preview.dataset.busy; }, ms || 1800);
     };
     try {
       const r = await fetch("/api/rtvideo?u=" + encodeURIComponent(url)).then((x) => x.json());
+      if (!preview.isConnected) return;
       if (!r || !r.ok || !r.video || !r.play) {
-        // chip 只在探明是视频时才显示，走到这里基本是「刚被删/权限变了」→ 打开原博兜底
+        // 原博已删除或权限变化时保留打开原博的兜底。
         const tgt = shareHttpsUrl((r && r.page_url) || url);
         try { window.open(tgt, "_blank", "noopener"); } catch (e) {}
         reset("已打开原博", 1500);
         return;
       }
       const v = el("video", "c-rt-player");
+      v._rtPlay = preview._rtPlay;
       v.controls = true;
       v.autoplay = true;
       v.playsInline = true;
       v.preload = "auto";
       v.src = r.play;
-      if (r.cover) v.poster = r.cover;
+      const cover = rtCover(r.cover);
+      if (cover) v.poster = proxyPic(cover);
       if (r.orientation === "vertical") v.classList.add("vertical");
       bindCardVideo(v);   // 画面点击只管播放/全屏，不再冒泡去开微博
-      chip.remove();
-      box.appendChild(v);
+      preview.replaceWith(v);
     } catch (e) {
       reset("解析失败");
     }
@@ -2778,22 +2994,26 @@
         if (pos) { frag.append(text.slice(pos)); node.replaceWith(frag); }
       }
       if (SC_STATIC) continue;
-      for (const link of [...desc.querySelectorAll(".c-inline-link")].slice(0,8)) {
+      for (const link of [...desc.querySelectorAll(".c-inline-link")].slice(0, 8)) {
         if (link.dataset.photoChecked) continue;
         link.dataset.photoChecked = "1";
-        resolveRepostPhoto(link.href).then(src=>{
+        resolveRepostPhoto(link.href).then(src => {
           if (!src || !link.isConnected) return;
           const box = desc.parentElement, url = proxyPic(src);
-          if ([...box.querySelectorAll(":scope > .c-pics .c-thumb")].some(n=>n.dataset.large===url || n.getAttribute("src")===url)) return;
-          let pics = box.querySelector(":scope > .c-pics");
-          if (!pics) { pics = el("div","c-pics"); desc.after(pics); }
-          const img = el("img","c-thumb");
+          if ([...box.querySelectorAll(":scope > .c-pics .c-thumb")].some(n => n.dataset.large === url || n.getAttribute("src") === url)) return;
+          // 直接在当前链接的位置换成图片（点击看大图），不再把缩略图补到整段文字 / 转发链末尾
+          const img = el("img", "c-thumb c-inline-photo");
           img.dataset.large = url;
           img.alt = "[图片]";
           img.loading = "lazy";
-          pics.appendChild(img);
-          bindThumbs(pics);
-          img.addEventListener("error",()=>{img.remove();if (!pics.children.length) pics.remove();},{once:true});
+          img.title = "点击查看大图";
+          img.addEventListener("error", () => {
+            if (img.isConnected) img.replaceWith(link);
+            syncCardMores(desc);
+          }, { once: true });
+          link.replaceWith(img);
+          bindThumbs(desc);
+          syncCardMores(desc);   // 正文变矮/变高后重算要不要「展开全文」
           img.src = url;
         });
       }
@@ -2829,20 +3049,69 @@
   };
   function cardBadge(c, host) {
     const isSearch = c.kind === "search";
+    const isArticle = c.kind === "article";
     const isWb = !isSearch && (c.kind === "weibo" || /weibo\.(com|cn)$/i.test(host || ""));
     const isWx = c.kind === "wechat" || /(^|\.)mp\.weixin\.qq\.com$/i.test(host || "");
     const isYt = !isSearch && !isWb && !isWx && (c.kind === "youtube" || /(^|\.)(youtube\.com|youtu\.be)$/i.test(host || ""));
-    const pb = (isSearch || isWb || isWx) ? null : LINK_BADGE[c.platform || ""];
+    const pb = (isSearch || isWb || isWx) ? null : LINK_BADGE[doubanPlatform(host) || c.platform || ""];
     return {
       isWb, isWx, isSearch,
-      text: isSearch ? "微博搜索" : (isWb ? "微博" : (isWx ? "微信公众号" : (pb ? pb[0] : (isYt ? "YouTube" : (host || "链接"))))),
+      text: isSearch ? "微博搜索" : (isWb ? (isArticle ? "微博文章" : "微博") : (isWx ? "微信公众号" : (pb ? pb[0] : (isYt ? "YouTube" : (host || "链接"))))),
       cls: isSearch ? "search" : (isWb ? "wb" : (isWx ? "wx" : (pb ? pb[1] : (isYt ? "yt" : "")))),
     };
   }
 
+  // 链接卡片正文（.c-desc = 博文正文 / .c-rt-desc = 转发原博正文）默认 4 行截断。
+  // 量出溢出就在正文下方补一个「展开全文 / 收起」小按钮：默认高度不变（不占额外空间），
+  // 想看全的卡片点一下展开完整正文；展开态记在 S.presentOpen（key=fc:<mid>:<正文序号>），重渲染不丢。
+  function syncCardMore(desc) {
+    if (!desc || !desc.closest || !desc.closest("#msg-list")) return;
+    const card = desc.closest(".m-card");
+    const msgEl = desc.closest(".msg");
+    const mid = (msgEl && msgEl.dataset.mid) || "";
+    const all = card ? [...card.querySelectorAll(".c-desc, .c-rt-desc")] : [desc];
+    const idx = all.indexOf(desc);
+    const key = mid ? `fc:${mid}:${idx}` : "";
+    const open = !!(key && S.presentOpen && S.presentOpen.has(key));
+    desc.classList.toggle("c-open", open);
+    let btn = desc.nextElementSibling;
+    if (!btn || !btn.classList || !btn.classList.contains("c-more")) btn = null;
+    const over = desc.scrollHeight > desc.clientHeight + 2;
+    if (!open && !over) { if (btn) btn.hidden = true; return; }
+    if (!btn) {
+      btn = el("button", "c-more");
+      btn.type = "button";
+      btn.addEventListener("click", (e) => {
+        e.preventDefault(); e.stopPropagation();
+        const k = btn.dataset.fcKey || "";
+        const isOpen = desc.classList.toggle("c-open");
+        if (k && S.presentOpen) { if (isOpen) S.presentOpen.add(k); else S.presentOpen.delete(k); }
+        btn.textContent = isOpen ? "收起" : "展开全文";
+        btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+        if (S.merge && listEl.classList.contains("merged-cols")) scheduleMgSettle(40); else scheduleSticky(50);
+        requestAnimationFrame(anchorCapture);
+      });
+      desc.after(btn);
+    }
+    btn.dataset.fcKey = key;
+    btn.hidden = false;
+    btn.textContent = open ? "收起" : "展开全文";
+    btn.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+  function syncCardMores(root) {
+    if (SC_STATIC || !root || !root.querySelectorAll) return;
+    if (root.matches && root.matches(".c-desc, .c-rt-desc")) syncCardMore(root);
+    root.querySelectorAll(".c-desc, .c-rt-desc").forEach(syncCardMore);
+  }
+  let cardMoresTimer = 0;
+  function scheduleCardMores(ms) {
+    clearTimeout(cardMoresTimer);
+    cardMoresTimer = setTimeout(() => { cardMoresTimer = 0; try { syncCardMores(listEl); } catch (e) {} }, ms || 120);
+  }
+
   // 链接卡片正文预览：微博博文（后端从库内 status 提取 / 联网补全）、普通网页（og+正文）
   function enhanceCard(cardEl, c, isWb, msg, force) {
-    if (c && c.kind === "search") return;   // 搜索卡片信息已由后端完整解析，不再联网补预览
+    if (c && (c.kind === "search" || c.kind === "article")) return;   // 搜索 / 文章卡片信息已由后端完整解析，不再联网补预览
     const curl = shareHttpsUrl(c.url);
     if (!curl || !/^https?:/i.test(curl)) return;
     // 微博卡片缺正文/长文截断时联网；离线 status 标记了是视频但没带 page_info 时也要联网补视频
@@ -2862,7 +3131,9 @@
       const main = cardEl.querySelector(".c-main");
       if (!main) return;
       const text = isWb ? (data.text || "") : (data.text || data.desc || "");
-      if (text) {
+      const topRow = main.querySelector(".c-top");
+      const keepLocal = data.kind === "web" && !!topRow?.querySelector(".c-badge.douban");
+      if (text && !(keepLocal && c.desc)) {
         let descEl = main.querySelector(".c-desc");
         if (!descEl) {
           descEl = el("div", "c-desc");
@@ -2876,12 +3147,13 @@
           noMention: !(isWb || data.kind === "weibo"),
         });
       }
-      if (!isWb && data.title) {
+      if (!isWb && data.kind !== "weibo" && data.title && !(keepLocal && c.title)) {
         let t = main.querySelector(".c-title");
         if (!t) {
-          t = el("div", "c-title");
-          const top = main.querySelector(".c-top");
-          main.insertBefore(t, top ? top.nextSibling : main.firstChild);
+          t = el("span", "c-title c-link-title");
+          const badge = topRow?.querySelector(".c-badge");
+          if (badge) badge.after(t);
+          else (topRow || main).prepend(t);
         }
         t.textContent = data.title;
       }
@@ -3021,6 +3293,17 @@
             (dur ? `<span class="c-bili-dur">${esc(dur)}</span>` : "") + "</div>");
         }
       }
+      // 联网补齐的作者、账号、时间跟在标题下方，不能挤占标题行。
+      if (topRow?.querySelector(".c-link-title")) {
+        let meta = main.querySelector(".c-link-meta");
+        for (const node of topRow.querySelectorAll(".c-byline,.c-time")) {
+          if (!meta) {
+            meta = el("div", "c-link-meta");
+            topRow.after(meta);
+          }
+          meta.appendChild(node);
+        }
+      }
       // 通用外链的封面图（og:image / 公众号封面）：补成卡片右侧缩略图（没有配图行时）
       if (data.image && !cardEl.querySelector(".c-pic") && !cardEl.querySelector(".c-pics")) {
         cardEl.insertAdjacentHTML("beforeend",
@@ -3037,8 +3320,8 @@
         if (oldPic) oldPic.remove();
       }
       // 联网补到的微博视频（status.page_info）：封面 + 播放按钮，卡片内直接播
-      if (data.video && data.video.play) {
-        cardEl = attachCardVideo(cardEl, data.video, msg) || cardEl;
+      if (data.video?.play || data.rt) {
+        cardEl = attachPostVideos(cardEl, c, data, msg) || cardEl;
         // 卡片可能刚从 <a> 换成 <div>：重挂一次，别让搜索结果的行点击顺带跳上下文
         cardEl.addEventListener("click", (e) => e.stopPropagation());
       }
@@ -3046,6 +3329,7 @@
         cardEl = unlinkCard(cardEl);
         decorateWeiboLinks(cardEl);
       }
+      syncCardMores(cardEl);   // 联网补到的正文可能也超 4 行 → 补「展开全文」
       cardEl.classList.add("enhanced");
     });
   }
@@ -3894,9 +4178,9 @@
     drawWindow(v,target,{mid:v.items[target].mid,top:0});
   }
   sc.addEventListener("scroll",windowScroll,{passive:true});
-  function renderAll(items) {
+  function renderAll(items, returnAnchor = null) {
     const previous = currentWindow();
-    const anchor = previous && windowAnchor();
+    const anchor = returnAnchor || (previous && windowAnchor());
     clearWindow();
     if (SHARE.on) exitSharePick();
     if (items === S.items && items.length > WINDOW_LIMIT) {
@@ -4252,7 +4536,7 @@
       stickyBox = box;
     }).observe(listEl);
   } catch (e) {}
-  window.addEventListener("resize", () => scheduleSticky(120), { passive: true });
+  window.addEventListener("resize", () => { scheduleSticky(120); scheduleCardMores(140); }, { passive: true });
   function hideSticky() { /* 头像已在滚动内容内，灯箱/加载期间无需额外处理 */ }
 
   // ── 单群滚动锚点（后备层）──
@@ -4360,6 +4644,11 @@
     // 就在下一行 getClientRects 时强制浏览器同步布局。
     const heights = seq.map((s) => s.node.getClientRects().length
       ? s.node.getBoundingClientRect().height : null);
+    // 定位这一刻的高度就是账本用的基线：写回 _mgH（border-box，和 ResizeObserver 的
+    // borderBoxSize 同口径），这样「插完 DOM 到 RO 首次回调之间」的异步长高（引用作者行、
+    // 图片真尺寸、卡片补内容）不会被当成“首次量到的基准”吞掉——否则账本停在旧高度、
+    // 这一栏下面整段错位，而且不会再有任何回调来修（实测：+19px 整栏下移一直留在屏上）。
+    for (let i = 0; i < seq.length; i++) if (heights[i] !== null) seq[i].node._mgH = heights[i];
     // 预扫：展开态汇总条（可见，且紧随的组内第一条消息也可见、排序键匹配）推迟到
     // 那条消息定位时一起贴上去；折叠态（消息 display:none）仍按原来的独立标记定位。
     const defer = new Map();   // 消息下标 → [汇总条项]
@@ -5378,13 +5667,18 @@
     let needPin = false;
     for (const en of entries) {
       const node = en.target;
-      const h = en.contentRect.height;
+      // 用 border-box 高（与 mgPlaceGlobal 记账的 getBoundingClientRect().height 同口径）。
+      // 旧实现用 contentRect（content-box）比自己：.msg 上下各 3px padding → 永远差 6px，
+      // 只能靠 _mgH 由 RO 自己写的旧基线比；基线一旦被“首次回调”吞掉就再也发现不了变高。
+      const bb = en.borderBoxSize?.[0] ?? en.borderBoxSize;
+      const h = bb?.blockSize ?? node.getBoundingClientRect().height;
       const prev = node._mgH;
-      node._mgH = h;
       if (prev === null || prev === undefined) {
+        node._mgH = h;
         if (bootPin) needPin = true;    // 首次量到真实高度：初始加载也贴底
         continue;
       }
+      // 与上次实际排版的高度比，连续多次不足 1px 的变化也能累计触发重排。
       if (Math.abs(h - prev) < 1) continue;
       scheduleMgSettle(250);            // 高度晚增长（头像/图片/字体）→ 稍后重跑定位，维持严格时序
     }
@@ -5400,8 +5694,9 @@
       (added || listEl.querySelectorAll(".msg, .msg-system")).forEach((n) => {
         if (seen.has(n)) return;
         seen.add(n);
-        n._mgH = null;             // 新节点：第一次量到的高度只作为基准
-        S.mgRO.observe(n);
+        // 已经定位过的节点：_mgH 由 mgPlaceGlobal 写成“记账用的那一刻高度”= 真基线，
+        // 不能再清成 null（清掉就回到“首次回调当基准”的老坑）。没定位过的才是 null。
+        S.mgRO.observe(n, {box:"border-box"});
       });
       // 双栏整体高度变化：仅初始加载阶段兜底贴底；其余情况由原生滚动锚定在布局期补偿
       if (added && S.mgBodyRO && !bootPin) return;
@@ -5684,6 +5979,31 @@
     scheduleSeenMark();
   }
 
+  // ── 账本巡检（自愈）：静默漂移兜底 ────────────────────────────
+  // mgLedgerStale() 原本只在「下一次追加/沉降」时才会被调：页面一旦停住（续载结束、
+  // 没有新消息、后台标签页 RO 没回调），一次被吞掉的高度变化就能让某一栏整段错位
+  // 永久留在屏上（2026-12-27 用户截图：左栏 3 条整体高约 290px，右栏正常）。
+  // 每 1.5s 只读「每栏最后一条节点」的底边（O(栏数) 次 rect）和账本对一下，不符就补排一次。
+  let mgPatrolHits = 0, mgPatrolAt = 0;
+  function mgLedgerPatrol() {
+    if (!S.merge || !listEl.classList.contains("merged-cols") || !S.mgSeq || !S.mgSeq.length) return;
+    if (document.hidden || S.loading || bootPin || S.restoring) return;
+    if (typeof fsSwitchAt !== "undefined" && fsSwitchAt && performance.now() - fsSwitchAt < 600) return;
+    if (performance.now() - mgLastUserInput < 800) return;      // 不跟正在滚动的用户抢
+    if (mgSettleT) return;                                      // 已有排程，让它跑
+    let stale = false;
+    try { stale = mgLedgerStale(); } catch (e) { return; }
+    if (!stale) { mgPatrolHits = 0; return; }
+    const now = performance.now();
+    // 连续补排仍不稳定时降频重试。跳过的巡检不能刷新计时，否则永远不会恢复。
+    if (mgPatrolHits >= 8 && now - mgPatrolAt < 5000) return;
+    if (now - mgPatrolAt >= 5000) mgPatrolHits = 0;
+    mgPatrolAt = now;
+    mgPatrolHits++;
+    scheduleMgSettle(60);
+  }
+  setInterval(mgLedgerPatrol, 1500);
+
   // ── 低信息量消息精简 ─────────────────────────────────
   // 参考「微博聊天-整合增强版」userscript：打招呼消息折叠 + 红包感谢语精简
   // 打招呼匹配：主干 早/早早/早早早/早早早早/早上好/早安；可选 hi·hello·嗨·哈喽 前缀；
@@ -5740,6 +6060,9 @@
     const sender = Number(m.sender_id || 0);
     if (kind === "recall" || mt === 331 || mt === 344) return "recall";
     if (kind === "redpacket") return "redpacket";
+    // 按内容减弱（自定义）：优先级在既有小类之前（黑名单在 renderMsg 里另行覆盖）
+    const customCat = presentCustomCategory(m);
+    if (customCat) return customCat;
     const isAsst = sender === FRAUD_SENDER_ID;
     const tmpl = String(m.template || "");
     const txt = String((kind === "system" ? (m.system_text || m.text) : (m.system_text || m.text)) || "").trim();
@@ -5837,6 +6160,7 @@
     });
     // 统一「消息呈现」：其它小类的五档、黑名单五档，以及群主橙色气泡增强
     applyPresentation();
+    syncCardMores(listEl);   // 卡片正文超 4 行的补「展开全文 / 收起」按钮（含双栏）
     // 所有可见性变化都落定后，统一把头像/昵称挂到组内第一条可见消息
     syncRunHeads();
     // 双栏：折叠开合改变布局 → 触发重排（汇总条会并入定位序列）
@@ -7103,7 +7427,9 @@
     };
     // 先按存档位置落一次；随后在布局稳定过程中反复按锚点校正。
     S.restoreFix = fix;
-    applyFallback();
+    // 引用返回时虚拟窗口的估算高度可能已改变，不能先写入旧滚动值再等下一帧。
+    if (cache.quoteReturn) fix();
+    else applyFallback();
     requestAnimationFrame(fix);
     // ResizeObserver 在布局完成、绘制之前回调：双栏/图片/引用作者行把高度改掉时，
     // 当帧就把 scrollTop 补回去，避免先画出一帧错位再拉回。
@@ -10000,6 +10326,13 @@
       refreshAfterSync(ev.gid, ev.new);
       return;
     }
+    if (ev.type === "file_ready") {
+      const waiting = m => m.file && !m.file.local && String(m.mid) === ev.mid;
+      if (S.items.some(waiting) || Object.values(S.groupCache).some(c => c?.items?.some(waiting))) {
+        refreshAttachment(ev.mid).catch(() => {});
+      }
+      return;
+    }
     if (ev.type === "attitude") {
       // 校验 gid/mid、更新内存（当前列表 + 各群缓存）后再改 DOM；空数组=清除
       applyAttitudeUpdate(ev, { live: true });
@@ -10298,7 +10631,12 @@
       const top = sc.scrollTop + (r.top - sr.top) - off;
       sc.scrollTop = Math.max(0, Math.min(top, sc.scrollHeight - sc.clientHeight));
     };
-    requestAnimationFrame(() => {
+    stabRAF = requestAnimationFrame(() => {
+      if (gen !== viewGen || !el.isConnected) {
+        listEl.classList.remove("jump-stabilize");
+        stabWheelAbort = null;
+        return;
+      }
       center();
       const scTop = () => sc.getBoundingClientRect().top;
       let anchor = el.getBoundingClientRect().top - scTop();
@@ -10614,11 +10952,16 @@
   function captureView() {
     const scrollTop = sc.scrollTop;
     let anchorMid = null, anchorDelta = 0;
-    for (const n of listEl.querySelectorAll(".msg")) {
-      if (n.offsetTop + n.offsetHeight > scrollTop + 4) {
+    // 与 restoreScroll 使用相同的视口坐标，双栏的 offsetParent 并非滚动容器。
+    const box = sc.getBoundingClientRect();
+    for (const col of scrollNodeColumns()) {
+      const n = firstMessageBetween(col, box.top + 1, box.bottom, true);
+      if (!n) continue;
+      const r = n.getBoundingClientRect();
+      if (r.height > 0 && r.bottom > box.top + 1 && r.top < box.bottom &&
+          (!anchorMid || r.top - box.top < anchorDelta)) {
         anchorMid = n.dataset.mid;
-        anchorDelta = n.offsetTop - scrollTop;
-        break;
+        anchorDelta = r.top - box.top;
       }
     }
     return {
@@ -10732,11 +11075,12 @@
     updateChatHeader();
     renderGroups();
     if (S.mode === "live") hideBanner(); else showBanner("正在查看历史上下文");
-    renderAll(items);
+    // 直接构建来源消息所在的窗口，避免先渲染列表开头再切到来源窗口。
+    renderAll(items, j.anchorMid ? {mid:j.anchorMid, top:j.anchorDelta} : null);
     applyCachedQuoteOrigins();   // 作者行先补齐：否则 300ms 后插进来会把恢复好的视口顶走
     updateLoadTop();
     updateLoadBottom();
-    restoreScroll({ scrollTop: j.scrollTop, anchorMid: j.anchorMid, anchorDelta: j.anchorDelta });
+    restoreScroll({ scrollTop: j.scrollTop, anchorMid: j.anchorMid, anchorDelta: j.anchorDelta, quoteReturn:true });
     if (S.mode === "live") {
       // 浮标按"原来的待看 mid 集合"恢复（不能只按条数从末尾截，会漏掉更早的待看消息）
       const ps = new Set(j.pendingMids || []);
@@ -12010,34 +12354,36 @@
     try { host = curl ? new URL(curl).hostname : ""; } catch (e) {}
     const bd = cardBadge(c, host);
     const isWb = bd.isWb, isWx = bd.isWx, isSearch = bd.isSearch;
-    const badge = bd.text;
     let byline = c.account || c.author || "";
-    if (byline && senderName && byline === senderName) byline = "";   // 和上面的发送人重复，省掉
+    // 微博作者与群消息发送者是两个独立身份，即使同名也保留署名。
+    if (!isWb && byline && senderName && byline === senderName) byline = "";
     const showTitle = !isWb && c.title && c.title !== byline;         // 与聊天卡片一致：微博卡片不重复标题；搜索卡片显示搜索词
     const pic = c.pic
       ? `<img class="c-pic" src="${esc(proxyPic(c.pic))}" loading="lazy" alt="" onerror="this.style.display='none'">`
       : "";
     a.innerHTML = `<div class="c-main">
-        <div class="c-top"><span class="c-badge${bd.cls ? " " + bd.cls : ""}">${esc(badge)}</span>${byline ? `<span class="c-byline">${esc(byline)}</span>` : ""}</div>
-        ${showTitle ? `<div class="c-title${isSearch ? " c-search-q" : ""}">${esc(c.title)}</div>` : ""}
+        ${cardHeading(bd,c,byline ? `<span class="c-byline">${esc(byline)}</span>` : "",showTitle ? c.title : "")}
         ${c.desc ? `<div class="c-desc">${textRichHtml(c.desc, { noLinks: true, links: c.links, noMention: !isWb }, null)}</div>` : ""}
+        ${rtHTML(c.rt)}
         ${host ? `<div class="c-url">${esc(host)}</div>` : ""}
       </div>${pic}`;
     // 搜索结果里的微博视频卡片：同样支持就地播放
     if (isWb) decorateWeiboLinks(a);
-    if (c.video && c.video.play) attachCardVideo(a, c.video, null);
+    if (c.rt) { bindThumbs(a); bindOriginalLink(a); }
+    attachPostVideos(a, c, c, null);
     // 点卡片本身是开链接，不要顺带跳到上下文
     a.addEventListener("click", (e) => e.stopPropagation());
     // 缺标题/摘要时按聊天卡片的同一套逻辑补预览：只补首屏可见的，其余悬停时补，
     // 避免 50 条结果一次性打出 50 个联网预览请求。
     // 搜索结果里的微博卡片：brief 常常没有 truncated/has_video，可见时强制补一次预览（含视频）
     const forceVideo = isWb && !(c.video && c.video.play);
-    if (!isSearch && (!c.title || !c.desc || !c.pic || forceVideo)) {
+    if (!isSearch && (!c.title || !c.desc || !c.pic || forceVideo || c.rt)) {
       let enhDone = false;
       const enh = () => {
         if (enhDone) return;
         enhDone = true;
         enhanceCard(a, c, isWb, null, forceVideo);
+        if (c.rt) probeRtVideos(a);
       };
       a.addEventListener("pointerenter", enh, { once: true });
       // 搜索结果在面板里，rAF 时可能还没布局完；用可见性观察，真正进入视口再补预览
@@ -12922,88 +13268,9 @@
     refreshPtimeBtn();
     toast(S.ptime ? "已显示精确时间（右上角）" : "已隐藏精确时间");
   });
-  // 仅测量可见气泡。按轮次统一写入再读布局，滚动过程中不做二分测量。
-  const bubbleSelector = ".msg > .m-body > :is(.m-text,.m-bubble,.m-card)";
-  const bubbleQueue = new Set();
-  let bubbleTimer = 0;
-  function queueBubbleFit(node) {
-    bubbleQueue.add(node);
-    if (!bubbleTimer) bubbleTimer = setTimeout(fitBubbles,80);
-  }
-  function fitBubbles() {
-    clearTimeout(bubbleTimer);
-    bubbleTimer = 0;
-    const nodes = [...bubbleQueue].filter(n=>n.isConnected && n.closest("#msg-list.show-bubble"));
-    bubbleQueue.clear();
-    if (!nodes.length) return;
-    nodes.forEach(n=>n.removeAttribute("data-fit"));
-    const batch = [];
-    for (const node of nodes) {
-      const rect = node.getBoundingClientRect();
-      if (!rect.height || rect.width < 32 || node.querySelector("video,.m-video-box,.m-file")) continue;
-      if (node.matches(".m-text") && rect.height < parseFloat(getComputedStyle(node).lineHeight)*2) continue;
-      // 同时保护截断的标题、引用正文和封面，不能通过裁掉文字或缩小图片来抵消增高。
-      const parts = [node,...node.querySelectorAll(".c-title,.c-desc,.c-rt-desc,.m-text,.c-top,.c-url,.c-bili-cover,.c-pics,.c-pic,.quote,.q-text,.c-stats")];
-      const limits = parts.map(p=>[p.scrollHeight,Math.max(0,p.scrollWidth-p.clientWidth)]);
-      batch.push({node,parts,limits,h:rect.height,lo:1,hi:Math.ceil(rect.width)});
-    }
-    for (let i=0;i<14;i++) {
-      let changed = false;
-      for (const b of batch) if (b.lo < b.hi) {
-        b.mid = (b.lo+b.hi)>>1;
-        b.node.dataset.fit = "";
-        b.node.style.setProperty("--bubble-fit",b.mid+"px");
-        changed = true;
-      }
-      if (!changed) break;
-      for (const b of batch) if (b.lo < b.hi) {
-        const ok = b.node.getBoundingClientRect().height <= b.h+0.01 &&
-          b.parts.every((p,j)=>p.scrollHeight<=b.limits[j][0] && p.scrollWidth-p.clientWidth<=b.limits[j][1]);
-        if (ok) b.hi = b.mid;
-        else b.lo = b.mid+1;
-      }
-    }
-    for (const b of batch) b.node.style.setProperty("--bubble-fit",b.hi+"px");
-  }
-  const visibleBubbles = new Set();
-  const bubbleIO = new IntersectionObserver(entries=>{
-    for (const e of entries) {
-      if (e.isIntersecting) {
-        visibleBubbles.add(e.target);
-        queueBubbleFit(e.target);
-      } else visibleBubbles.delete(e.target);
-    }
-  },{root:sc});
-  function watchBubble(node) {
-    for (const b of node.querySelectorAll(":scope > .m-body > :is(.m-text,.m-bubble,.m-card)")) bubbleIO.observe(b);
-  }
-  let bubbleWidth = 0;
-  new ResizeObserver(entries=>{
-    const width = entries[0].contentRect.width;
-    if (width !== bubbleWidth) {
-      bubbleWidth = width;
-      visibleBubbles.forEach(queueBubbleFit);
-    }
-  }).observe(sc);
-  sc.addEventListener("scroll",()=>{
-    if (bubbleTimer) { clearTimeout(bubbleTimer); bubbleTimer = setTimeout(fitBubbles,110); }
-  },{passive:true});
-  new MutationObserver(records=>{
-    for (const r of records) {
-      const b = r.target.closest(bubbleSelector);
-      if (b && visibleBubbles.has(b)) queueBubbleFit(b);
-      for (const old of r.removedNodes) {
-        if (old.nodeType!==1 || old.isConnected) continue;
-        const release = n=>{bubbleIO.unobserve(n); visibleBubbles.delete(n); bubbleQueue.delete(n);};
-        if (old.matches(".m-bubble,.m-card,.m-text")) release(old);
-        if (old.matches(".msg,.msg-run,.mg-body,.mg-day,.mg-col")) old.querySelectorAll(bubbleSelector).forEach(release);
-      }
-    }
-  }).observe(listEl,{subtree:true,childList:true});
   function refreshBubbleBtn() {
     $("btn-bubble").classList.toggle("active", S.bubble);
     listEl.classList.toggle("show-bubble", S.bubble);
-    if (S.bubble) visibleBubbles.forEach(queueBubbleFit);
   }
   $("btn-bubble").addEventListener("click", () => {
     S.bubble = !S.bubble;
@@ -13498,10 +13765,11 @@
     const m = blkNormMode(mode, "hide");
     return PRESENT_TREAT_LABEL[m] || "隐藏";
   }
-  // 某条消息命中的黑名单档位（""=不在黑名单 / 系统胶囊豁免）
+  // 某条消息命中的黑名单档位（""=不在黑名单 / 系统胶囊、红包豁免）
+  // 撤回通知（kind=recall，331/344）的 sender 就是撤回人 → 跟随黑名单，别再漏出来
   function blkEffectiveMode(m) {
     if (SC_STATIC || !m) return "";
-    if (m.kind === "system" || m.kind === "recall" || m.kind === "redpacket") return "";
+    if (m.kind === "system" || m.kind === "redpacket") return "";
     const gid = Number(m.gid || 0);
     const idx = blkIndexFor(gid);
     if (!idx.set.size) return "";
@@ -13795,6 +14063,8 @@
     "sys:weibo": ["群友", "群友 发布了新微博，快来围观吧！", true],
     "recall": ["群友", "群友 撤回了一条消息", true],
     "sys:other": ["群友", "群公告：本周活动安排已更新", true],
+    "content:festival": ["群友", "🎉 中秋快乐，月圆人团圆，祝大家阖家幸福！", false],
+    "content:keyword": ["群友", "这条消息里包含了你设置的关键词。", false],
   };
   const PR_PV_RAW = {
     "greet": "早",
@@ -13974,6 +14244,17 @@
           prTrackHtml(`data-pr-track="${esc(k)}"`, presentTreat(k),
             PRESENT_TREATS.map((o) => [o, PRESENT_TREAT_LABEL[o] || o]), `${label} 显示方式`) +
           `</div></div>`;
+        if (k === "content:festival" || k === "content:keyword") {
+          const ck = k === "content:festival" ? "festival" : "keyword";
+          const ph = ck === "festival"
+            ? "粘贴 APP 节日按钮发出的整条祝福语；每行一条，整条一致（忽略首尾空白 / 换行）才命中"
+            : "输入关键词；换行 / 逗号 / 顿号 / 分号分隔，正文包含任一个即命中（英文不分大小写）";
+          html += `<div class="pr-custom" data-pr-custom="${ck}">` +
+            `<textarea id="pr-custom-${ck}" class="pr-custom-input" rows="2" spellcheck="false" ` +
+            `placeholder="${esc(ph)}" aria-label="${esc(label)}列表"></textarea>` +
+            `<div class="pr-custom-meta"><span id="pr-custom-${ck}-count" class="pr-custom-count"></span>` +
+            `<button type="button" class="mini-btn pr-custom-clear" data-pr-custom-clear="${ck}">清空</button></div></div>`;
+        }
       });
       html += `</div></section>`;
     });
@@ -13991,6 +14272,23 @@
     html += `</div></section>`;
     box.innerHTML = html;
     box.dataset.built = "1";
+    ["festival", "keyword"].forEach((key) => {
+      const ta = $("pr-custom-" + key);
+      if (ta) {
+        let tmr = 0;
+        const commit = () => { if (tmr) { clearTimeout(tmr); tmr = 0; } prSetCustom(key, ta.value); };
+        ta.addEventListener("input", () => { if (tmr) clearTimeout(tmr); tmr = setTimeout(commit, 350); });
+        ta.addEventListener("change", commit);
+        ta.addEventListener("blur", commit);
+      }
+      const clr = box.querySelector(`.pr-custom-clear[data-pr-custom-clear="${key}"]`);
+      if (clr) clr.addEventListener("click", () => {
+        const ta2 = $("pr-custom-" + key);
+        if (ta2) ta2.value = "";
+        prSetCustom(key, "");
+        if (ta2) ta2.focus();
+      });
+    });
     box.querySelectorAll(".pr-track[data-pr-track]").forEach((track) => {
       track.addEventListener("click", (e) => {
         const b = e.target.closest(".pr-track-btn");
@@ -14025,6 +14323,41 @@
     if (S.items && S.items.length && typeof blkRerender === "function") blkRerender();
     else applyCompaction();
     prSync();
+  }
+
+  // 「按内容减弱」自定义列表：写入 S.present.custom、落盘、列表内容变了才重刷消息
+  function prSetCustom(key, raw) {
+    if (key !== "festival" && key !== "keyword") return;
+    if (!S.present.custom || typeof S.present.custom !== "object") S.present.custom = { festival: [], keyword: [] };
+    const next = presentCustomParse(key, raw);
+    const prev = Array.isArray(S.present.custom[key]) ? S.present.custom[key] : [];
+    if (prev.length === next.length && prev.every((x, i) => x === next[i])) { prSyncCustom(); return; }
+    S.present.custom[key] = next;
+    prPreviewKey = "content:" + key;
+    writePresent();
+    if (S.items && S.items.length && typeof blkRerender === "function") blkRerender();
+    else applyCompaction();
+    prSync();
+  }
+
+  function prSyncCustom() {
+    ["festival", "keyword"].forEach((key) => {
+      const ta = $("pr-custom-" + key);
+      const ct = $("pr-custom-" + key + "-count");
+      const list = ((S.present && S.present.custom) || {})[key] || [];
+      if (ta && document.activeElement !== ta) {
+        const v = list.join("\n");
+        if (ta.value !== v) ta.value = v;
+      }
+      if (ct) {
+        if (key === "festival") ct.textContent = list.length
+          ? `已设置 ${list.length} 条祝福语（整条一致才命中）`
+          : "未设置（不生效）";
+        else ct.textContent = list.length
+          ? `已设置 ${list.length} 个关键词（任一命中即生效）`
+          : "未设置（不生效）";
+      }
+    });
   }
 
   function prSync() {
@@ -14092,6 +14425,7 @@
     }
     const ne = $("pr-notif-edit");
     if (ne) ne.disabled = !g;
+    prSyncCustom();
     prRenderBlacklist();
     prPreviewRender();
   }
@@ -14232,7 +14566,15 @@
   }
 
   function prReset() {
+    // 只复位档位 / 增强 / 展示优化；用户填写的节日祝福语与关键词保留（另有「清空」按钮）
+    const keep = S.present && S.present.custom ? S.present.custom : null;
     S.present = presentDefaults();
+    if (keep) {
+      S.present.custom = {
+        festival: Array.isArray(keep.festival) ? keep.festival.slice() : [],
+        keyword: Array.isArray(keep.keyword) ? keep.keyword.slice() : [],
+      };
+    }
     prPreviewKey = "greet";
     writePresent();
     S.hideFraud = false;
@@ -14242,7 +14584,7 @@
     S.presentOpen.clear();
     if (S.items && S.items.length && typeof blkRerender === "function") blkRerender(); else applyCompaction();
     prSync();
-    toast("已恢复默认的消息呈现设置");
+    toast("已恢复默认的消息呈现设置（节日祝福语 / 关键词保留）");
   }
 
   function prSwitchTab(tab) {
@@ -14766,28 +15108,6 @@
       });
     }
   }
-  function stRuleTargetValue() {
-    const sel = $("st-rule-group");
-    return (sel && sel.value) || S.stRuleGid || "";
-  }
-  function stBuildRuleGroups() {
-    const sel = $("st-rule-group");
-    if (!sel) return;
-    const prev = S.stRuleGid || sel.value || "";
-    const opts = [];
-    (S.groups || []).forEach((g) => {
-      opts.push('<option value="' + esc(String(g.gid)) + '">' + esc(String(g.name || ("群 " + g.gid))) + '</option>');
-    });
-    sel.innerHTML = opts.join("");
-    const has = (v) => Array.from(sel.options).some((o) => o.value === v);
-    let want = prev;
-    if (!want || !has(want)) {
-      want = (!S.merge && S.current && has(String(S.current)))
-        ? String(S.current) : (sel.options[0] ? sel.options[0].value : "");
-    }
-    sel.value = want;
-    S.stRuleGid = want;
-  }
   function syncSettingsUi() {
     const dlg = $("settings-dialog");
     if (!dlg || !S.chatBg) return;
@@ -14811,37 +15131,12 @@
     setChk("st-ptime", S.ptime);
     setChk("st-follow", S.follow);
     setChk("st-attitude", S.attitude);
-    setChk("st-notify", S.notif);
     setChk("st-pf-hover", typeof pfHoverOn === "function" ? pfHoverOn() : false);
     stSyncReadPos();
     stSyncBg();
     syncMsgFsControls();
-    stBuildRuleGroups();
     const sv = $("st-version");
     if (sv) sv.textContent = (S.versionInfo && S.versionInfo.version) ? ("v" + S.versionInfo.version) : "—";
-    const rgid = Number(stRuleTargetValue()) || 0;
-    const rg = rgid ? groupById(rgid) : null;
-    const nfd = $("st-notify-group-desc");
-    if (nfd) {
-      if (rg) {
-        const sum = (typeof nfRuleSummary === "function") ? nfRuleSummary(notifRuleFor(rgid)) : "";
-        nfd.textContent = "当前对象：" + rg.name + "。提醒规则：" + (sum || "未设置");
-      } else {
-        nfd.textContent = "还没有可设置的群。";
-      }
-    }
-    const bkd = $("st-block-group-desc");
-    if (bkd) {
-      if (rg) {
-        const br = blkRuleFor(rgid);
-        const bn = (br && br.ids) ? br.ids.length : 0;
-        bkd.textContent = "当前对象：" + rg.name + "。黑名单："
-          + (bn ? (bn + " 人（默认" + blkModeName(br.mode) + "）") : "未设置")
-          + "；成员发言默认隐藏，也可改为原文/胶囊/精简/折叠。";
-      } else {
-        bkd.textContent = "还没有可设置的群。";
-      }
-    }
     const ar = $("st-account-row");
     if (ar) ar.hidden = !(window.__WCD_DESKTOP__ && typeof window.__wcdDeskSwitchAccount === "function");
   }
@@ -15499,7 +15794,45 @@
     const d = $(id);
     if (d) d.addEventListener("close", stSubDialogClosed);
   });
+  function applyFileSettings(value) {
+    S.fileSettings = value || null;
+    const section = $("st-files");
+    if (!section) return;
+    section.hidden = !value;
+    if (!value) return;
+    $("st-files-auto").checked = value.auto;
+    $("st-files-limit").value = value.limit;
+    $("st-files-limit").disabled = !value.auto;
+    $("st-files-click").value = value.click;
+  }
+  async function saveFileSettings() {
+    const previous = S.fileSettings;
+    if (!previous) return;
+    const auto = $("st-files-auto"), limit = $("st-files-limit"), click = $("st-files-click");
+    if (!limit.checkValidity()) {
+      applyFileSettings(previous);
+      toast("自动下载上限请输入 1 到 100 的整数");
+      return;
+    }
+    const next = {auto:auto.checked,limit:Number(limit.value),click:click.value};
+    auto.disabled = limit.disabled = click.disabled = true;
+    try {
+      const saved = await api("/api/files/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(next)});
+      if (S.fileSettings !== previous) return;
+      applyFileSettings(saved);
+      for (const m of S.items) if (m.file?.file_mid && !m.file.local) {
+        updateFileCard(m);
+      }
+    } catch (e) {
+      if (S.fileSettings === previous) applyFileSettings(previous);
+      toast("文件设置保存失败：" + e.message);
+    } finally {
+      auto.disabled = click.disabled = false;
+      limit.disabled = !S.fileSettings?.auto;
+    }
+  }
   function bindSettingsDialog() {
+    $("st-files")?.addEventListener("change", saveFileSettings);
     const openBtn = $("btn-open-settings");
     if (openBtn) openBtn.addEventListener("click", openSettingsDialog);
     const dlg = $("settings-dialog");
@@ -15633,36 +15966,13 @@
         stSyncReadPos();
       }
     });
-    // 通知与规则
-    const sn = $("st-notify");
-    if (sn) sn.addEventListener("change", async () => {
-      if (!sn.checked) {
-        S.notif = false;
-        localStorage.setItem("wcd.notif", "0");
-        toast("已关闭桌面通知");
-      } else {
-        if (typeof Notification === "undefined") { sn.checked = false; toast("当前浏览器不支持通知"); syncSettingsUi(); return; }
-        let granted = Notification.permission === "granted";
-        if (!granted) {
-          try { granted = (await Notification.requestPermission()) === "granted"; } catch (e) { granted = false; }
-        }
-        if (!granted) { sn.checked = false; toast("浏览器未授权通知权限"); syncSettingsUi(); return; }
-        S.notif = true;
-        localStorage.setItem("wcd.notif", "1");
-        toast("已开启桌面通知（可按群设置提醒范围）");
-      }
-      if (typeof refreshNotifyBtn === "function") refreshNotifyBtn();
-      if (typeof prSync === "function") prSync();
-      syncSettingsUi();
-    });
     const op = $("st-open-present");
     if (op) op.addEventListener("click", () => {
       stOpenSubDialog(() => openPresentDialog(), "present-dialog");
     });
-    const rgSel = $("st-rule-group");
-    if (rgSel) rgSel.addEventListener("change", () => {
-      S.stRuleGid = rgSel.value || "";
-      syncSettingsUi();
+    const opn = $("st-open-present-notify");
+    if (opn) opn.addEventListener("click", () => {
+      stOpenSubDialog(() => openPresentDialog(), "present-dialog");
     });
     // 消息文字大小：滑杆 live 预览（rAF 合并）、change 定稿；±1% 按钮；数字输入框
     const fsRange = $("st-msgfs-range"), fsNum = $("st-msgfs-num");
@@ -15706,18 +16016,6 @@
     if (fsReset) fsReset.addEventListener("click", () => {
       applyFsNow(100);
       toast("消息文字大小已恢复 100%");
-    });
-    const on = $("st-open-notif");
-    if (on) on.addEventListener("click", () => {
-      const gid = Number(stRuleTargetValue()) || 0;
-      if (!gid || !groupById(gid)) { toast("还没有可设置的群"); return; }
-      stOpenSubDialog(() => openNotifDialog(gid), "notif-dialog");
-    });
-    const ob = $("st-open-block");
-    if (ob) ob.addEventListener("click", () => {
-      const gid = Number(stRuleTargetValue()) || 0;
-      if (!gid || !groupById(gid)) { toast("还没有可设置的群"); return; }
-      stOpenSubDialog(() => openBlkDialog(gid), "blk-dialog");
     });
     const og = $("st-open-groups");
     if (og) og.addEventListener("click", () => {
@@ -19996,6 +20294,7 @@
     const prevInstance = S.instance || "";
     S.instance = boot.instance || S.instance || "";
     const prevGids = S.groups.map((g) => Number(g.gid)).join(",");
+    applyFileSettings(boot.file_settings);
     S.groups = boot.groups;
     S.read = boot.read || S.read || {};
     S.owners = boot.owners || S.owners || {};
@@ -20088,6 +20387,7 @@
     let boot;
     try { boot = await api("/api/bootstrap"); }
     catch (e) { document.body.innerHTML = '<div class="empty-state">后端未启动或数据库不可用</div>'; return; }
+    applyFileSettings(boot.file_settings);
     S.groups = boot.groups || [];
     S.read = boot.read || {};
     S.owners = boot.owners || {};

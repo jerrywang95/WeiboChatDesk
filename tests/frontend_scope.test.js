@@ -239,6 +239,8 @@ function makeSendJumpCtx(opts) {
   });
   c.mountMid = () => {};
   c.jumpEpoch = 0;
+  c.sc.getBoundingClientRect = () => ({top:0,bottom:800});
+  c.scrollNodeColumns = () => [];
   c.qResEpoch = 0;
   c.jumpBusy = false;
   c.jumpPending = false;
@@ -1700,6 +1702,36 @@ test("fileClickAction：本地文件点击打开，在线文件另存为，可�
   assert.strictEqual(ctx.fileClickAction({ url: "/media/files/x", local: true, name: "未命名文件" }, false), "save");
 });
 
+test("桌面附件：本地直开、在线两种操作、修饰键、媒体例外和重复点击", async () => {
+  const calls = [], saves = [];
+  const ctx = vm.createContext({
+    window:{}, S:{fileSettings:{click:"save"}}, openingAttachments:new Set(), toast(){},
+    api:async (url,opts)=>calls.push([url,JSON.parse(opts.body)]),
+    refreshAttachment:async()=>{},saveFileAs:f=>saves.push(f.name),
+  });
+  for (const fn of ["fileClickAction","fileClickHint","fileViewable","fileOpenUnsafe","isPdfName","openAttachment","bindAttachment"])
+    vm.runInContext(extract(fn), ctx);
+  const f = {file_mid:"123", url:"/api/proxy?u=test", name:"例子.HTML"};
+  for(const name of ["a.pdf","a.TXT","a.docx","a.htm","a.json","a.zip","a.mp3"]) {
+    assert.strictEqual(ctx.fileClickAction({...f,name,local:true},ctx.fileViewable(name)), "local");
+    assert.strictEqual(ctx.fileClickAction({...f,name},ctx.fileViewable(name)), "save");
+  }
+  let click, prevented = 0;
+  ctx.bindAttachment({addEventListener: (_, listener) => { click = listener; }}, f, f.name);
+  click({ctrlKey:true,preventDefault(){prevented++;}});
+  assert.strictEqual(prevented,0);
+  const ev={button:0,preventDefault(){prevented++;}};
+  click(ev);
+  assert.deepStrictEqual(saves,[f.name]);
+  ctx.S.fileSettings.click="open";
+  click(ev);click(ev);
+  assert.deepStrictEqual(calls,[["/api/files/open",{file_mid:"123"}]]);
+  assert.strictEqual(ctx.fileClickAction({...f,name:"a.mp4"},true),"tab");
+  assert.strictEqual(ctx.fileClickAction({...f,name:"a.png"},true),"tab");
+  assert.strictEqual(ctx.fileClickAction({...f,name:"a.exe",local:true},false),"save");
+  assert.strictEqual(ctx.fileClickAction({...f,file_mid:null},true),"tab");
+});
+
 test("fileClickHint：本地文件不再提示下载，在线文件提示另存为", () => {
   const ctx = vm.createContext({});
   vm.runInContext(extract("fileOpenUnsafe"), ctx);
@@ -2201,7 +2233,7 @@ test("黑名单：渲染索引按群缓存，保存后 invalidate 才刷新", ()
   assert.deepStrictEqual([...fresh.set], [9]);
 });
 
-test("黑名单：隐藏只命中名单成员，系统胶囊豁免、其他群不串", () => {
+test("黑名单：隐藏只命中名单成员，系统胶囊豁免、撤回通知跟随发言人、其他群不串", () => {
   const ctx = vm.createContext({
     S: { blacklist: { "111": { mode: "hide", ids: [7] } } },
     BLK_IDX: new Map(), SC_STATIC: false,
@@ -2213,7 +2245,10 @@ test("黑名单：隐藏只命中名单成员，系统胶囊豁免、其他群�
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 8, kind: "normal" }), false);
   assert.strictEqual(ctx.blkDropped({ gid: 222, sender_id: 7, kind: "normal" }), false);
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "system" }), false);
-  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "recall" }), false);
+  // 撤回通知（kind=recall）的 sender 就是撤回人：跟随黑名单，不再豁免
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "recall" }), true);
+  assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 8, kind: "recall" }), false);
+  assert.strictEqual(ctx.blkDropped({ gid: 222, sender_id: 7, kind: "recall" }), false);
   assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind: "redpacket" }), false);
   for (const kind of ["card","minicard"]) {
     assert.strictEqual(ctx.blkDropped({ gid: 111, sender_id: 7, kind }), true);
@@ -2567,10 +2602,11 @@ test("发送键：长按 Enter 的自动重复不产生第二次发送", () => {
   assert.strictEqual(c.cpKeyAction({ key: "Enter", isComposing: true }, {}), "ime");
 });
 
-test("消息呈现：v5 五档默认值、直读与展示优化三档默认优化", () => {
+test("消息呈现：v6 五档默认值、直读、自定义内容列表与展示优化三档默认优化", () => {
   const sections = [{ rows: [
     ["greet", "", ""], ["night", "", ""], ["rp:thanks", "", ""],
     ["sys:fraud", "", ""], ["redpacket", "", ""], ["rp:got", "", ""],
+    ["content:festival", "", ""], ["content:keyword", "", ""],
   ] }];
   const optDefs = [
     ["linkCards", "", ""], ["quoteParse", "", ""], ["textEnhance", "", ""],
@@ -2594,36 +2630,48 @@ test("消息呈现：v5 五档默认值、直读与展示优化三档默认优�
     }
     return ctx;
   }
-  // 全新用户默认：系统消息/红包/撤回=胶囊，红包感谢语=精简，早安/晚安=折叠，展示优化三档默认优化
+  // 全新用户默认：系统消息/红包/撤回=胶囊，红包感谢语=精简，早安/晚安=折叠，节日祝福语=折叠，关键词=胶囊，展示优化三档默认优化
   let c = mk({});
   c.S.present = c.readPresent();
-  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.v, 6);
   assert.strictEqual(c.S.present.reduce["sys:fraud"], "capsule");
   assert.strictEqual(c.S.present.reduce.redpacket, "capsule");
   assert.strictEqual(c.S.present.reduce["rp:got"], "capsule");
   assert.strictEqual(c.S.present.reduce["rp:thanks"], "compact");
   assert.strictEqual(c.S.present.reduce.greet, "fold");
   assert.strictEqual(c.S.present.reduce.night, "fold");
+  assert.strictEqual(c.S.present.reduce["content:festival"], "fold");
+  assert.strictEqual(c.S.present.reduce["content:keyword"], "capsule");
+  assert.strictEqual(JSON.stringify(c.S.present.custom), JSON.stringify({ festival: [], keyword: [] }));
   assert.strictEqual(c.presentTreat("greet"), "fold");
   assert.strictEqual(c.presentTreat("rp:thanks"), "compact");
   assert.strictEqual(c.presentTreat("sys:fraud"), "capsule");
   optDefs.forEach(([k]) => assert.strictEqual(c.presentOpt(k), "enhanced", "展示优化默认应为优化：" + k));
-  // v5 直读：保存过的三档值保留，缺省字段补优化
+  // v5 直读升级：保存过的五档/三档值保留，缺省字段补默认；新增的自定义列表为空
   c = mk({ "wcd.present": JSON.stringify({ v: 5, reduce: { greet: "raw", "rp:thanks": "fold" },
     optimize: { linkCards: "official", quoteParse: "raw" } }) });
   c.S.present = c.readPresent();
+  assert.strictEqual(c.S.present.v, 6);
   assert.strictEqual(c.S.present.reduce.greet, "raw");
   assert.strictEqual(c.S.present.reduce["rp:thanks"], "fold");
   assert.strictEqual(c.S.present.reduce.night, "fold");
+  assert.strictEqual(c.S.present.reduce["content:festival"], "fold");
+  assert.strictEqual(c.S.present.custom.festival.length, 0);
   assert.strictEqual(c.presentOpt("linkCards"), "official");
   assert.strictEqual(c.presentOpt("quoteParse"), "raw");
   assert.strictEqual(c.presentOpt("textEnhance"), "enhanced");
+  // v6 自定义列表直读：去首尾空白、去重（大小写不敏感）
+  c = mk({ "wcd.present": JSON.stringify({ v: 6, reduce: {},
+    custom: { festival: [" 中秋快乐！ ", "", "中秋快乐！"], keyword: ["红包", " 红包 ", "aa", "AA"] } }) });
+  c.S.present = c.readPresent();
+  assert.strictEqual(JSON.stringify(c.S.present.custom),
+    JSON.stringify({ festival: ["中秋快乐！"], keyword: ["红包", "aa"] }));
   // v4（上一版默认官方）升级：五档/加强保留，展示优化统一回到默认优化
   c = mk({ "wcd.present": JSON.stringify({ v: 4, reduce: { greet: "raw", "rp:thanks": "fold" },
     enhance: { ownerBubble: false, antiRecall: true },
     optimize: { linkCards: "official", quoteParse: "raw" } }) });
   c.S.present = c.readPresent();
-  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.v, 6);
   assert.strictEqual(c.S.present.reduce.greet, "raw");
   assert.strictEqual(c.S.present.enhance.ownerBubble, false);
   assert.strictEqual(c.presentOpt("linkCards"), "enhanced");
@@ -2632,14 +2680,14 @@ test("消息呈现：v5 五档默认值、直读与展示优化三档默认优�
   c = mk({ "wcd.present": JSON.stringify({ v: 3, reduce: { greet: "raw", "rp:thanks": "fold" },
     optimize: { linkCards: true, mediaCards: false } }) });
   c.S.present = c.readPresent();
-  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.v, 6);
   assert.strictEqual(c.S.present.reduce.greet, "raw");
   assert.strictEqual(c.presentOpt("linkCards"), "enhanced");
   assert.strictEqual(c.presentOpt("mediaCards"), "official");
-  // 旧版 v2/v1 设置（重做版未发布，无旧用户迁移）：直接回到 v5 默认
+  // 旧版 v2/v1 设置（重做版未发布，无旧用户迁移）：直接回到默认
   c = mk({ "wcd.compact": "0", "wcd.present": JSON.stringify({ v: 2, reduce: { greet: "normal", "rp:thanks": "fold" } }) });
   c.S.present = c.readPresent();
-  assert.strictEqual(c.S.present.v, 5);
+  assert.strictEqual(c.S.present.v, 6);
   assert.strictEqual(c.S.present.reduce.greet, "fold");
   assert.strictEqual(c.S.present.reduce["rp:thanks"], "compact");
   assert.strictEqual(c.presentTreat("sys:fraud"), "capsule");

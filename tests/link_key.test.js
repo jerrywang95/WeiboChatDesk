@@ -122,7 +122,7 @@ vm.runInContext(constSource("SHARE_HTTPS_HOSTS"), richCtx);
 for (const name of ["LINK_PLAT", "LINK_PLAT_MAX", "LINK_BADGE", "LINK_TRACK_PARAM", "LINK_TRACK_HOST"]) {
   vm.runInContext(constSource(name), richCtx);
 }
-for (const name of ["shareHttpsUrl", "esc", "linkKey", "rememberLinks", "linkBadgeOf", "richText"]) {
+for (const name of ["shareHttpsUrl", "esc", "linkKey", "doubanPlatform", "rememberLinks", "linkBadgeOf", "richText"]) {
   vm.runInContext(extract(name), richCtx);
 }
 vm.runInContext(`

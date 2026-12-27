@@ -1,4 +1,8 @@
 use super::*;
+mod attachments;
+pub(super) use attachments::file_settings;
+#[cfg(windows)]
+mod html;
 use axum::{
     http::{header, StatusCode},
     response::{IntoResponse, Response},
@@ -86,10 +90,6 @@ fn open_remote(
 pub(super) fn fetch(a: &account::Account, source: &str, limit: u64) -> Result<(Vec<u8>, String)> {
     let (bytes, mime, _) = fetch_meta(a, source, limit)?;
     Ok((bytes, mime))
-}
-/// 同 `fetch`，额外带回服务端 Content-Disposition 里的文件名（可能为空）。
-pub(super) fn fetch_named(a: &account::Account, source: &str, limit: u64) -> Result<(Vec<u8>, String, String)> {
-    fetch_meta(a, source, limit)
 }
 fn fetch_meta(a: &account::Account, source: &str, limit: u64) -> Result<(Vec<u8>, String, String)> {
     let res = open_remote(a, source, "")?;
@@ -858,6 +858,9 @@ impl ChatService {
         } else {
             return Err("只能打开本地媒体文件".into());
         };
+        self.launch_file(&actual, &display_name)
+    }
+    fn launch_file(&self, actual: &Path, display_name: &str) -> Result<Value> {
         let stored_ext = actual
             .extension()
             .and_then(|v| v.to_str())
@@ -1132,36 +1135,17 @@ impl account::Account {
         let Some((fid, url, kind, title, gid)) = next else {
             return Ok(false);
         };
+        if kind == 5 {
+            let policy = file_settings(&conn);
+            self.download_attachment(&mut conn, gid, &fid, &url, &title, Some(&policy))?;
+            return Ok(true);
+        }
         conn.execute(
             "UPDATE media_files SET attempts=attempts+1,status='failed' WHERE fid=?",
             [&fid],
         )?;
-        let (bytes, mime, server_name) = fetch_named(self, &url, 100 * 1024 * 1024)?;
-        if mime.starts_with("text/html") || mime.starts_with("application/json") {
-            return Err("not media".into());
-        }
-        // 文件消息：真实文件名优先取服务端 Content-Disposition，其次消息文本（网页版同款兜底）。
-        let display = if kind == 1 {
-            String::new()
-        } else if !file_ext(&server_name).is_empty() {
-            server_name
-        } else if !file_ext(&title).is_empty() {
-            sanitize_name(&title)
-        } else {
-            String::new()
-        };
-        let ext = if kind == 1 {
-            image::guess_format(&bytes)?
-                .extensions_str()
-                .first()
-                .copied()
-                .unwrap_or("jpg")
-                .to_string()
-        } else if !display.is_empty() && !file_ext(&display).is_empty() {
-            file_ext(&display)
-        } else {
-            "bin".to_string()
-        };
+        let (bytes, _) = fetch(self, &url, 100 * 1024 * 1024)?;
+        let ext = image::guess_format(&bytes)?.extensions_str().first().copied().unwrap_or("jpg");
         let root = self.root.join("media").join(gid.to_string());
         fs::create_dir_all(&root)?;
         if !root.canonicalize()?.starts_with(self.root.canonicalize()?) {
@@ -1174,18 +1158,7 @@ impl account::Account {
         save(&path, &bytes)?;
         let tx = conn.transaction()?;
         tx.execute("UPDATE media_files SET local_path=?,status='done',downloaded_at=?,file_size=? WHERE fid=?",params![relative,now(),bytes.len() as i64,fid])?;
-        if kind == 5 && !display.is_empty() && is_generic_file_text(&title) {
-            // 消息文本还是「分享文件」这类占位符：下载拿到真实文件名后顺手改回，免得不显示扩展名。
-            tx.execute(
-                "UPDATE messages SET media_local_path=?, text=? WHERE fid=? AND gid=?",
-                params![relative, &display, fid, gid],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE messages SET media_local_path=? WHERE fid=? AND gid=?",
-                params![relative, fid, gid],
-            )?;
-        }
+        tx.execute("UPDATE messages SET media_local_path=? WHERE fid=? AND gid=?", params![relative, fid, gid])?;
         tx.commit()?;
         Ok(true)
     }

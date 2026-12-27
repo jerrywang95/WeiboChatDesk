@@ -86,6 +86,13 @@ function parseResult(dom) {
     assert.strictEqual(d.chipHref, "https://github.com/jerrywang95/WeiboChatDesk", "标签链接不对：" + d.chipHref);
     assert.strictEqual(d.badge, "GitHub", "卡片徽标不是 GitHub：" + d.badge);
     assert(d.badgeCls.indexOf("gh") >= 0, "卡片徽标样式类不对：" + d.badgeCls);
+    assert.strictEqual(d.bookBadge, "豆瓣图书");
+    assert.strictEqual(d.movieTitle, "电影名 (2025)");
+    assert.strictEqual(d.movieDesc, "导演 甲 主演 乙");
+    assert.strictEqual(d.githubTitle, "jerrywang95/WeiboChatDesk");
+    assert(d.bookLayout && d.fetchedBookTitle, "图书标题应紧邻徽标，摘要另起一行 "+JSON.stringify(d));
+    assert.strictEqual(d.bookChip, "豆瓣图书");
+    assert.strictEqual(d.bookColor, "rgb(0, 119, 34)");
     assert.strictEqual(d.badgeColor, "rgb(36, 41, 47)", "GitHub 徽标文字应是黑色 #24292f：" + d.badgeColor);
     assert.strictEqual(d.badgeBg, "rgba(23, 23, 23, 0.07)", "GitHub 徽标底色不对：" + d.badgeBg);
     assert.strictEqual(d.title, "jerrywang95/WeiboChatDesk", "卡片标题不对：" + d.title);

@@ -4,7 +4,7 @@ const fs = require("node:fs"), path = require("node:path"), http = require("node
 const { findChrome, spawnHeadlessChrome } = require("./_chrome");
 const read = name => fs.readFileSync(path.join(__dirname, "../frontend", name), "utf8");
 const source = process.env.WCD_BENCH_JS ? fs.readFileSync(process.env.WCD_BENCH_JS, "utf8") : read("app.js");
-async function scenario(n, merge, memoryOnly) {
+async function scenario(n, merge, memoryOnly, restoreMemory, mixed) {
   const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
   const check = (ok, label) => { if (!ok) throw Error(label); };
   const stats = a => {
@@ -14,6 +14,50 @@ async function scenario(n, merge, memoryOnly) {
   S.current = 111;
   S.groups = [{gid:111,name:"A",unread:merge?n/2:n},{gid:222,name:"B",unread:merge?n/2:0}];
   S.merge = merge; S.mergeGids = [111,222]; S.read = {}; S.hasMore = false;
+  if(restoreMemory){
+    // Equal mounted windows at all checkpoints. No retained fixture array.
+    const first=420, start=Date.now()-3*86400000, samples=[];
+    function message(i){
+      const extra=mixed && i>first;
+      const text="第"+i+"条"+"这是一条模拟群聊消息。".repeat(extra && i%10===0?60:1+i%9);
+      const path="https://example.invalid/"+i+"/"+"a".repeat(90);
+      const cards=extra && i%5===1?[{kind:"weibo",url:path,author:"甲",desc:"模拟图文内容".repeat(50),
+        pics:Array.from({length:4},(_,j)=>({thumb:path+"/thumb"+j,large:path+"/large"+j}))}]:[];
+      const images=extra && i%5===2?[path+"/1.jpg",path+"/2.jpg"]:[];
+      return JSON.parse(JSON.stringify({mid:String(i),id:i,gid:merge && i%2?222:111,
+        ts:start+(i-first)*60000,sender_id:i%40+1,sender_name:"测试"+(i%40),
+        text,raw_text:text,own_text:text,kind:cards.length?"card":images.length?"image":"normal",
+        media_type:cards.length?14:images.length?1:0,images,cards,links:[],recall_mids:[]}));
+    }
+    S.mode="context";S.ctxRestore=true;S.hasMoreDown=true;S.userAwayBottom=true;
+    S.items=Array.from({length:first},(_,i)=>message(i+1));
+    S.read={111:start,222:start};
+    S.mids=new Set(S.items.map(m=>m.mid));
+    const oldApi=api;
+    api=async (url,opts)=>{
+      if (!url.startsWith("/api/newer?")) return oldApi(url,opts);
+      const id=Number(new URL(url,location.href).searchParams.get("after_id"));
+      return {items:Array.from({length:Math.min(60,first+n-id)},(_,i)=>message(id+i+1))};
+    };
+    renderAll(S.items);sc.scrollTop=2600;
+    const anchor=windowAnchor();
+    for(const goal of [0,1020,2040,n].filter(x=>x<=n)){
+      while(S.items.length<first+goal){
+        const before=S.items.length;
+        await loadNewer();
+        check(S.items.length>before,"restore stalled");
+        await frame();
+      }
+      await new Promise(r=>setTimeout(r,220));
+      window.gc();window.gc();await frame();
+      const a=windowAnchor();
+      check(a.mid===anchor.mid && Math.abs(a.top-anchor.top)<2,"restore position changed");
+      check(pillPending.size===goal && S.read[111]===start && S.read[222]===start,"read state changed");
+      samples.push({extra:goal,loaded:S.items.length,nodes:listEl.querySelectorAll(".msg").length,
+        heapMiB:+(performance.memory.usedJSHeapSize/1048576).toFixed(2),renderer:await (await fetch("/memory")).json()});
+    }
+    return {merge,mixed,samples};
+  }
   S.items = Array.from({length:n}, (_,i) => ({
     mid:String(i+1),id:i+1,gid:merge && i%2 ? 222 : 111,ts:1700000000000+i*1000,
     sender_id:1+i%4,sender_name:"测试",text:"离线滚动样本 "+i+" 内容".repeat(i%17),media_type:0,kind:"normal"
@@ -336,16 +380,54 @@ async function scenario(n, merge, memoryOnly) {
       for(const i of [1,2,3]){
         const b=find(i).querySelector(i===3?".m-text":".m-bubble");
         if(i!==3) check(b?.querySelector(".m-card .c-bili-cover"),"no Bilibili cover "+i);
-        b.removeAttribute("data-fit");
-        const base=b.getBoundingClientRect();
-        queueBubbleFit(b);fitBubbles();
-        const fitted=b.getBoundingClientRect();
-        check(fitted.height<=base.height+.01 && fitted.width<=base.width+1 && fitted.width>0 && b.scrollWidth<=b.clientWidth+1,"invalid bubble "+i);
-        dims.push([base.width,fitted.width,base.height,fitted.height]);
+        check(!listEl.querySelector("[data-fit]"),"legacy fit width reappeared");
+        const r=b.getBoundingClientRect();
+        check(r.width>0 && b.scrollWidth<=b.clientWidth+1,"invalid bubble "+i);
+        dims.push([Math.round(r.width),Math.round(r.height)]);
       }
-      check(dims.some(d=>d[1]<d[0]-5),"no bubble contracted "+JSON.stringify(dims));
-      if(!merge) check(dims.slice(0,2).every(d=>d[1]<d[0]-5),"cards failed to contract "+JSON.stringify(dims));
+      // 卡片宽度随内容夹在 [360, 520]：内容少的（这条转发语很短）停在下限 360，不再一律铺满
+      const wbBox=wb.getBoundingClientRect();
+      const wbBody=find(0).querySelector(".m-body").clientWidth;
+      check(wbBox.width>=359 && wbBox.width<=Math.min(wbBody,520)+1,"card width out of range "+JSON.stringify({w:wbBox.width,body:wbBody}));
       results.push({dims});
+      const author="测试发送者名字",pic="https://wx4.sinaimg.cn/bmiddle/test.jpg";
+      const post={kind:"weibo",author,title:author,author_uid:"123456",url:"https://weibo.com/123456/test",
+        desc:"短文测试图",created:"2026-12-24 11:15:40",pics:[{thumb:pic,large:pic}]};
+      S.items=[{...rows[0],sender_name:author,cards:[post]}];
+      renderAll(S.items);
+      const a=find(0).querySelector(".m-card");
+      const by=a.querySelector(".c-byline");
+      check(by?.textContent===author && by.clientWidth>0 && by.scrollWidth<=by.clientWidth+1,"author squeezed out");
+      check(searchCardEl(post,author).querySelector(".c-byline")?.textContent===author,"self-shared author missing");
+      // Force the original text, its quote and a standalone preview to reflow
+      // at two widths. The largest sample exceeds the former list width cap.
+      const savedStyle=sc.style.cssText;
+      const prose="宽屏测试文字".repeat(14);
+      const wideRows=rows.slice(0,3).map((row,i)=>({...row,kind:"normal",text:prose,own_text:prose,
+        cards:[],links:[],quote:null,sender_id:100+i}));
+      Object.assign(wideRows[1],{kind:"card",cards:[{kind:"weibo",url:"https://weibo.com/123456/a",desc:prose}]});
+      Object.assign(wideRows[2],{text:"收到",own_text:"收到",quote:{author:"甲",text:prose}});
+      S.items=wideRows;
+      sc.style.cssText="position:fixed;inset:0 auto auto 0;height:880px;width:760px";
+      renderAll(wideRows);
+      const boxes=wideRows.map((_,i)=>find(i).querySelector(i?".m-bubble":".m-text"));
+      const measure=async width=>{
+        sc.style.width=width+"px";
+        await new Promise(r=>setTimeout(r,250));
+        return {list:Math.round(listEl.getBoundingClientRect().width),
+          boxes:boxes.map(b=>[Math.round(b.getBoundingClientRect().width),Math.round(b.getBoundingClientRect().height)]),
+          card:Math.round(find(1).querySelector(".m-card").getBoundingClientRect().width)};
+      };
+      const narrow=await measure(760), wide=await measure(merge?3200:1600);
+      // 上限恢复（单群 920 / 双栏 1520），气泡尽量用满横向空间：宽屏更宽、不更高
+      check(wide.list<=(merge?1520:920)+1 && wide.list>narrow.list,"list width cap "+JSON.stringify({narrow,wide}));
+      check(wide.boxes[0][0]>narrow.boxes[0][0] && wide.boxes[0][1]<=narrow.boxes[0][1],"text bubble did not use wider space "+JSON.stringify({narrow,wide}));
+      check(Math.abs(wide.card-520)<=2,"card did not fill to cap "+JSON.stringify({narrow,wide}));
+      check(wide.boxes[2][0]>narrow.boxes[2][0] && wide.boxes[2][1]<=narrow.boxes[2][1],"quote bubble did not use wider space "+JSON.stringify({narrow,wide}));
+      const again=await measure(760);
+      check(again.boxes.every((b,i)=>b[1]===narrow.boxes[i][1]),"resize changed line count");
+      results.push({narrow,wide});
+      sc.style.cssText=savedStyle;
       const long=stream.slice();
       long[400]={...long[400],kind:"card",cards:rows[0].cards,sender_id:777};
       long[410]={...long[410],kind:"minicard",cards:rows[0].cards,sender_id:777};
@@ -364,6 +446,66 @@ async function scenario(n, merge, memoryOnly) {
       const badges=[...groupListEl.querySelectorAll(".g-badge")];
       check(["2001","12345","14346"].every(v=>badges.some(b=>b.textContent===v && b.clientWidth>=b.scrollWidth &&
         b.parentElement.clientWidth>=b.parentElement.scrollWidth)),"sidebar count "+badges.map(b=>b.textContent));
+      if (merge) {
+        // Alternate groups so a missed resize visibly overlaps the following row.
+        S.items=Array.from({length:48},(_,i)=>({mid:String(i+1),id:i+1,gid:i%2?222:111,
+          ts:1700000000000+i*1000,sender_id:i%4+1,sender_name:"test",text:"row "+i,kind:"normal"}));
+        S.mids=new Set(S.items.map(m=>m.mid));
+        renderAll(S.items);
+        mgSettleReset();
+        const nodes=[...listEl.querySelectorAll(".msg")].sort((a,b)=>a.dataset.ts-b.dataset.ts);
+        const overlap=()=>Math.max(0,...nodes.slice(1).map((node,i)=>
+          nodes[i].getBoundingClientRect().bottom-node.getBoundingClientRect().top));
+        const verify=async (label,delay)=>{
+          check(overlap()>20,label+" not exercised");
+          await new Promise(r=>setTimeout(r,delay));
+          check(overlap()<1 && !mgLedgerStale(),label+" overlap "+overlap());
+        };
+        nodes[4].style.paddingBottom="43px";
+        await verify("before first observer notification",750);
+        nodes[10].style.paddingBottom="83px";
+        await frame();await frame();
+        check(mgSettleT || !mgLedgerStale(),"border-box resize not detected");
+        await verify("padding changed",750);
+        S.mgRO.unobserve(nodes[4]);
+        nodes[4].style.paddingBottom="113px";
+        await verify("missed resize",2100);
+        const count=mgSettleN;
+        await new Promise(r=>setTimeout(r,1700));
+        check(count===mgSettleN,"idle timeline kept reflowing");
+        results.push({overlap:overlap(),idleReflows:mgSettleN-count});
+      }
+      S.items=Array.from({length:650},(_,i)=>({mid:String(i+1),id:i+1,gid:merge&&i%2?222:111,
+        ts:1700000000000+i*1000,sender_id:i%4+1,sender_name:"test",text:("row "+i+" ").repeat(i%7===0?100:1),kind:"normal"}));
+      S.mids=new Set(S.items.map(m=>m.mid));
+      S.groupCache={}; S.mode="live"; S.loading=false;
+      S.groups.forEach(g=>g.total=650);
+      renderAll(S.items);
+      mountMid("432");
+      Object.assign(S.items[431],{quote:{author:"test",text:"row 21"},own_text:"reply"});
+      renderAll(S.items);
+      const pause=()=>new Promise(r=>setTimeout(r,350));
+      await pause();
+      const pos=()=>listEl.querySelector('.msg[data-mid="432"]').getBoundingClientRect().top-sc.getBoundingClientRect().top;
+      sc.scrollTop+=pos()-260;
+      await pause();
+      const positions=[pos()], traces=[];
+      for(let k=0;k<3;k++){
+        pushJumpFrame({...captureSource(null),mid:"432"});
+        mountMid("22");
+        scrollToMsg(listEl.querySelector('.msg[data-mid="22"]'));
+        if (k !== 1) await pause(); // 第二轮在跳转的首帧回调前直接返回
+        await jumpBack();
+        const trace=[pos()];
+        for(let i=0;i<6;i++){await frame();trace.push(pos());}
+        traces.push(trace);
+        check(!listEl.classList.contains("jump-stabilize"),"stale jump stabilization");
+        await pause();
+        positions.push(pos());
+      }
+      results.push({positions,traces});
+      check(traces.flat().every(y=>Math.abs(y-positions[0])<=1),"quote return first frames "+JSON.stringify(traces));
+      check(positions.every(y=>Math.abs(y-positions[0])<=1),"quote return drift "+positions);
     }
   }
   return results;
@@ -375,7 +517,7 @@ async function run(n,merge) {
     .replace(/  boot\(\);\s*\}\)\(\);\s*$/, () =>
       `const orig = pillRefresh;
        pillRefresh = () => {const t=performance.now(); orig(); window.lastCost=performance.now()-t;};
-       (${scenario})(${n},${merge},${!!process.env.WCD_MEMORY_ONLY}).then(report).catch(e=>report({error:e.stack}));
+       (${scenario})(${n},${merge},${!!process.env.WCD_MEMORY_ONLY},${!!process.env.WCD_RESTORE_MEMORY},${process.env.WCD_RESTORE_MEMORY==="mixed"}).then(report).catch(e=>report({error:e.stack}));
        })();`);
   if (js===source) throw Error("missing bootstrap hook");
   const done = Promise.withResolvers();
@@ -411,7 +553,7 @@ async function run(n,merge) {
   });
   await new Promise(resolve=>srv.listen(0,"127.0.0.1",resolve));
   const ch=spawnHeadlessChrome(findChrome(),["--disable-gpu","--enable-precise-memory-info","--no-first-run","--disable-background-networking",
-    ...(process.env.WCD_MEMORY_ONLY?["--js-flags=--expose-gc"]:[]),
+    ...(process.env.WCD_MEMORY_ONLY||process.env.WCD_RESTORE_MEMORY?["--js-flags=--expose-gc"]:[]),
     "--window-size=1280,900","--user-data-dir="+dir,"http://127.0.0.1:"+srv.address().port+"/"]);
   const closed=new Promise(r=>ch.on("close",r));
   ch.stderr.on("data",d=>{if(String(d).includes("Uncaught")) console.error(String(d));});
