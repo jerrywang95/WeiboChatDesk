@@ -35,6 +35,19 @@ jobs:
         run: python -m pip install -r requirements.txt
       - name: Run Python regression tests
         run: python -m unittest discover -s tests -t . -v
+      - name: Prepare FFmpeg for real media regeneration tests
+        shell: pwsh
+        run: |
+          $codec = Get-Command ffmpeg -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (!$codec) {
+            if ($IsWindows) { choco install ffmpeg -y --no-progress }
+            else { brew install ffmpeg }
+            if ($LASTEXITCODE -ne 0) { throw 'FFmpeg installation failed' }
+            $codec = Get-Command ffmpeg -CommandType Application -ErrorAction Stop | Select-Object -First 1
+          }
+          $encoders = & $codec.Source -hide_banner -encoders 2>&1
+          if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibx264\b')) { throw 'FFmpeg must support actual H.264 video regeneration' }
+          "WCD_TEST_FFMPEG=$($codec.Source)" >> $env:GITHUB_ENV
       - name: Run Rust core tests
         run: cargo test --manifest-path desktop/core/Cargo.toml --release --locked
       - name: Run Rust desktop tests (Windows)

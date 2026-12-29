@@ -1327,7 +1327,10 @@ pub(super) fn ffmpeg() -> Result<std::process::Command> {
         .ok_or("directory")?
         .join("runtime/media/ffmpeg.exe");
     #[cfg(test)]
-    let bin = if bin.exists() {
+    let bin = if let Some(path) = std::env::var_os("WCD_TEST_FFMPEG") {
+        // CI supplies a real platform-native codec; production always uses the bundled executable.
+        std::path::PathBuf::from(path)
+    } else if bin.exists() {
         bin
     } else {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/codec/ffmpeg-7.1.3/ffmpeg.exe")
