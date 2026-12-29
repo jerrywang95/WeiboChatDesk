@@ -161,6 +161,16 @@ impl ChatService {
                     params![(9000000000000000u64+i as u64).to_string(),integer(&row[0]),sender,DATA["people"][sender.to_string()].as_str(),row[2].as_str(),ts,ts])?;
             }
         }
+        // Older preview databases have no history_only column. Preserve their demo rows
+        // and add the same default used by fresh previews and real account databases.
+        let has_history_only = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='history_only')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !has_history_only {
+            tx.execute("ALTER TABLE messages ADD COLUMN history_only INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         tx.commit()?;
         let read = root.join("read.db");
         read::init(&read)?;
@@ -727,5 +737,37 @@ impl ChatService {
             _ => return Err("unavailable in demo".into()),
         };
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_and_legacy_demo_bootstrap_and_reading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = ChatService::create(tmp.path()).unwrap();
+        let boot = service.api("bootstrap", Params::new(), Value::Null).unwrap();
+        assert_eq!(boot["demo"], true);
+        assert_eq!(boot["groups"].as_array().unwrap().len(), 2);
+        let gid = boot["groups"][0]["gid"].as_i64().unwrap();
+        let params = Params::from([("gid".into(), gid.to_string()), ("skip_history".into(), "1".into())]);
+        let page = service.api("messages", params.clone(), Value::Null).unwrap();
+        assert!(!page["items"].as_array().unwrap().is_empty());
+        drop(service);
+        let db_path = tmp.path().join("messages.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute("ALTER TABLE messages DROP COLUMN history_only", []).unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0)).unwrap();
+        drop(conn);
+        let service = ChatService::create(tmp.path()).unwrap();
+        let migrated = service.api("bootstrap", Params::new(), Value::Null).unwrap();
+        assert_eq!(migrated["groups"][0]["total"], boot["groups"][0]["total"]);
+        let migrated_page = service.api("messages", params, Value::Null).unwrap();
+        assert_eq!(migrated_page["items"].as_array().unwrap().len(), page["items"].as_array().unwrap().len());
+        let conn = Connection::open(db_path).unwrap();
+        let restored: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE history_only=0", [], |r| r.get(0)).unwrap();
+        assert_eq!(restored, count);
     }
 }

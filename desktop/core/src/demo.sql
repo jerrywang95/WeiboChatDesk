@@ -60,6 +60,9 @@ CREATE TABLE messages (
             created_at       INTEGER NOT NULL,     -- 消息时间(ms)
             saved_at         INTEGER NOT NULL,     -- 入库时间(ms)
 
+            -- 演示消息与真实历史数据库使用相同的未读资格字段。
+            history_only     INTEGER NOT NULL DEFAULT 0,
+
             -- 原始数据
             raw_json         TEXT DEFAULT ''
         );
