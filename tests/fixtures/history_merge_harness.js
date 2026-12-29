@@ -912,7 +912,7 @@
     return {
       warnText: warnText, openFromAi: !!openFromAi,
       dlgOpen1: dlgOpen1, aiTabActive: aiTabActive,
-      navCount: document.querySelectorAll("#st-nav [data-st-tab]").length,
+      navCount: document.querySelectorAll("#st-nav [data-st-tab]:not([hidden])").length,
       initial: initial, afterSave: afterSave, afterPromptSave: afterPromptSave,
       afterReset: afterReset, beforeUpdateDisabled: beforeUpdateDisabled, afterUpdate: afterUpdate,
       detail: detailAfter,

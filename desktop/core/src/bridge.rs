@@ -341,6 +341,7 @@ impl Reader {
                     Failure::Expired => "expired",
                     Failure::Network => "network",
                     Failure::Rejected => "rejected",
+                    Failure::RateLimited => "rate_limited",
                 })
             })
     }

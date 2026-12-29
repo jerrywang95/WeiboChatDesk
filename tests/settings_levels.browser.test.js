@@ -94,6 +94,10 @@ function eq(actual, expected, label) {
     eq(d.bAfter2, ["settings-dialog"], "关闭消息呈现应回到设置");
     assert.strictEqual(d.bTab, "reading", "黑名单路径回到设置应保持原分类");
     eq(d.bAfter1, [], "关闭设置应全部退出（黑名单路径）");
+    const storage = parseResult(await runChrome('http://127.0.0.1:' + port + '/?s=storageUsage', path.join(profileRoot, "space")));
+    assert(storage && !storage.error && !storage.errors?.length, JSON.stringify(storage));
+    assert.deepStrictEqual(storage.data, {total:"4 KB",confirmation:true,canceled:true,
+      clears:[{confirm:true,sess:"fake"}],after:"3 KB",disabled:true});
     console.log("OK settings levels browser");
   } finally {
     srv.close();

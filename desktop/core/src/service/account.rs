@@ -21,7 +21,11 @@ pub(super) struct Account {
     pub download: bool,
     pub catchup: String,
     pub interval: u64,
+    #[allow(dead_code)]
     pub stale: i64,
+    pub flights: super::media::Flights,
+    pub images: super::dedup::Images,
+    pub video_memo: Mutex<super::file_media::VideoMemo>,
     pub syncing: AtomicBool,
     pub wake: AtomicBool,
     pub events: broadcast::Sender<String>,
@@ -445,15 +449,23 @@ impl ChatService {
                 ("link_host", ""),
                 ("recall_mids", "[]"),
                 ("recall_by", ""),
+                ("history_only", "0"),
             ] {
                 if !tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name=?)",
                     [name],
                     |r| r.get::<_, bool>(0),
                 )? {
-                    tx.execute_batch(&format!(
-                        "ALTER TABLE messages ADD COLUMN {name} TEXT DEFAULT '{default}'"
-                    ))?;
+                    if name == "history_only" {
+                        // 必须是 INTEGER：TEXT '0' 会让 `COALESCE(history_only,0)=0` 的比较失效
+                        tx.execute_batch(
+                            "ALTER TABLE messages ADD COLUMN history_only INTEGER NOT NULL DEFAULT 0",
+                        )?;
+                    } else {
+                        tx.execute_batch(&format!(
+                            "ALTER TABLE messages ADD COLUMN {name} TEXT DEFAULT '{default}'"
+                        ))?;
+                    }
                 }
             }
         }
@@ -464,9 +476,43 @@ impl ChatService {
             tx.execute("INSERT INTO groups(gid,name,avatar,member_count,owner_id,admins,updated_at,raw_json) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(gid) DO UPDATE SET name=excluded.name,avatar=excluded.avatar,member_count=excluded.member_count,owner_id=excluded.owner_id,admins=excluded.admins,updated_at=excluded.updated_at,raw_json=excluded.raw_json",params![gid,row["name"].as_str().unwrap_or_default(),row["avatar"].as_str().unwrap_or_default(),integer(&row["member_count"]).unwrap_or_default(),integer(&roles["owner"]).unwrap_or_default(),roles["admins"].to_string(),started,row.to_string()])?;
         }
         // Capture the previous high-water mark before any socket can insert live rows.
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS native_progress(gid INTEGER PRIMARY KEY,boundary TEXT,cursor TEXT,top TEXT,up TEXT);CREATE TABLE IF NOT EXISTS native_pending(gid INTEGER PRIMARY KEY)")?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS native_progress(gid INTEGER PRIMARY KEY,boundary TEXT,cursor TEXT,top TEXT,up TEXT);CREATE TABLE IF NOT EXISTS native_pending(gid INTEGER PRIMARY KEY);CREATE TABLE IF NOT EXISTS asset_aliases(key TEXT PRIMARY KEY,path TEXT NOT NULL,mime TEXT NOT NULL DEFAULT '',sha256 TEXT NOT NULL DEFAULT '',size INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0);CREATE TABLE IF NOT EXISTS video_sources(oid TEXT NOT NULL,quality TEXT NOT NULL DEFAULT '',cache_id TEXT NOT NULL DEFAULT '',url TEXT NOT NULL DEFAULT '',duration REAL NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(oid,quality))")?;
+        // 旧库（video_sources 以 oid 单列为主键）迁移到 (oid,quality) 联合主键：逐画质各留一行
+        let vs_pk: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('video_sources') WHERE pk>0",
+            [],
+            |r| r.get(0),
+        )?;
+        if vs_pk == 1 {
+            tx.execute_batch(
+                "ALTER TABLE video_sources RENAME TO video_sources_r79;
+                 CREATE TABLE video_sources(oid TEXT NOT NULL,quality TEXT NOT NULL DEFAULT '',cache_id TEXT NOT NULL DEFAULT '',url TEXT NOT NULL DEFAULT '',duration REAL NOT NULL DEFAULT 0,created_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(oid,quality));
+                 INSERT OR IGNORE INTO video_sources(oid,quality,cache_id,url,duration,created_at) SELECT oid,quality,cache_id,url,0,created_at FROM video_sources_r79;
+                 DROP TABLE video_sources_r79;",
+            )?;
+        }
+        // 上次退出时还在排队/运行的历史任务不自动续跑：暂停，由用户确认「继续」。
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS history_tasks (id TEXT PRIMARY KEY, gid INTEGER NOT NULL, uid INTEGER NOT NULL DEFAULT 0, mode TEXT NOT NULL DEFAULT 'default', state TEXT NOT NULL DEFAULT 'queued', boundary TEXT NOT NULL DEFAULT '', cursor TEXT NOT NULL DEFAULT '', oldest_ts INTEGER NOT NULL DEFAULT 0, newest_ts INTEGER NOT NULL DEFAULT 0, expected_from INTEGER NOT NULL DEFAULT 0, until_ts INTEGER NOT NULL DEFAULT 0, max_msgs INTEGER NOT NULL DEFAULT 0, gen INTEGER NOT NULL DEFAULT 0, pages INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, added INTEGER NOT NULL DEFAULT 0, existing INTEGER NOT NULL DEFAULT 0, confirm INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', retry_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+        )?;
+        for col in ["until_ts", "max_msgs", "gen"] {
+            let has: bool = tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('history_tasks') WHERE name='{col}')"),
+                [],
+                |r| r.get(0),
+            )?;
+            if !has {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE history_tasks ADD COLUMN {col} INTEGER NOT NULL DEFAULT 0"
+                ))?;
+            }
+        }
+        tx.execute(
+            "UPDATE history_tasks SET state='paused', error='interrupted', updated_at=? WHERE state IN ('queued','running','waiting_net','waiting_rate')",
+            [started],
+        )?;
         for gid in &groups {
-            tx.execute("INSERT OR IGNORE INTO native_progress(gid,boundary) VALUES(?,COALESCE((SELECT mid FROM messages WHERE gid=? AND msg_type=321 ORDER BY created_at DESC,id DESC LIMIT 1),'0'))",[gid,gid])?;
+            tx.execute("INSERT OR IGNORE INTO native_progress(gid,boundary) VALUES(?,COALESCE((SELECT mid FROM messages WHERE gid=? AND msg_type=321 AND COALESCE(history_only,0)=0 ORDER BY created_at DESC,id DESC LIMIT 1),'0'))",[gid,gid])?;
         }
         tx.commit()?;
         read::init(&read)?;
@@ -521,6 +567,9 @@ impl ChatService {
                 .unwrap_or(30)
                 .clamp(0, 86400)
                 * 1000,
+            flights: Default::default(),
+            images: Default::default(),
+            video_memo: Default::default(),
             syncing: AtomicBool::new(false),
             wake: AtomicBool::new(false),
             events,

@@ -44,6 +44,17 @@ class _Resp:
 
 
 class ProxyPolicyTest(unittest.TestCase):
+    def test_cache_refresh_preserves_linked_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            archived = root / "archive.jpg"
+            archived.write_bytes(b"original")
+            cached = root / "key.jpg"
+            cached.hardlink_to(archived)
+            m._proxy_cache_save(root, "key", ".jpg", b"updated")
+            self.assertEqual(archived.read_bytes(), b"original")
+            self.assertEqual(cached.read_bytes(), b"updated")
+
     def test_host_matching_requires_domain_boundary(self):
         self.assertTrue(m._proxy_allowed(PROXY_IMG))
         self.assertTrue(m._proxy_allowed("https://mmbiz.qpic.cn/x.jpg"))

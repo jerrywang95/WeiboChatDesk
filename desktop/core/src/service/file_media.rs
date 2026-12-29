@@ -1,5 +1,7 @@
 use super::*;
 mod attachments;
+mod shared;
+pub(super) use shared::Flights;
 pub(super) use attachments::file_settings;
 #[cfg(windows)]
 mod html;
@@ -155,6 +157,7 @@ pub(super) fn mime_for(name: &str) -> Option<&'static str> {
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "heic" => "image/heic",
         "gif" => "image/gif",
         "webp" => "image/webp",
         "bmp" => "image/bmp",
@@ -389,7 +392,7 @@ fn serve(path: &Path, mime: &str, name: &str, range: &str) -> Result<Response> {
     }
     Ok(binary(bytes, mime, name, len, start))
 }
-fn convert_voice(src: &Path, dst: &Path) -> Result<()> {
+pub(super) fn convert_voice(src: &Path, dst: &Path) -> Result<()> {
     let exe = std::env::current_exe()?
         .parent()
         .ok_or("location")?
@@ -431,6 +434,7 @@ pub(super) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
+    let _guard = super::dedup::commit_guard();
     tmp.persist(path)?;
     Ok(())
 }
@@ -484,15 +488,29 @@ impl ChatService {
         let mut duration = arg("dur").parse::<f64>().unwrap_or_default();
         let mut cache_id = url.clone();
         if route == "video" && !arg("oid").is_empty() {
-            let info = remote::video(arg("oid"))?;
-            duration = info["duration"].as_f64().unwrap_or_default();
-            let quality = if info["urls"][arg("q")].is_string() {
-                arg("q")
+            let oid = arg("oid");
+            let want = arg("q");
+            // 每档清晰度各有一条来源映射（oid, quality）。**先按本地可用性选**：
+            // 指定 q → 找该画质是否已有本地文件 / 内容别名；默认 → 任一画质有本地可用就用它。
+            // 本地缺失（未记录 / 已过期 / 文件没了）才联网重取有效地址与时长，并更新映射。
+            if let Some((_, cid, u, dur)) = self.local_video_hit(oid, want) {
+                url = u;
+                cache_id = cid;
+                if dur > 0. {
+                    duration = dur;
+                }
             } else {
-                info["default"].as_str().ok_or("quality")?
-            };
-            url = info["urls"][quality].as_str().ok_or("video")?.to_owned();
-            cache_id = format!("{}-{quality}", arg("oid"));
+                let info = remote::video(oid)?;
+                duration = info["duration"].as_f64().unwrap_or_default();
+                let quality = if info["urls"][want].is_string() {
+                    want
+                } else {
+                    info["default"].as_str().ok_or("quality")?
+                };
+                url = info["urls"][quality].as_str().ok_or("video")?.to_owned();
+                cache_id = format!("{}-{quality}", oid);
+                self.remember_video_source(oid, quality, &cache_id, &url, duration);
+            }
         }
         let key = format!("{:x}", Sha256::digest(cache_id.as_bytes()));
         let root = a.root.join("cache/native");
@@ -500,17 +518,51 @@ impl ChatService {
         if !root.canonicalize()?.starts_with(a.root.canonicalize()?) {
             return Err("cache".into());
         }
-        let file = root.join(&key);
+        let flight = a.flights.get(&key);
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut file = root.join(&key);
         let info = file.with_extension("mime");
         if route == "video" && arg("rv") != "2" && !(file.is_file() && info.is_file()) {
-            let upstream = open_remote(a, &url, range)?;
-            return stream_mp4(upstream, if duration <= 600. { Some(file) } else { None });
+            // 离线优先：缓存原件在只缺 .mime 的，或清理副本时登记了内容别名（归档映射）的，
+            // 都先用本地文件（下面的 serve 支持 Range / 分块），都不可用才联网。
+            let local = sniff_mime(&file).map(|_| file.clone()).or_else(|| self.alias_target(&key).map(|(p, _)| p));
+            match local {
+                Some(p) => file = p,
+                None => {
+                    let upstream = open_remote(a, &url, range)?;
+                    // 完整文件落盘后通知解析缓存失效（按账号 + oid）；下载中断不会触发
+                    let hook = if !arg("oid").is_empty() {
+                        Some(video_commit_hook(a, arg("oid")))
+                    } else {
+                        None
+                    };
+                    return stream_mp4(upstream, if duration <= 600. { Some(file) } else { None }, hook);
+                }
+            }
         }
         let mime = if file.is_file() && info.is_file() {
             fs::read_to_string(info)?
+        } else if let Some(typ) = sniff_mime(&file) {
+            // 原件还在、`.mime` 类型元数据缺失（被清理 / 损坏）：按内容嗅探修复并落盘，离线也能读。
+            if file == root.join(&key) {
+                let _ = save(&info, typ.as_bytes());
+            }
+            typ.to_owned()
+        } else if let Some((path, mime)) = matches!(route, "proxy" | "media").then(|| self.archived_image(&url)).flatten() {
+            // A pending message may still carry the original proxy URL after
+            // its download finishes. Recheck after acquiring the resource lock.
+            file = path;
+            mime
+        } else if let Some((path, mime)) = self.alias_target(&key) {
+            // 清理重复副本时登记的「同 key 内容别名」：原 URL 离线读取切到归档原件（sha/size 复核过）
+            file = path;
+            mime
         } else {
-            let (bytes, typ) = fetch(a, &url, 256 * 1024 * 1024)?;
+            let (bytes, typ) = shared::load(a, &url, 256 * 1024 * 1024)?;
             save(&file, &bytes)?;
+            if typ.starts_with("image/") || image::guess_format(&bytes).is_ok() {
+                a.images.record(&file);
+            }
             save(&info, typ.as_bytes())?;
             typ
         };
@@ -554,6 +606,276 @@ impl ChatService {
             name,
             range,
         )
+    }
+}
+/// 按文件头嗅探常见类型（`.mime` 缺失时本地修复用，不联网）。
+fn sniff_mime(p: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    if !p.is_file() {
+        return None;
+    }
+    let mut h = [0u8; 16];
+    let n = fs::File::open(p).ok()?.read(&mut h).ok()?;
+    let b = &h[..n];
+    if b.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Some("image/png");
+    }
+    if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if b.starts_with(b"GIF8") {
+        return Some("image/gif");
+    }
+    if n >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if n >= 12 && &b[4..8] == b"ftyp" {
+        return match &b[8..12] {
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis" | b"mif1" | b"msf1" => Some("image/heic"),
+            b"qt  " => Some("video/quicktime"),
+            b"avif" | b"avis" => Some("image/avif"),
+            _ => Some("video/mp4"),
+        };
+    }
+    if b.starts_with(b"#!AMR") {
+        return Some("audio/amr");
+    }
+    if b.starts_with(b"%PDF") {
+        return Some("application/pdf");
+    }
+    None
+}
+fn file_sha256(p: &Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(p).ok()?;
+    if f.metadata().ok()?.len() > limit {
+        return None;
+    }
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+impl ChatService {
+    /// 统一的本地视频解析：**已有索引（video_sources）+ 旧版（0.6.3 无索引）键探测**，
+    /// 汇总该 oid 所有「本地可用」的画质（缓存原件或内容别名），按统一默认优先级排好序：
+    /// 720p → 480p → 1080p → q0, q1, …（旧版把未识别标签命名为 q0、q1）。
+    /// 默认播放、显式 q、画质菜单全部用这一份结果，不再各算各的（顺序无关）。
+    /// 结果按 oid 缓存在内存（`Account::video_memo`），Range 请求不再反复查表 / 逐档探测 / 重复校验大文件；
+    /// 清理或新下载后调用 `invalidate_video_cache`。
+    fn resolve_local_videos(&self, oid: &str) -> Vec<VideoPick> {
+        let Some(a) = self.account.as_ref() else {
+            return vec![];
+        };
+        // 记下代次：解析期间如果下载完成提交（或清理 / 新映射）使缓存失效，
+        // 这次查到的旧结果就不许回填（版本号挡住旧查询回填）。
+        let start_epoch = if let Ok(m) = a.video_memo.lock() {
+            if let Some(v) = m.local.get(oid) {
+                return v.clone();
+            }
+            m.epoch
+        } else {
+            0
+        };
+        let rows = self.video_rows(oid);
+        let mut picks: Vec<VideoPick> = vec![];
+        for (q, cid, url, dur) in &rows {
+            if self.local_video_available(cid) {
+                picks.push(VideoPick {
+                    quality: q.clone(),
+                    cache_id: cid.clone(),
+                    url: url.clone(),
+                    duration: *dur,
+                });
+            }
+        }
+        if valid_oid(oid) {
+            // 探测成本受控：固定 3 档标准画质 + 旧版未知标签 q0..q9；每个 oid 只在首次解析时探一遍。
+            let mut probes: Vec<String> = VIDEO_QUALITY_ORDER.iter().map(|q| q.to_string()).collect();
+            for i in 0..=9u32 {
+                probes.push(format!("q{i}"));
+            }
+            for q in probes {
+                if picks.iter().any(|p| p.quality == q) {
+                    continue;
+                }
+                let cid = format!("{oid}-{q}");
+                if self.local_video_available(&cid) {
+                    if !rows.iter().any(|(rq, ..)| rq == &q) {
+                        self.remember_video_source_quiet(oid, &q, &cid, "", 0.0);
+                    }
+                    picks.push(VideoPick {
+                        quality: q,
+                        cache_id: cid,
+                        url: String::new(),
+                        duration: 0.0,
+                    });
+                }
+            }
+        }
+        picks.sort_by(|a, b| {
+            video_default_rank(&a.quality)
+                .cmp(&video_default_rank(&b.quality))
+                .then_with(|| a.quality.cmp(&b.quality))
+        });
+        if let Ok(mut m) = a.video_memo.lock() {
+            // 空结果不缓存（文件正在下载 / 刚提交时，下一次请求要能重新看到新文件）
+            if m.epoch == start_epoch && !picks.is_empty() {
+                m.local.insert(oid.to_string(), picks.clone());
+            }
+        }
+        picks
+    }
+    /// 默认播放 / 显式画质的本地命中：`want` 非空只认该画质；空则取统一优先级里的第一档。
+    fn local_video_hit(&self, oid: &str, want: &str) -> Option<(String, String, String, f64)> {
+        let picks = self.resolve_local_videos(oid);
+        if want.is_empty() {
+            return picks.into_iter().next().map(|p| (p.quality, p.cache_id, p.url, p.duration));
+        }
+        picks
+            .into_iter()
+            .find(|p| p.quality == want)
+            .map(|p| (p.quality, p.cache_id, p.url, p.duration))
+    }
+    fn video_rows(&self, oid: &str) -> Vec<(String, String, String, f64)> {
+        let Ok(conn) = Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+            return vec![];
+        };
+        let Ok(mut stmt) = conn.prepare("SELECT quality,cache_id,url,COALESCE(duration,0) FROM video_sources WHERE oid=? ORDER BY created_at DESC") else {
+            return vec![];
+        };
+        stmt.query_map([oid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
+    }
+    /// `cache/native/<sha256(cache_id)>` 原件还在，或清理副本时登记的内容别名（归档）能解析。
+    fn local_video_available(&self, cache_id: &str) -> bool {
+        let Some(a) = self.account.as_ref() else {
+            return false;
+        };
+        let key = format!("{:x}", Sha256::digest(cache_id.as_bytes()));
+        a.root.join("cache/native").join(&key).is_file() || self.alias_target(&key).is_some()
+    }
+    pub(super) fn invalidate_video_cache(&self) {
+        if let Some(a) = self.account.as_ref() {
+            if let Ok(mut m) = a.video_memo.lock() {
+                m.local.clear();
+                m.alias.clear();
+                m.epoch = m.epoch.wrapping_add(1);
+            }
+        }
+    }
+    /// 本地可播放的画质（含旧版无映射的缓存，含 qN）：与默认播放 / 显式播放同一份解析结果；
+    /// 展示顺序 480p → 720p → 1080p → qN。
+    fn local_video_qualities(&self, oid: &str) -> Vec<String> {
+        let mut qs: Vec<String> = self.resolve_local_videos(oid).into_iter().map(|p| p.quality).collect();
+        qs.sort_by_key(|q| video_q_rank(q));
+        qs.dedup();
+        qs
+    }
+    /// 画质菜单数据（`/api/videoinfo`）：本地优先——有本地可播画质就立刻返回（离线也能显示菜单，
+    /// default 取统一解析的第一档，与不带 q 实际播放一致）；短暂尝试合并远端列表/标题/封面/时长，
+    /// 失败（断网）忽略。没有任何本地版本时才走原来的纯远端查询。
+    pub(super) fn video_info(&self, oid: &str) -> Result<Value> {
+        let local = self.local_video_qualities(oid);
+        if local.is_empty() {
+            let mut info = remote::video(oid)?;
+            info.as_object_mut().unwrap().remove("urls");
+            return Ok(info);
+        }
+        let picked = self.local_video_hit(oid, "").map(|(q, ..)| q);
+        let default = picked.clone().unwrap_or_else(|| local[0].clone());
+        let mut info = json!({"ok":true,"oid":oid,"qualities":local.clone(),"default":default,"duration":0.0,"cache":true,"local":true});
+        if let Ok(mut r) = remote::video_quick(oid) {
+            r.as_object_mut().unwrap().remove("urls");
+            let mut qs = local;
+            if let Some(arr) = r["qualities"].as_array() {
+                for q in arr.iter().filter_map(Value::as_str) {
+                    if !qs.iter().any(|v| v == q) {
+                        qs.push(q.to_string());
+                    }
+                }
+            }
+            qs.sort_by_key(|q| video_q_rank(q));
+            r["ok"] = json!(true);
+            r["oid"] = json!(oid);
+            r["qualities"] = json!(qs);
+            // 初始标签必须与点开后实际播放的画质一致：已选到本地版本时以它为准
+            if let Some(p) = picked {
+                r["default"] = json!(p);
+            }
+            r["local"] = json!(true);
+            info = r;
+        }
+        Ok(info)
+    }
+    fn remember_video_source(&self, oid: &str, quality: &str, cache_id: &str, url: &str, duration: f64) {
+        self.remember_video_source_quiet(oid, quality, cache_id, url, duration);
+        if let Some(a) = self.account.as_ref() {
+            if let Ok(mut m) = a.video_memo.lock() {
+                m.local.remove(oid);
+                m.epoch = m.epoch.wrapping_add(1);
+            }
+        }
+    }
+    /// 只写库不动解析缓存（解析过程内部补索引用，避免自己把自己的代次顶掉）。
+    fn remember_video_source_quiet(&self, oid: &str, quality: &str, cache_id: &str, url: &str, duration: f64) {
+        if let Ok(conn) = Connection::open(&self.db) {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO video_sources(oid,quality,cache_id,url,duration,created_at) VALUES(?,?,?,?,?,?)",
+                rusqlite::params![oid, quality, cache_id, url, duration, now()],
+            );
+        }
+    }
+    /// 内容别名（asset_aliases）：清理某个缓存副本前登记 key → 归档原件；离线读同一 URL 时
+    /// （cache/native/<key> 已删）切到归档文件。返回前复核大小与 sha256，归档被改过就弃用。
+    fn alias_target(&self, key: &str) -> Option<(PathBuf, String)> {
+        let a = self.account.as_ref()?;
+        let conn = Connection::open_with_flags(&self.db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+        let (rel, mime, sha, size): (String, String, String, i64) = conn
+            .query_row(
+                "SELECT path,mime,sha256,size FROM asset_aliases WHERE key=?",
+                [key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok()?;
+        // asset_aliases 里存的是相对账号根（`media/…`）；local_file 以 media/ 为根
+        let p = local_file(&a.root, rel.strip_prefix("media/").unwrap_or(&rel)).ok()?;
+        let meta = p.metadata().ok()?;
+        if meta.len() as i64 != size || size <= 0 || !p.is_file() {
+            return None;
+        }
+        // 可靠的变更标记：NTFS ChangeTime + 文件身份（卷序列号 + 文件索引）。原地改写一个字节、
+        // 即使把修改时间改回去，ChangeTime 也会变；用户态改不回 ChangeTime。拿不到标记时宁可不复用。
+        let stamp = change_marker(&p, &meta);
+        if !sha.is_empty() {
+            // 同一个归档文件（身份 + ChangeTime + 大小都没变）且上次已校验通过：不再整文件重算 sha256
+            // —— 播放一个视频要发很多次 Range 请求，不能每次都把上百 MB 的归档读一遍。
+            if let Ok(m) = a.video_memo.lock() {
+                if let Some(prev) = m.alias.get(key) {
+                    if prev.ok && prev.path == p && prev.sha == sha && prev.size == size && prev.stamp.is_some() && prev.stamp == stamp && prev.mime == mime {
+                        return Some((p, if mime.is_empty() { "application/octet-stream".into() } else { mime }));
+                    }
+                }
+            }
+        }
+        let ok = sha.is_empty() || file_sha256(&p, 1024 * 1024 * 1024).as_deref() == Some(sha.as_str());
+        if let Ok(mut m) = a.video_memo.lock() {
+            m.alias.insert(
+                key.to_string(),
+                AliasMemo { path: p.clone(), mime: mime.clone(), sha: sha.clone(), size, stamp, ok },
+            );
+        }
+        if !ok {
+            return None;
+        }
+        Some((p, if mime.is_empty() { "application/octet-stream".into() } else { mime }))
     }
 }
 #[cfg(test)]
@@ -631,7 +953,7 @@ fn filename_from_disposition(cd: &str) -> String {
 /// FFmpeg 7.1 的 mov 解复用器把 HEIC tile grid 拆成 N 个瓦片流，一次 `-map 0:v`
 /// 能把所有瓦片写成 PNG；再用容器里的 `ispe` 尺寸算出列/行拼回完整大图。
 /// 非 tiled 的普通 HEIC 只有一个流，直接编码即可。
-fn convert_heic(src: &Path, dest: &Path, cache_root: &Path) -> Result<()> {
+pub(super) fn convert_heic(src: &Path, dest: &Path, cache_root: &Path) -> Result<()> {
     const MAX_SIDE: u32 = 4096;
     let dir = tempfile::Builder::new().prefix("heic-").tempdir_in(cache_root)?;
     let pattern = dir.path().join("t_%04d.png");
@@ -720,16 +1042,19 @@ fn convert_heic(src: &Path, dest: &Path, cache_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn looks_heif(path: &Path) -> Result<bool> {
+pub(super) fn looks_heif(path: &Path) -> Result<bool> {
     use std::io::Read;
     let mut handle = fs::File::open(path)?;
     let mut head = [0u8; 12];
     let n = handle.read(&mut head)?;
-    if n < 12 || &head[4..8] != b"ftyp" {
-        return Ok(false);
+    Ok(heif_header(&head[..n]))
+}
+fn heif_header(head: &[u8]) -> bool {
+    if head.len() < 12 || &head[4..8] != b"ftyp" {
+        return false;
     }
     let brand = &head[8..12];
-    Ok([
+    [
         b"heic".as_slice(),
         b"heix",
         b"hevc",
@@ -742,7 +1067,7 @@ fn looks_heif(path: &Path) -> Result<bool> {
         b"msf1",
     ]
     .iter()
-    .any(|b| brand.eq_ignore_ascii_case(*b)))
+    .any(|b| brand.eq_ignore_ascii_case(*b))
 }
 
 fn fileinfo(a: &account::Account, url: &str, hint: &str) -> Result<Response> {
@@ -983,7 +1308,12 @@ impl ChatService {
                     }
                 }
             }
-            if let Some(item) = crate::message::display(&v, &local, size, &note, by) {
+            if let Some(mut item) = crate::message::display(&v, &local, size, &note, by) {
+                // 历史补录（history_only=1）的消息：透传给前端，用于未读资格判定
+                //（角标 / 胶囊 / 分隔线 / 首条未读定位都不算它；普通翻页与搜索照样显示）
+                if integer(&v["history_only"]).unwrap_or(0) == 1 {
+                    item["history_only"] = json!(true);
+                }
                 result.push(item)
             }
         }
@@ -1089,6 +1419,27 @@ fn image_sender_allowed(whitelist: &str, sender_id: i64) -> bool {
             .filter_map(|part| part.trim().parse::<i64>().ok())
             .any(|uid| uid == sender_id)
 }
+/// 供历史补录（history_sync）与下载前复核共用：按当前白名单判断这张图是否允许下载。
+pub(super) fn image_allowed_list(whitelist: &str, sender_id: i64) -> bool {
+    image_sender_allowed(whitelist, sender_id)
+}
+/// 文件设置里的「自动下载附件」开关（config.desktop_file_settings，缺省开）。
+pub(super) fn file_auto_enabled(conn: &Connection) -> bool {
+    conn.query_row("SELECT value FROM config WHERE key='desktop_file_settings'", [], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    .map(|v| v["auto"] == true)
+    .unwrap_or(true)
+}
+/// 下载前复核：图片是否仍在白名单内（配置变化后旧队列不能绕过新策略）。
+pub(super) fn image_download_allowed(conn: &Connection, sender_id: i64) -> bool {
+    let whitelist: String = conn
+        .query_row("SELECT value FROM config WHERE key='image_whitelist'", [], |r| r.get(0))
+        .unwrap_or_default();
+    image_sender_allowed(&whitelist, sender_id)
+}
 impl account::Account {
     pub(super) fn enqueue(&self, msg: &Value) -> Result<()> {
         let Some(kind @ (1 | 5)) = integer(&msg["media_type"]) else {
@@ -1127,14 +1478,22 @@ impl account::Account {
             .filter_map(|v| integer(&v["id"]))
         {
             use rusqlite::OptionalExtension;
-            next=conn.query_row("SELECT f.fid,f.orig_url,f.media_type,m.text FROM media_files f JOIN messages m ON m.mid=f.mid AND m.gid=f.gid WHERE f.gid=? AND f.media_type IN(1,5) AND f.status IN('pending','failed') AND f.attempts<3 AND f.orig_url<>'' ORDER BY f.attempts,f.id DESC LIMIT 1",[g],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,g))).optional()?;
+            next=conn.query_row("SELECT f.fid,f.orig_url,f.media_type,m.text,m.sender_id FROM media_files f JOIN messages m ON m.mid=f.mid AND m.gid=f.gid WHERE f.gid=? AND f.media_type IN(1,5) AND f.status IN('pending','failed') AND f.attempts<3 AND f.orig_url<>'' ORDER BY f.attempts,f.id DESC LIMIT 1",[g],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,String>(3)?,g,r.get::<_,i64>(4).unwrap_or(0)))).optional()?;
             if next.is_some() {
                 break;
             }
         }
-        let Some((fid, url, kind, title, gid)) = next else {
+        let Some((fid, url, kind, title, gid, sender)) = next else {
             return Ok(false);
         };
+        if kind == 1 && !image_download_allowed(&conn, sender) {
+            // 旧队列 / 白名单收紧：下载前按当前配置复核，不合格的转 deferred 不联网。
+            conn.execute(
+                "UPDATE media_files SET status='deferred' WHERE fid=? AND gid=? AND status IN ('pending','failed')",
+                params![fid, gid],
+            )?;
+            return Ok(true);
+        }
         if kind == 5 {
             let policy = file_settings(&conn);
             self.download_attachment(&mut conn, gid, &fid, &url, &title, Some(&policy))?;
@@ -1144,8 +1503,11 @@ impl account::Account {
             "UPDATE media_files SET attempts=attempts+1,status='failed' WHERE fid=?",
             [&fid],
         )?;
-        let (bytes, _) = fetch(self, &url, 100 * 1024 * 1024)?;
-        let ext = image::guess_format(&bytes)?.extensions_str().first().copied().unwrap_or("jpg");
+        let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+        let flight = self.flights.get(&key);
+        let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+        let source = shared::original(self, &url, &key)?;
+        let ext = source.ext;
         let root = self.root.join("media").join(gid.to_string());
         fs::create_dir_all(&root)?;
         if !root.canonicalize()?.starts_with(self.root.canonicalize()?) {
@@ -1155,9 +1517,10 @@ impl account::Account {
         let path = root.join(&filename);
         // Local paths are relative to the account's media root, including for external DBs.
         let relative = format!("{gid}/{filename}");
-        save(&path, &bytes)?;
+        let size = source.install(&path)?;
+        self.images.record(&path);
         let tx = conn.transaction()?;
-        tx.execute("UPDATE media_files SET local_path=?,status='done',downloaded_at=?,file_size=? WHERE fid=?",params![relative,now(),bytes.len() as i64,fid])?;
+        tx.execute("UPDATE media_files SET local_path=?,status='done',downloaded_at=?,file_size=? WHERE fid=?",params![relative,now(),size as i64,fid])?;
         tx.execute("UPDATE messages SET media_local_path=? WHERE fid=? AND gid=?", params![relative, fid, gid])?;
         tx.commit()?;
         Ok(true)
@@ -1175,7 +1538,14 @@ impl futures_core::Stream for Chunks {
         self.0.poll_recv(cx)
     }
 }
-fn pipe(mut reader: impl Read + Send + 'static, cache: Option<(PathBuf, u64)>) -> axum::body::Body {
+fn pipe(reader: impl Read + Send + 'static, cache: Option<(PathBuf, u64)>) -> axum::body::Body {
+    pipe_with(reader, cache, None)
+}
+fn pipe_with(
+    mut reader: impl Read + Send + 'static,
+    cache: Option<(PathBuf, u64)>,
+    on_commit: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> axum::body::Body {
     use std::io::Write;
     let (tx, rx) = tokio::sync::mpsc::channel(4);
     std::thread::spawn(move || {
@@ -1210,12 +1580,31 @@ fn pipe(mut reader: impl Read + Send + 'static, cache: Option<(PathBuf, u64)>) -
         if let (Some(temp), Some((dest, expected))) = (temp, cache) {
             if received == expected && temp.persist(&dest).is_ok() {
                 let _ = save(&dest.with_extension("mime"), b"video/mp4");
+                // 完整文件已提交（完整性检查通过）：此刻才通知解析缓存失效
+                if let Some(done) = on_commit {
+                    done();
+                }
             }
         }
     });
     axum::body::Body::from_stream(Chunks(rx))
 }
-fn stream_mp4(res: reqwest::blocking::Response, dest: Option<PathBuf>) -> Result<Response> {
+/// 下载完成提交后的回调：把该账号下这个 oid 的本地解析结果作废（并推进代次阻止旧查询回填）。
+fn video_commit_hook(a: &Arc<account::Account>, oid: &str) -> Arc<dyn Fn() + Send + Sync> {
+    let a = a.clone();
+    let oid = oid.to_string();
+    Arc::new(move || {
+        if let Ok(mut m) = a.video_memo.lock() {
+            m.local.remove(&oid);
+            m.epoch = m.epoch.wrapping_add(1);
+        }
+    })
+}
+fn stream_mp4(
+    res: reqwest::blocking::Response,
+    dest: Option<PathBuf>,
+    on_commit: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<Response> {
     let status = res.status();
     let len = res.content_length();
     let mut response = binary(vec![], "video/mp4", "", 0, None);
@@ -1239,7 +1628,7 @@ fn stream_mp4(res: reqwest::blocking::Response, dest: Option<PathBuf>) -> Result
     let cache = dest
         .zip(len)
         .filter(|(_, n)| full && *n > 0 && *n <= 256 * 1024 * 1024);
-    *response.body_mut() = pipe(res, cache);
+    *response.body_mut() = pipe_with(res, cache, on_commit);
     Ok(response)
 }
 
@@ -1284,5 +1673,117 @@ mod playback_tests {
         assert!(image_sender_allowed("7, 42,99", 42));
         assert!(!image_sender_allowed("7,99", 42));
         assert!(!image_sender_allowed("7,bad", 42));
+    }
+}
+
+/// 旧版（0.6.3）的标准画质键：`sha256("{oid}-{quality}")`；未知标签另有 q0、q1…
+const VIDEO_QUALITY_ORDER: &[&str] = &["480p", "720p", "1080p"];
+/// 画质菜单展示顺序：480p → 720p → 1080p → qN → 其他
+fn video_q_rank(q: &str) -> (u8, u32) {
+    match q {
+        "480p" => (0, 0),
+        "720p" => (1, 0),
+        "1080p" => (2, 0),
+        _ => match q.strip_prefix('q').and_then(|n| n.parse::<u32>().ok()) {
+            Some(n) => (3, n),
+            None => (4, 0),
+        },
+    }
+}
+/// 默认档统一优选顺序：720p → 480p → 1080p → q0, q1, … → 其他
+fn video_default_rank(q: &str) -> (u8, u32) {
+    match q {
+        "720p" => (0, 0),
+        "480p" => (1, 0),
+        "1080p" => (2, 0),
+        _ => match q.strip_prefix('q').and_then(|n| n.parse::<u32>().ok()) {
+            Some(n) => (3, n),
+            None => (4, 0),
+        },
+    }
+}
+/// 文件变更标记（用于别名校验结果记忆化）：文件身份（卷序列号、文件索引）+ 系统改动时间 + 大小。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileStamp {
+    pub marker: (u64, u64, i64),
+    pub size: i64,
+}
+#[cfg(windows)]
+fn change_marker(p: &Path, _meta: &fs::Metadata) -> Option<FileStamp> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+    let f = fs::File::open(p).ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: 借用的 File 持有有效句柄，info 可写；FILE_BASIC_INFO 尺寸传给系统
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            f.as_raw_handle(),
+            FileBasicInfo,
+            &mut info as *mut _ as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let (vol, idx, _) = super::dedup::id(&f).ok()?;
+    // ChangeTime：任何写入（含把 LastWriteTime 改回去）都会更新，用户态无法伪造
+    Some(FileStamp { marker: (vol, idx, info.ChangeTime), size: f.metadata().ok()?.len() as i64 })
+}
+#[cfg(not(windows))]
+fn change_marker(p: &Path, _meta: &fs::Metadata) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(p).ok()?;
+    Some(FileStamp { marker: (m.dev(), m.ino(), m.ctime() * 1_000_000_000 + m.ctime_nsec()), size: m.len() as i64 })
+}
+/// 统一的本地画质解析结果（一档一行）。
+#[derive(Clone)]
+pub(super) struct VideoPick {
+    pub quality: String,
+    pub cache_id: String,
+    pub url: String,
+    pub duration: f64,
+}
+#[derive(Clone)]
+pub(super) struct AliasMemo {
+    pub path: PathBuf,
+    pub mime: String,
+    pub sha: String,
+    pub size: i64,
+    pub stamp: Option<FileStamp>,
+    pub ok: bool,
+}
+/// `Account::video_memo` 的内容：本地画质解析缓存 + 别名校验记忆化（进程内，随账号生命周期）。
+#[derive(Default)]
+pub(super) struct VideoMemo {
+    local: HashMap<String, Vec<VideoPick>>,
+    alias: HashMap<String, AliasMemo>,
+    /// 缓存代次：每次失效 +1，解析开始时的代次与写入时不一致就不许回填
+    epoch: u64,
+}
+/// 与 remote::video 的 oid 校验同一口径（防任意字符串被当成旧键探测输入）。
+fn valid_oid(oid: &str) -> bool {
+    let Some((a, b)) = oid.split_once(':') else {
+        return false;
+    };
+    (1..=6).contains(&a.len())
+        && a.bytes().all(|c| c.is_ascii_digit())
+        && (6..=25).contains(&b.len())
+        && b.bytes().all(|c| c.is_ascii_digit())
+}
+
+#[cfg(test)]
+impl ChatService {
+    /// 测试用：登记一条视频来源映射（使解析缓存失效），模拟「下载前登记」。
+    pub(super) fn t_remember_video(&self, oid: &str, quality: &str, duration: f64) {
+        self.remember_video_source(oid, quality, &format!("{oid}-{quality}"), "", duration);
+    }
+    /// 测试用：走真实带完成回调的管道写一份缓存文件（模拟下载完成提交）。
+    pub(super) fn t_pipe_save(&self, oid: &str, dest: PathBuf, data: &'static [u8], expected: u64) -> axum::body::Body {
+        let hook = (!oid.is_empty()).then(|| video_commit_hook(self.account.as_ref().unwrap(), oid));
+        pipe_with(std::io::Cursor::new(data), Some((dest, expected)), hook)
+    }
+    pub(super) fn t_alias_ok(&self, k: &str) -> bool {
+        self.alias_target(k).is_some()
     }
 }

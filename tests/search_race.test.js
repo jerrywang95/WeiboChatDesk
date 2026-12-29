@@ -188,7 +188,7 @@ function makeSwitchCtx() {
     + " var bootRestorePos = null; var bootPillAfterMid = null;"
     + " var _facetsFor = ''; var _facetsLoading = ''; var _facetsSeq = 0;", ctx);
   ["searchScopeKey", "fillFacetSelect", "resetFacetSelects", "refreshFacetsForScope",
-   "loadFacets", "selectGroup", "selectMerge"].forEach((n) =>
+   "loadFacets", "selectGroup", "selectMerge", "mgUpReset", "mgAnyMore"].forEach((n) =>
     vm.runInContext(extract(n), ctx));
   return { ctx, els, calls, toasts };
 }

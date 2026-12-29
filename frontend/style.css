@@ -2065,6 +2065,15 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
   padding: 9px 12px; border-radius: 8px; font-size: 13px;
   color: var(--text-2); cursor: pointer; display: flex; align-items: center; gap: 8px;
 }
+.st-nav-item[hidden], #space-data[hidden] { display: none !important; }
+.space-head { display: flex; justify-content: space-between; align-items: center; }
+#space-total { font-size: 24px; font-variant-numeric: tabular-nums; }
+#space-bar { display: flex; overflow: hidden; height: 10px; border-radius: 6px; background: var(--border); margin: 9px 0 14px; }
+#space-rows .st-row { font-variant-numeric: tabular-nums; min-height: 0; padding-block: 9px; }
+#space-rows i { width: 9px; height: 9px; border-radius: 3px; }
+#space-confirm { flex-wrap: wrap; font-size: 13px; }
+#space-confirm .st-row-main { min-width: min(180px,100%); }
+#space-yes { color: var(--accent); font-weight: 600; }
 .st-nav-item:hover { background: var(--hover); color: var(--text); }
 .st-nav-item.is-active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 .st-nav-item .st-nav-ico { flex: 0 0 auto; font-size: 14px; line-height: 1; opacity: .9; }
@@ -3632,3 +3641,23 @@ body.pick-mode .msg-system.picked .sys-inner::before { content: "✓ "; color: v
 
 .m-video-basic { max-width: min(360px, 100%); max-height: 260px; border-radius: 8px; background: #000; }
 .m-images.basic .m-image { cursor: zoom-in; }
+
+/* 聊天记录（历史同步）与存储计划 */
+.st-warn { color: #c26a00; }
+.hist-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 0; }
+.hist-check { display: inline-flex; align-items: center; gap: 6px; }
+.hist-group-row { align-items: flex-start; gap: 8px; flex-wrap: wrap; }
+.hist-group-main { display: inline-flex; align-items: center; gap: 6px; }
+.hist-group-desc { display: block; color: var(--muted, #8a94a0); font-size: 12px; }
+.hist-tasks-title { margin-top: 14px; }
+.hist-tasks { display: flex; flex-direction: column; gap: 8px; }
+.hist-task { border: 1px solid var(--border, #e3e6ea); border-radius: 8px; padding: 8px 10px; }
+.hist-task-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hist-task-name { font-weight: 600; }
+.hist-task-btns { display: inline-flex; gap: 6px; }
+.hist-task-line { font-size: 12px; color: var(--muted, #6b7480); line-height: 1.6; }
+.hist-confirm { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; font-size: 13px; }
+.hist-mode { border: 1px solid var(--border, #e3e6ea); border-radius: 8px; padding: 6px 10px; display: flex; flex-direction: column; gap: 4px; margin: 6px 0 8px; }
+.hist-mode label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.hist-scope input[type="date"], .hist-scope input[type="number"] { min-width: 0; padding: 2px 6px; border: 1px solid var(--border, #d0d4da); border-radius: 6px; background: transparent; color: inherit; font: inherit; }
+.hist-scope input[type="number"] { width: 86px; }

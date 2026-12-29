@@ -875,6 +875,101 @@ class Pipeline:
                 log.debug("prefetch_newest gid=%s: %s", gid, e)
         return out
 
+    def initial_fill(self, gid: int, per_group: int = 100, max_pages: int = 2) -> dict:
+        """新开箱默认：只取最近 per_group 条（最多 max_pages 页），不再一上来 20 页往回补。
+
+        与桌面 Rust 版 pull_newest 的「空库」口径一致。更早的历史：上翻按需
+        （fetch_older_page）或「获取全部历史消息」显式同步。
+        """
+        gid = int(gid)
+        with self._catchup_locks_guard:
+            lock = self._catchup_locks.setdefault(gid, __import__("threading").Lock())
+        with lock:
+            wdb, crawler = self.wdb, self.crawler
+            try:
+                cookie, _src = settings.read_cookie()
+            except Exception:
+                cookie = ""
+            if not cookie:
+                return self._result(gid, 0, None, status="error", error="no cookie")
+            try:
+                session = crawler.make_session(cookie)
+            except Exception as e:
+                return self._result(gid, 0, None, status="error", error=str(e)[:200])
+            max_mid = None
+            new_count = 0
+            for _ in range(max_pages):
+                try:
+                    msgs = crawler.fetch_messages(session, gid, count=50, max_mid=max_mid)
+                except Exception as e:
+                    if type(e).__name__ == "CookieExpiredError":
+                        raise
+                    return self._result(gid, new_count, None,
+                                        status="error" if not new_count else "partial",
+                                        error=str(e)[:200])
+                if not msgs:
+                    break
+                rep = self._handle_raw_report(msgs, default_gid=gid)
+                new_count += len(rep.get("new") or [])
+                if len(msgs) < 50:
+                    break
+                oldest = str(msgs[0].get("id") or "")
+                if not oldest.isdigit():
+                    break
+                max_mid = oldest
+                if new_count >= per_group:
+                    break
+            if new_count:
+                try:
+                    wdb.refresh_group_range(gid)
+                except Exception:
+                    pass
+            # 清掉启动时冻结的「0 边界」：之后的重连/手动同步只补增量，不再回头翻旧账
+            try:
+                if not self.pending(gid):
+                    self.release_boundary(gid)
+            except Exception:
+                pass
+            return self._result(gid, new_count, None, status="ok", error="")
+
+    def fetch_older_page(self, gid: int) -> dict:
+        """按需上翻一页：以本地最旧一条为游标，向服务器要一页更早的消息入库。
+
+        不建 pending / 不改补抓边界（无状态），只补这一页。
+        """
+        gid = int(gid)
+        with self._catchup_locks_guard:
+            lock = self._catchup_locks.setdefault(gid, __import__("threading").Lock())
+        with lock:
+            wdb, crawler = self.wdb, self.crawler
+            try:
+                cookie, _src = settings.read_cookie()
+            except Exception:
+                cookie = ""
+            if not cookie:
+                return {"ok": False, "gid": gid, "added": 0, "fetched": 0, "at_end": False, "error": "no cookie"}
+            oldest = None
+            try:
+                row = wdb.get_conn().execute(
+                    "SELECT mid FROM messages WHERE gid=? AND msg_type=321 ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (gid,)).fetchone()
+                oldest = str(row[0]) if row and row[0] is not None else None
+            except Exception as e:
+                log.debug("fetch_older_page oldest gid=%s: %s", gid, e)
+            max_mid = oldest if (oldest and oldest.isdigit()) else None
+            try:
+                session = crawler.make_session(cookie)
+                msgs = crawler.fetch_messages(session, gid, count=50, max_mid=max_mid)
+            except Exception as e:
+                if type(e).__name__ == "CookieExpiredError":
+                    raise
+                return {"ok": False, "gid": gid, "added": 0, "fetched": 0, "at_end": False, "error": str(e)[:200]}
+            if not msgs:
+                return {"ok": True, "gid": gid, "added": 0, "fetched": 0, "at_end": True}
+            rep = self._handle_raw_report(msgs, default_gid=gid)
+            return {"ok": True, "gid": gid, "added": len(rep.get("new") or []),
+                    "fetched": len(msgs), "at_end": False}
+
     def catch_up(self, gid: int, max_pages: int = 30) -> dict:
         """增量补齐：从最新往前翻页，翻到与「断线前已归档」的边界衔接为止。"""
         with self._catchup_locks_guard:
@@ -940,6 +1035,7 @@ class Pipeline:
         # 只要解析失败，对应位置就停在失败页之前；下一轮重新抓到这一页、解析通过后继续。
         phase1_failed = False
         deep_failed = False
+        empty_pages = 0          # 连续空页计数：单次空页不能判「到头」
         native = _native.Catchup(boundary, resume_cursor, prev_top, up_cursor) if _native else None
         for _page in range(max_pages):
             pages += 1
@@ -955,8 +1051,14 @@ class Pipeline:
                 log.warning("catch-up gid=%s 第 %d 页取数失败: %s", gid, pages, fetch_error)
                 break
             if not msgs:
-                joined = True       # 空页 = 没有更早的历史，衔接完成
-                break
+                # 平台瞬时空响应不能判「到头」：连续两次空页（同一游标重放）才确认边界。
+                empty_pages += 1
+                if empty_pages >= 2:
+                    joined = True
+                    break
+                pages -= 1           # 同游标重放不占页数预算
+                continue
+            empty_pages = 0
             newest_id = str(msgs[-1].get("id") or "")
             oldest_id = str(msgs[0].get("id") or "")
             if run_top is None and newest_id.isdigit():
@@ -1015,9 +1117,8 @@ class Pipeline:
                     # 记录增量段翻到哪：本轮页数用尽也能在下一轮接着补
                     self._set_progress(gid, up=int(oldest_id))
                 continue
-            if len(msgs) < 50:
-                joined = True       # 深区出现短页 = 历史到底
-                break
+            # 深区短页不再判「到底」：继续从本页最旧往更早翻，到底由连续空页确认
+            #（短页可能只是平台返回不全；过早收尾会把更早的历史整段丢掉）。
             if rep.get("parse_failed"):
                 deep_failed = True
             if oldest_id.isdigit():

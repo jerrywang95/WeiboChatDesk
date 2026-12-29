@@ -188,7 +188,9 @@ class StartupEntryTest(unittest.TestCase):
         self.m.PIPELINE = self._old
         self.m.CFG["watched_gids"] = self._old_gids
 
-    def test_empty_db_with_live_push_fills_whole_history(self):
+    def test_empty_db_with_live_push_only_fills_latest_100(self):
+        """新开箱默认：空库 + 先到一条实时消息 → 走 initial_fill，只取最近 100 条
+        （不再一上来 20 页往回补全量历史）；启动冻结的 0 边界清掉，之后同步只补增量。"""
         from tests.test_catchup import make_pipeline, raw
 
         p = make_pipeline(_env.fresh_db(), range(1000, 1206))
@@ -196,8 +198,10 @@ class StartupEntryTest(unittest.TestCase):
         self.m.PIPELINE = p
         self.m.CFG["watched_gids"] = [GID]
         calls = []
-        orig = p.catch_up
-        p.catch_up = lambda gid, pages=20: (calls.append((gid, pages)), orig(gid, pages))[1]
+        orig = p.initial_fill
+        p.initial_fill = lambda gid, per_group=100: (calls.append((gid, per_group)), orig(gid, per_group))[1]
+        catchup_calls = []
+        p.catch_up = lambda gid, pages=20: (catchup_calls.append(gid), {"new": 0, "status": "ok"})[1]
 
         async def _nosleep(_s):
             return None
@@ -205,11 +209,16 @@ class StartupEntryTest(unittest.TestCase):
         with mock.patch.object(self.m, "_last_coverage_ms", return_value=0),                 mock.patch.object(self.m.asyncio, "sleep", _nosleep):
             asyncio.run(self.m._startup_catchup())
 
-        self.assertEqual(len(calls), 1, "空库必须执行启动补抓")
+        self.assertEqual(len(calls), 1, "空库走「新开箱」默认填充")
+        self.assertEqual(catchup_calls, [], "空库不再跑 20 页补抓")
+        self.assertEqual(calls[0][1], 100, "默认每群 100 条")
         mids = {int(r[0]) for r in wdb.get_conn().execute(
             "SELECT mid FROM messages WHERE gid=?", (GID,)).fetchall()}
-        self.assertEqual(mids, set(range(1000, 1206)))
-
+        self.assertEqual(len(mids), 100, "只取最近 100 条（不再一次抓全量历史）")
+        self.assertIn(1205, mids)
+        self.assertIn(1106, mids)
+        self.assertNotIn(1000, mids)
+        self.assertIsNone(p.boundary(GID), "启动冻结的 0 边界要清掉，之后只补增量")
 
 class SyncEntryResumeTest(unittest.TestCase):
     """走真正的「立即同步」入口：大缺口要点两次，第二次接着补完。"""

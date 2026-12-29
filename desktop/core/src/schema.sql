@@ -65,8 +65,90 @@ CREATE TABLE IF NOT EXISTS messages (
             created_at       INTEGER NOT NULL,     -- 消息时间(ms)
             saved_at         INTEGER NOT NULL,     -- 入库时间(ms)
 
+            -- 1 = 仅由「获取全部历史消息」补录（不计入本机未读；实时/增量再收到同一条时清 0）
+            history_only     INTEGER NOT NULL DEFAULT 0,
+
             -- 原始数据
             raw_json         TEXT DEFAULT ''
+        );
+CREATE TABLE IF NOT EXISTS assets (
+            path        TEXT PRIMARY KEY,          -- 相对账号根目录，如 media/101/ab….jpg / cache/native/<key>
+            sha256      TEXT NOT NULL DEFAULT '',
+            size        INTEGER NOT NULL DEFAULT 0,
+            role        TEXT NOT NULL DEFAULT '',  -- archive | derived | temp | unknown
+            kind        TEXT NOT NULL DEFAULT '',  -- image | video | audio | file | favorite | copy | transcode | thumb | other
+            dev         INTEGER NOT NULL DEFAULT 0,
+            ino         INTEGER NOT NULL DEFAULT 0,
+            links       INTEGER NOT NULL DEFAULT 0,
+            mtime       INTEGER NOT NULL DEFAULT 0,
+            state       TEXT NOT NULL DEFAULT 'ok', -- ok | missing | changed | corrupt
+            checked_at  INTEGER NOT NULL DEFAULT 0
+        );
+-- 清理缓存副本前登记的「同 key 内容别名」：key(缓存键) → 归档原件（离线读同一 URL 时切过去）
+CREATE TABLE IF NOT EXISTS asset_aliases (
+    key        TEXT PRIMARY KEY,
+    path       TEXT NOT NULL,
+    mime       TEXT NOT NULL DEFAULT '',
+    sha256     TEXT NOT NULL DEFAULT '',
+    size       INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0
+);
+-- oid 视频来源映射：oid → 画质 / cache_id / 实际源 URL（断网时定位本地缓存或内容别名）
+CREATE TABLE IF NOT EXISTS video_sources (
+    oid        TEXT NOT NULL,
+    quality    TEXT NOT NULL DEFAULT '',
+    cache_id   TEXT NOT NULL DEFAULT '',
+    url        TEXT NOT NULL DEFAULT '',
+    duration   REAL NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (oid, quality)
+);
+CREATE TABLE IF NOT EXISTS asset_refs (
+            path        TEXT NOT NULL,
+            gid         INTEGER NOT NULL DEFAULT 0,
+            mid         TEXT NOT NULL DEFAULT '',
+            purpose     TEXT NOT NULL DEFAULT '',  -- message-image | message-file | voice | media-file | favorite | sticker
+            remote_key  TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (path, gid, mid, purpose)
+        );
+CREATE TABLE IF NOT EXISTS storage_plans (
+            id          TEXT PRIMARY KEY,
+            created_at  INTEGER NOT NULL,
+            fingerprint TEXT NOT NULL DEFAULT '',
+            items       TEXT NOT NULL DEFAULT '[]',  -- [{path,size,ino,dev,links,mtime,sha256,kind}]
+            bytes       INTEGER NOT NULL DEFAULT 0,
+            status      TEXT NOT NULL DEFAULT 'active' -- active | done | expired
+        );
+CREATE TABLE IF NOT EXISTS history_tasks (
+            id            TEXT PRIMARY KEY,
+            gid           INTEGER NOT NULL,
+            uid           INTEGER NOT NULL DEFAULT 0,
+            mode          TEXT NOT NULL DEFAULT 'default',  -- default | messages
+            state         TEXT NOT NULL DEFAULT 'queued',   -- queued|running|paused|stopped|waiting_net|waiting_rate|waiting_login|error|done
+            boundary      TEXT NOT NULL DEFAULT '',         -- 固定上边界（首屏最新 mid）
+            cursor        TEXT NOT NULL DEFAULT '',         -- 下一页 max_mid
+            oldest_ts     INTEGER NOT NULL DEFAULT 0,       -- 本次翻到的最早消息时间
+            newest_ts     INTEGER NOT NULL DEFAULT 0,
+            expected_from INTEGER NOT NULL DEFAULT 0,       -- 预计最早时间 E（提示用，不作为截断条件）
+            until_ts      INTEGER NOT NULL DEFAULT 0,       -- 可选范围：只取该时间及之后的消息（0=不限）
+            max_msgs      INTEGER NOT NULL DEFAULT 0,       -- 可选范围：每群最多核对条数（0=不限）
+            gen           INTEGER NOT NULL DEFAULT 0,       -- 指令代次：暂停/停止/继续/重扫 +1，旧请求响应作废
+            pages         INTEGER NOT NULL DEFAULT 0,       -- 已提交页数
+            seen          INTEGER NOT NULL DEFAULT 0,       -- 已核对不同有效消息数 = added + existing
+            added         INTEGER NOT NULL DEFAULT 0,
+            existing      INTEGER NOT NULL DEFAULT 0,
+            confirm       INTEGER NOT NULL DEFAULT 0,       -- 连续空页次数（确认边界）
+            attempts      INTEGER NOT NULL DEFAULT 0,       -- 连续失败次数（退避用）
+            error         TEXT NOT NULL DEFAULT '',
+            retry_at      INTEGER NOT NULL DEFAULT 0,
+            created_at    INTEGER NOT NULL,
+            updated_at    INTEGER NOT NULL
+        );
+CREATE INDEX IF NOT EXISTS idx_history_tasks_gid ON history_tasks(gid, created_at);
+CREATE TABLE IF NOT EXISTS history_seen (
+            task TEXT NOT NULL,
+            mid  TEXT NOT NULL,
+            PRIMARY KEY (task, mid)
         );
 CREATE TABLE IF NOT EXISTS media_files (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,

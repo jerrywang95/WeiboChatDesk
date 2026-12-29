@@ -151,5 +151,30 @@ function makeCtx(opts) {
     assert.strictEqual(c.groupById(333).unread, 9, "新群的本地数字不能被旧响应改掉");
   }
 
-  console.log("unread race: 6/6 passed");
+  // 7. 历史补录（history_only）不算未读：角标 / 胶囊 / 分隔线 / 首条未读定位同一口径
+  {
+    const read111 = { 111: 1000 };
+    const hctx = vm.createContext({
+      S: { send: { own_uid: 7 }, current: 111, read: read111 },
+      groupById: (g) => ({ gid: Number(g), unread: 1 }),
+    });
+    ["isOwnMsg", "unreadSince", "unreadSnapshot", "seenBoundaryMsg"].forEach((n) =>
+      vm.runInContext(extract(n), hctx));
+    const read = read111;
+    const hist = { mid: "h1", gid: 111, ts: 1500, sender_id: 9, history_only: true };
+    const real = { mid: "r1", gid: 111, ts: 2000, sender_id: 9 };
+    const own = { mid: "o1", gid: 111, ts: 3000, sender_id: 7 };
+    assert.strictEqual(hctx.unreadSince(hist, read), false, "补录消息不算未读");
+    assert.strictEqual(hctx.unreadSince(real, read), true, "实时消息算未读");
+    assert.strictEqual(hctx.unreadSince(own, read), false, "自己发的不算");
+    const snap = hctx.unreadSnapshot([hist, real, own], [111]);
+    assert.strictEqual(JSON.stringify(snap.items.map((m) => m.mid)), JSON.stringify(["r1"]), "未读快照不含补录行");
+    assert.strictEqual(snap.first.mid, "r1", "首条未读是实时消息而不是更早的补录行");
+    // 分隔线（seenBoundaryMsg）同样跳过补录行
+    const ctxB = vm.createContext({ S: { items: [hist, real] }, seenRead: read });
+    ["isOwnMsg", "seenBoundaryMsg"].forEach((n) => vm.runInContext(extract(n), ctxB));
+    assert.strictEqual(ctxB.seenBoundaryMsg().mid, "r1", "分隔线落在首条实时未读消息");
+  }
+
+  console.log("unread race: 7/7 passed");
 })().catch((e) => { console.error(e.stack || e); process.exit(1); });

@@ -513,7 +513,19 @@ async def _startup_catchup():
             log.debug("startup prefetch_newest: %s", e)
     for gid in todo:
         try:
-            res = await run_in_threadpool(PIPELINE.catch_up, gid, 20)
+            # 「新开箱」默认：每群只取最近 100 条（最多 2 页），不再一轮 20 页往回补。
+            # 更早的历史：上翻按需（/api/history/page）或「获取全部历史消息」显式同步。
+            fresh = False
+            try:
+                fresh = (PIPELINE.boundary(int(gid)) in (0, None)
+                         and not PIPELINE.pending(int(gid))
+                         and PIPELINE.cursor(int(gid)) is None)
+            except Exception:
+                fresh = False
+            if fresh:
+                res = await run_in_threadpool(PIPELINE.initial_fill, gid, 100)
+            else:
+                res = await run_in_threadpool(PIPELINE.catch_up, gid, 20)
             extra = int(prefetched.get(int(gid)) or 0)
             total_new = int(res.get("new") or 0) + extra
             log.info("startup catch-up gid=%s new=%s status=%s",
@@ -1080,6 +1092,8 @@ async def api_bootstrap(request):
         "send": _send_info(),
         # 文件设置（自动下载 / 上限 / 点击未下载文件的行为；与桌面版同一套字段）
         "file_settings": await run_in_threadpool(file_settings.read),
+        # 按需上翻（更早的消息向服务器再取一页）；演示模式不联网
+        "history_page": not DEMO,
         # 版本与更新：version.json 由打包脚本写入；update 是缓存结果（不联网）
         "version": version.info(),
         "update": None if DEMO else update.cached(),
@@ -1095,10 +1109,41 @@ async def api_messages(request):
     gids = _gids_param(p)
     if not gids:
         return JSONResponse({"error": "gid required"}, status_code=400)
-    items = await run_in_threadpool(
-        store.page, gids, _int(p, "before_ts"), _int(p, "before_id"),
-        min(_int(p, "limit", 60) or 60, 300))
+    lim = min(_int(p, "limit", 60) or 60, 300)
+    bts, bid = _int(p, "before_ts"), _int(p, "before_id")
+    # per=1：多群合并视图按「每群各 limit 条」取（否则热闹的群会把另一群挤没）
+    if (p.get("per") or "").lower() in ("1", "true") and len(gids) > 1:
+        items = []
+        for g in gids:
+            items.extend(await run_in_threadpool(store.page, [g], bts, bid, lim))
+        items.sort(key=lambda m: (m.get("ts") or 0, m.get("id") or 0))
+        return JSONResponse({"items": items})
+    items = await run_in_threadpool(store.page, gids, bts, bid, lim)
     return JSONResponse({"items": items})
+
+
+async def api_history_page(request):
+    """按需上翻一页：以本地最旧一条为游标，向服务器要一页更早的消息（POST {gid}）。"""
+    if DEMO:
+        return JSONResponse({"ok": False, "added": 0, "at_end": True,
+                             "error": "演示模式不会连接微博"}, status_code=400)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        gid = int(body.get("gid") or 0)
+    except (TypeError, ValueError):
+        gid = 0
+    if gid <= 0 or gid not in [int(g) for g in CFG["watched_gids"]]:
+        return JSONResponse({"ok": False, "error": "gid not watched"}, status_code=400)
+    try:
+        res = await run_in_threadpool(PIPELINE.fetch_older_page, gid)
+    except Exception as e:
+        log.warning("history/page gid=%s: %s", gid, e)
+        return JSONResponse({"ok": False, "gid": gid, "added": 0, "fetched": 0,
+                             "at_end": False, "error": str(e)[:200]}, status_code=200)
+    return JSONResponse(res)
 
 
 async def api_newer(request):
@@ -3050,7 +3095,14 @@ def _proxy_cache_find(sub: Path, key: str):
 def _proxy_cache_save(sub: Path, key: str, ext: str, data: bytes) -> Path:
     sub.mkdir(parents=True, exist_ok=True)
     p = sub / (key + ext)
-    p.write_bytes(data)
+    # Imported caches may share a hard link with an archived image. Replace, never truncate.
+    fd, staged = tempfile.mkstemp(dir=sub)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            tmp.write(data)
+        os.replace(staged, p)
+    finally:
+        Path(staged).unlink(missing_ok=True)
     return p
 
 
@@ -4642,6 +4694,7 @@ routes = [
     Route("/api/read", api_read, methods=["POST"]),
     Route("/api/unread", api_unread),
     Route("/api/sync", api_sync, methods=["POST"]),
+    Route("/api/history/page", api_history_page, methods=["POST"]),
     Route("/api/groups/settings", api_group_settings, methods=["GET"]),
     Route("/api/groups/settings", api_group_settings_save, methods=["POST"]),
     Route("/api/storage", api_storage, methods=["GET", "POST"]),

@@ -1953,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "wcd-core"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "axum",
  "chrono",
@@ -1971,6 +1971,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

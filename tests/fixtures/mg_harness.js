@@ -37,6 +37,11 @@
     }, extra || {});
   }
 
+  function dedupeById(arr) {
+    var seen = {}, out = [];
+    (arr || []).forEach(function (m) { var k = String(m.mid); if (!seen[k]) { seen[k] = 1; out.push(m); } });
+    return out;
+  }
   // ── 假后端 ───────────────────────────────────────────────
   var FIX = { items: [], bootstrap: null };
   function jsonResp(obj) {
@@ -49,6 +54,12 @@
   window.fetch = function (url, opts) {
     var u = String(url);
     if (u.indexOf("/api/") === 0) {
+      if (u === "/api/storage/usage" || u === "/api/storage/clear-cache") {
+        if (u.endsWith("clear-cache")) FIX.clears.push(JSON.parse(opts.body));
+        var cleared=FIX.clears.length;
+        return Promise.resolve(jsonResp({media:1024,database:1024,other:0,program:1024,cache:cleared?0:1024,
+          shared:1024,reclaim:cleared?0:1024,removed:cleared?1:0,freed:cleared?1024:0,skipped:0}));
+      }
       if (u === "/api/files/settings") return Promise.resolve(jsonResp(JSON.parse(opts.body)));
       if (u === "/api/files/open") {
         FIX.opens.push(JSON.parse(opts.body).file_mid);
@@ -60,7 +71,50 @@
           send: { enabled: false }, live: { connected: false, state: "idle" },
         }));
       }
-      if (u.indexOf("/api/messages") === 0) return delay(jsonResp({ items: FIX.items }));
+      if (u === "/api/history/page") {
+        if (FIX.pageFailCount > 0) {
+          FIX.pageFailCount -= 1;
+          FIX.histPageFail = (FIX.histPageFail || 0) + 1;
+          return Promise.resolve({ ok: false, status: 500, json: function () { return Promise.resolve({ error: "boom" }); } });
+        }
+        var hb = {};
+        try { hb = JSON.parse((opts && opts.body) || "{}"); } catch (e) {}
+        FIX.histPageCalls = FIX.histPageCalls || [];
+        FIX.histPageCalls.push(Number(hb.gid) || 0);
+        var add = (FIX.remote && FIX.remote[Number(hb.gid)]) || [];
+        if (add.length) {
+          FIX.items = dedupeById(FIX.items.concat(add));
+          delete FIX.remote[Number(hb.gid)];
+          return delay(jsonResp({ ok: true, gid: Number(hb.gid), added: add.length, fetched: add.length, at_end: false }));
+        }
+        return delay(jsonResp({ ok: true, gid: Number(hb.gid), added: 0, fetched: 0, at_end: true }));
+      }
+      if (u.indexOf("/api/messages") === 0) {
+        if (FIX.recordMsgs) { FIX.msgUrls = FIX.msgUrls || []; FIX.msgUrls.push(u); }
+        if (!FIX.limited) return delay(jsonResp({ items: FIX.items }));
+        // FIX.limited：按真实后端分页语义应答（最新 limit 条 / before 游标之前的 limit 条，升序）
+        var mq = new URLSearchParams(u.split("?")[1] || "");
+        var lim = Number(mq.get("limit") || 60);
+        var all = (FIX.items || []).slice().sort(function (a, b) { return (a.ts - b.ts) || ((a.id || 0) - (b.id || 0)); });
+        var bts = mq.get("before_ts");
+        if (bts != null && bts !== "") {
+          FIX.beforeCalls = (FIX.beforeCalls || 0) + 1;
+          var bt = Number(bts), bi = Number(mq.get("before_id") || 0);
+          all = all.filter(function (m) { var t = Number(m.ts) || 0, id = Number(m.id) || 0; return t < bt || (t === bt && id < bi); });
+        }
+        // 单群查询（合并视图按群独立游标翻页时用 gid=）：只答这个群
+        var gsingle = mq.get("gid");
+        if (gsingle) all = all.filter(function (m) { return Number(m.gid) === Number(gsingle); });
+        // per=1：多群各取最多 lim 条再合并（与两端后端口径一致）
+        var gq = (mq.get("gids") || "").split(",").filter(Boolean).map(Number);
+        if ((mq.get("per") || "") === "1" && gq.length > 1) {
+          var per = [];
+          gq.forEach(function (g) { per = per.concat(all.filter(function (m) { return Number(m.gid) === g; }).slice(-lim)); });
+          per.sort(function (a, b) { return (a.ts - b.ts) || ((a.id || 0) - (b.id || 0)); });
+          return delay(jsonResp({ items: per }));
+        }
+        return delay(jsonResp({ items: all.slice(-lim) }));
+      }
       if (u.indexOf("/api/newer") === 0) {
         var q = new URLSearchParams(u.split("?")[1] || "");
         var after = Number(q.get("after_ts") || 0);
@@ -271,6 +325,26 @@
   // ── 用例准备 ─────────────────────────────────────────────
   var SCEN = {};
   function def(name, fn) { SCEN[name] = fn; }
+  def("storageUsage", async function () {
+    FIX.bootstrap.storage_usage = true;
+    FIX.bootstrap.send.cred = "fake";
+    FIX.clears = [];
+    await booted();
+    var by = function(id){return document.getElementById(id);};
+    by("btn-open-settings").click();
+    by("st-space-tab").click();
+    await wait(80);
+    var total=by("space-total").textContent;
+    by("space-clear").click();
+    var confirmation = !by("space-confirm").hidden;
+    by("space-cancel").click();
+    var canceled = by("space-confirm").hidden && !FIX.clears.length;
+    by("space-clear").click();
+    by("space-yes").click();
+    await wait(80);
+    return {total:total, confirmation:confirmation,canceled:canceled,clears:FIX.clears,
+      after:by("space-total").textContent,disabled:by("space-clear").disabled};
+  });
   def("attachmentSettings", async function () {
     FIX.bootstrap.file_settings = {auto:true,limit:100,click:"save"};
     FIX.opens = [];
@@ -2676,6 +2750,84 @@
     await wait(120);
     outd.compactOpen = !!(bn() && bn().classList.contains("prc-open"));
     return outd;
+  });
+
+  // 按需上翻请求失败：不能把「没有更早」记死，保留 hasMore，下次点击还能重试成功
+  def("remotePagingFail", async function () {
+    buildPagingFix(true);
+    FIX.pageFailCount = 2;   // 第一次点击：两群各失败一次
+    await booted();
+    await wait(3600);
+    document.getElementById("btn-load-top").click();
+    await wait(1200);
+    var s1 = { n: st().items.length, hasMore: st().hasMore, remoteAtEnd: !!st().remoteAtEnd,
+               fail: FIX.histPageFail || 0, calls: (FIX.histPageCalls || []).slice() };
+    document.getElementById("btn-load-top").click();
+    await wait(1600);
+    var s2 = { n: st().items.length, hasMore: st().hasMore, remoteAtEnd: !!st().remoteAtEnd,
+               calls: (FIX.histPageCalls || []).slice() };
+    return { s1: s1, s2: s2 };
+  });
+
+  // 合并视图「新开箱」：首屏每群限额（per=1），本地翻到底后按需向服务器上翻一页（/api/history/page）
+  function buildPagingFix(cap) {
+    var items = [], remote = { 111: [], 222: [] };
+    for (var i = 1; i <= 80; i++) {
+      items.push(msg(G1, 1000 + i * 2, "A" + i, { id: 5000 + i * 2, sender_id: 11, sender_name: "甲" }));
+      items.push(msg(G2, 1000 + i * 2 + 1, "B" + i, { id: 5000 + i * 2 + 1, sender_id: 22, sender_name: "乙" }));
+    }
+    for (var k = 1; k <= 30; k++) {
+      remote[111].push(msg(G1, 500 + k * 2, "oldA" + k, { id: 3000 + k * 2, sender_id: 11, sender_name: "甲" }));
+      remote[222].push(msg(G2, 500 + k * 2 + 1, "oldB" + k, { id: 3000 + k * 2 + 1, sender_id: 22, sender_name: "乙" }));
+    }
+    FIX.items = items; FIX.remote = remote; FIX.limited = true; FIX.recordMsgs = true;
+    FIX.bootstrap.history_page = !!cap;
+  }
+  def("remotePaging", async function () {
+    buildPagingFix(true);
+    await booted();
+    await wait(3600);
+    var s0 = { n: st().items.length, hasMore: st().hasMore, url0: (FIX.msgUrls || [])[0] || "" };
+    document.getElementById("btn-load-top").click();
+    await wait(900);
+    await wait(900);
+    var cols = {};
+    listNode().querySelectorAll(".mg-col").forEach(function (c) {
+      var ms = c.querySelectorAll(".msg");
+      cols[c.dataset.gid] = { n: ms.length, oldest: ms.length ? (ms[0].dataset.mid || "") : "" };
+    });
+    return { s0: s0, merge: !!st().merge, gids: (st().mergeGids || []).slice(), n1: st().items.length, hasMore1: st().hasMore, calls: FIX.histPageCalls || [],
+             remoteAtEnd: !!st().remoteAtEnd, cols: cols,
+             oldestFirst: (st().items[0] || {}).text || "" };
+  });
+  // QA-064：合并视图活跃度悬殊（A 100 条较新、B 1 条很旧）也按群各自游标翻页：A 剩的 20 条不能丢
+  def("mergeSkewedCursor", async function () {
+    var items = [], i;
+    for (i = 1; i <= 100; i++) items.push(msg(G1, 1000 + i, "A" + i, { id: 5000 + i, sender_id: 11, sender_name: "甲" }));
+    items.push(msg(G2, 500, "B唯一", { id: 4000, sender_id: 22, sender_name: "乙" }));
+    FIX.items = items; FIX.limited = true; FIX.bootstrap.history_page = false;
+    await booted();
+    await wait(3200);
+    var s0 = { n: st().items.length, hasMore: st().hasMore };
+    document.getElementById("btn-load-top").click();
+    await wait(1400);
+    var texts = st().items.map(function (m) { return String(m.text); });
+    var mids = st().items.map(function (m) { return String(m.mid); });
+    var its = st().items;
+    var sorted = its.every(function (m, i) { return i === 0 || (Number(its[i - 1].ts) < Number(m.ts) || (Number(its[i - 1].ts) === Number(m.ts) && Number(its[i - 1].id || 0) <= Number(m.id || 0))); });
+    return { s0: s0, n: its.length, hasMore: st().hasMore, uniq: new Set(mids).size, sorted: sorted,
+             hasA1: texts.indexOf("A1") >= 0, hasA20: texts.indexOf("A20") >= 0, hasA50: texts.indexOf("A50") >= 0,
+             hasB: texts.indexOf("B唯一") >= 0, first: texts[0] };
+  });
+  def("remotePagingOff", async function () {
+    buildPagingFix(false);
+    await booted();
+    await wait(3600);
+    var before = { n: st().items.length, hasMore: st().hasMore };
+    document.getElementById("btn-load-top").click();
+    await wait(700);
+    return { before: before, n1: st().items.length, hasMore1: st().hasMore, calls: FIX.histPageCalls || [],
+             merge: !!st().merge, gids: (st().mergeGids || []).slice(), cur: st().current };
   });
 
   // ── 运行 ─────────────────────────────────────────────────

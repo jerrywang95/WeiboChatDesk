@@ -3,11 +3,12 @@ use reqwest::{blocking::Client, redirect::Policy};
 use serde_json::Value;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 pub enum Failure {
     Expired,
     Rejected,
     Network,
+    RateLimited,
 }
 pub enum Query {
     History { count: u32, before: Option<String> },
@@ -38,6 +39,24 @@ fn decode(query: &Query, v: Value) -> Result<Value> {
     }
     Ok(v)
 }
+/// 测试用的上游桩：按线程隔离（每个 #[test] 独立线程），默认不生效。
+#[cfg(test)]
+thread_local! {
+    static TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(i64, &Query) -> Result<Value>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+pub(crate) fn set_test_hook(f: Box<dyn FnMut(i64, &Query) -> Result<Value>>) {
+    TEST_HOOK.with(|h| *h.borrow_mut() = Some(f));
+}
+#[cfg(test)]
+pub(crate) fn clear_test_hook() {
+    TEST_HOOK.with(|h| *h.borrow_mut() = None);
+}
+#[cfg(test)]
+fn test_hook(gid: i64, query: &Query) -> Option<Result<Value>> {
+    TEST_HOOK.with(|h| h.borrow_mut().as_mut().map(|f| f(gid, query)))
+}
 pub struct Reader(Client);
 impl Reader {
     pub fn new() -> Result<Self> {
@@ -46,6 +65,10 @@ impl Reader {
           .build().map(Self).map_err(|_|Failure::Network)
     }
     pub fn get(&self, cookie: &str, gid: i64, query: Query) -> Result<Value> {
+        #[cfg(test)]
+        if let Some(r) = test_hook(gid, &query) {
+            return r;
+        }
         if cookie.is_empty() {
             return Err(Failure::Expired);
         }
@@ -105,7 +128,9 @@ impl Reader {
                 ("2/direct_messages/contacts", 15)
             }
         };
+        let mut rate = false;
         for attempt in 0..4 {
+            rate = false;
             let response = self
                 .0
                 .get(format!("https://api.weibo.com/webim/{endpoint}.json"))
@@ -131,7 +156,8 @@ impl Reader {
                         );
                     }
                 } else if status == 429 {
-                    base = 4
+                    base = 4;
+                    rate = true
                 } else if !status.is_server_error() {
                     return Err(Failure::Rejected);
                 }
@@ -147,7 +173,11 @@ impl Reader {
                 ));
             }
         }
-        Err(Failure::Network)
+        Err(if rate {
+            Failure::RateLimited
+        } else {
+            Failure::Network
+        })
     }
 }
 

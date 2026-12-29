@@ -136,7 +136,7 @@ function yAsc(label, ms, mids) {
                  "ctxBottomUnread", "nearBottomReadTail",
                  "seenMark", "seenMarkAllRead",
                  "seenMarkFold", "seenMarkFoldToggle", "seenMarkAnchor", "seenMarkCont",
-                 "cardVideo", "cardVideoEnhance"];
+                 "cardVideo", "cardVideoEnhance", "remotePaging", "remotePagingOff", "remotePagingFail", "mergeSkewedCursor"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -584,6 +584,46 @@ function yAsc(label, ms, mids) {
     srv.close();
     try { fs.rmSync(profileRoot, { recursive: true, force: true }); } catch (e) {}
   }
+
+    check("remotePaging: 合并首屏请求带 per=1，本地到底后按群向服务器上翻一页", () => {
+      const d = R.remotePaging; assert(d, "用例未跑");
+      assert(/per=1/.test(d.s0.url0), "合并首屏要带 per=1：" + d.s0.url0);
+      assert.strictEqual(d.s0.n, 160, "两群各 80 条都应上屏");
+      assert.strictEqual(d.s0.hasMore, true, "每群都满 80 → 可能还有更早的");
+      assert.deepStrictEqual(d.calls, [111, 222], "本地翻到底 → 每群各请求一次 /api/history/page");
+      assert.strictEqual(d.n1, 220, "两群各补 30 条更早的消息");
+      assert.ok(d.cols["111"].n > 0 && d.cols["222"].n > 0, "补回来的两群消息都在两栏里显示");
+    });
+    check("remotePagingFail: 上翻请求失败不把它当成「没有更早」，保留按钮且重试成功", () => {
+      const d = R.remotePagingFail; assert(d, "用例未跑");
+      assert.strictEqual(d.s1.fail, 2, "第一次点击两群都失败");
+      assert.strictEqual(d.s1.n, 160, "失败时列表不变");
+      assert.strictEqual(d.s1.hasMore, true, "失败不能显示「没有更早的消息了」");
+      assert.strictEqual(d.s1.remoteAtEnd, false, "失败不能记住 remoteAtEnd");
+      assert.deepStrictEqual(d.s2.calls, [111, 222], "再点一次按群重试");
+      assert.strictEqual(d.s2.n, 220, "重试成功补回两群各 30 条");
+    });
+    check("mergeSkewedCursor: 合并视图活跃度悬殊（A 100 条较新 / B 1 条很旧）按群独立游标上翻，A 的 20 条不丢", () => {
+      const d = R.mergeSkewedCursor; assert(d, "用例未跑");
+      assert.strictEqual(d.s0.n, 81, "首屏每群各自 80 / 1 条");
+      assert.strictEqual(d.s0.hasMore, true, "A 还没翻完");
+      assert.strictEqual(d.n, 101, "第二页按 A 自己的游标补回 20 条：合计 101");
+      assert.strictEqual(d.uniq, 101, "无重复");
+      assert.strictEqual(d.hasA1, true, "A 最早一条 A1 被补回（旧实现按全局游标会跳过）");
+      assert.strictEqual(d.hasA20, true);
+      assert.strictEqual(d.hasA50, true);
+      assert.strictEqual(d.hasB, true, "B 的唯一消息保留、没有丢");
+      assert.strictEqual(d.hasMore, false, "两群都翻完 → 显示已到头");
+      assert.strictEqual(d.sorted, true, "底层 S.items 本身按 (ts,id) 升序（合并上翻后不能把新页乱序堆在前面）");
+      assert.strictEqual(d.first, "B唯一", "最旧的一条仍在列表最前");
+    });
+    check("remotePagingOff: 后端不支持按需上翻时不发请求、显示已到头", () => {
+      const d = R.remotePagingOff; assert(d, "用例未跑");
+      assert.deepStrictEqual(d.calls, [], "没有 history_page 能力位 → 不发 /api/history/page");
+      assert.strictEqual(d.n1, 160, "不会凭空多出消息");
+      assert.strictEqual(d.hasMore1, false, "本地翻完就显示已是最早消息");
+    });
+
 
   // ── 汇总 ───────────────────────────────────────────────
   let pass = 0, fail = 0;

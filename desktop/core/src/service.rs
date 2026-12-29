@@ -3,6 +3,9 @@ mod account;
 mod ai;
 mod collection;
 mod live;
+mod dedup;
+mod usage;
+mod history_sync;
 mod file_media;
 use file_media as media;
 mod official;
@@ -185,7 +188,7 @@ impl ChatService {
             }
             let ts = water.get(&gid).copied().unwrap_or_default();
             let (total, unread) = h.0.query_row(
-                "SELECT COUNT(*),COUNT(*) FILTER(WHERE created_at>?) FROM messages WHERE gid=?",
+                "SELECT COUNT(*),COUNT(*) FILTER(WHERE created_at>? AND COALESCE(history_only,0)=0) FROM messages WHERE gid=?",
                 [ts, gid],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
             )?;
@@ -231,6 +234,10 @@ impl ChatService {
         Ok(
             json!({"groups":groups,"read":water,"demo":self.account.is_none(),"owners":owners,"admins":admins,"guests":guests,"live":self.live(),
             "ai":self.ai_info(),"send":self.send_info(),"server_time":now(),
+            "storage_usage":self.account.is_some(),
+            "storage_plan":self.account.is_some(),
+            "history_page":self.account.is_some(),
+            "history":{"enabled":self.account.is_some(),"version":1},
             "file_settings":self.account.as_ref().filter(|_| cfg!(windows)).map(|_| media::file_settings(&h.0)),
             "version":{"version":env!("CARGO_PKG_VERSION")},"update":null,"started_at":self.started,"instance":self.started.to_string(),
             "view_state":self.view_state()}),
@@ -288,6 +295,19 @@ impl ChatService {
     }
 
     pub fn api(&self, route: &str, p: Params, body: Value) -> Result<Value> {
+        if matches!(route, "storage/usage" | "storage/clean" | "storage/clear-cache") {
+            // 旧版「按目录清理」已停用：旧客户端只传 confirm 不得直接删除。
+            if route == "storage/clear-cache" {
+                return Err("旧版清理接口已停用：请重新统计后按新的清理计划确认（storage/clean）。".into());
+            }
+            if route == "storage/clean" {
+                if !self.credentials_valid(&body) || body["confirm"] != true {
+                    return Err("请重新打开设置并确认当前账号".into());
+                }
+                return self.storage_clean(&body);
+            }
+            return self.storage_usage();
+        }
         if route == "storage" || route == "storage/pick" {
             if let Some(a) = &self.account {
                 if route == "storage/pick" {
@@ -318,13 +338,18 @@ impl ChatService {
             }
             return Ok(profile_ai::demo_info());
         }
+        if route == "videoinfo" {
+            if let Some(_) = &self.account {
+                let oid = p.get("oid").map(String::as_str).unwrap_or_default();
+                return self.video_info(oid);
+            }
+        }
         if let Some(a) = &self.account {
             if matches!(
                 route,
                 "profile-card"
                     | "rtvideo"
                     | "linkpreview"
-                    | "videoinfo"
                     | "update/check"
                     | "attitudes"
                     | "emotions"
@@ -387,6 +412,14 @@ impl ChatService {
                 self.open_attachment(&h, body["file_mid"].as_str().ok_or("缺少附件消息编号")?)?
             }
             "files/settings" if self.account.is_some() => self.save_file_settings(&body)?,
+            "history/page" if self.account.is_some() => {
+                // 前端用 POST JSON {gid}；也兼容 GET 查询串 ?gid=
+                let g = integer(&body["gid"]).or_else(|| num("gid")).ok_or("invalid gid")?;
+                if !self.groups.contains(&g) {
+                    return Err("invalid group".into());
+                }
+                self.account.as_ref().unwrap().history_page(g)?
+            }
             "files/open" => self.open_file(body["url"].as_str().ok_or("missing url")?)?,
             "sync" if self.account.is_some() => self.account.as_ref().unwrap().manual(),
             "ws_kick" if self.account.is_some() => {
@@ -409,8 +442,29 @@ impl ChatService {
                     ("before_ts", "before_id", limit(60, 300))
                 };
                 let cursor = num(ts).map(|t| (t, num(id).unwrap_or(0)));
-                let page = h.page(&ids, cursor, newer, max)?;
-                json!({"items":self.render(&h,h.fetch(&ids,&page)?)?})
+                // per=1：多群合并视图按「每群各 limit 条」取（否则热闹的群会把另一群挤没）
+                let per = (arg("per") == "1" || arg("per") == "true") && ids.len() > 1;
+                // skip_history=1：排除历史补录行（history_only）——前端「首条未读」定位专用；
+                // 普通翻页/搜索不带这个参数，照常能读到历史补录的消息。
+                let skip_hist = matches!(arg("skip_history"), "1" | "true");
+                let page = if per {
+                    let mut all = vec![];
+                    for g in &ids {
+                        all.extend(h.page_visible(std::slice::from_ref(g), cursor, newer, max, skip_hist)?);
+                    }
+                    all
+                } else {
+                    h.page_visible(&ids, cursor, newer, max, skip_hist)?
+                };
+                let mut rows = h.fetch(&ids, &page)?;
+                if per {
+                    let num = |v: Option<&rusqlite::types::Value>| match v {
+                        Some(rusqlite::types::Value::Integer(i)) => *i,
+                        _ => 0,
+                    };
+                    rows.sort_by_key(|r| (num(r.get("created_at")), num(r.get("id"))));
+                }
+                json!({"items":self.render(&h,rows)?})
             }
             "around" => {
                 let mid = arg("mid");
@@ -648,6 +702,10 @@ impl ChatService {
             "groups/settings" if self.account.is_some() => {
                 self.account.as_ref().unwrap().settings(&body)?
             }
+            "history/estimate" => self.history_estimate(&ids)?,
+            "history/tasks" => self.history_tasks()?,
+            "history/start" => self.history_start(&body)?,
+            "history/task" => self.history_action(&body)?,
             "groups/settings" => {
                 let groups = DATA["groups"]
                     .as_array()

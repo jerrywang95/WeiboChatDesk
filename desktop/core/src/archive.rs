@@ -168,7 +168,29 @@ pub fn parse(raw: &Value, default_gid: i64) -> std::result::Result<Option<Value>
     })))
 }
 
-const FIELDS:&str="mid,gid,msg_type,msg_type_name,media_type,sender_id,sender_name,text,fid,media_orig_url,media_local_path,url_objects,pic_infos,template,template_data,recall_mids,recall_by,attitude_data,faith_status,faith_icon,group_name,annotations,created_at,saved_at,raw_json";
+pub(crate) const FIELDS:&str="mid,gid,msg_type,msg_type_name,media_type,sender_id,sender_name,text,fid,media_orig_url,media_local_path,url_objects,pic_infos,template,template_data,recall_mids,recall_by,attitude_data,faith_status,faith_icon,group_name,annotations,created_at,saved_at,raw_json";
+
+/// FIELDS 顺序的绑定参数；历史补录与实时入库共用同一份字段口径。
+pub(crate) fn field_values(msg: &Value, now: i64) -> rusqlite::Result<Vec<Sql>> {
+    let mut values = vec![];
+    for key in FIELDS.split(',') {
+        let val = &msg[key];
+        values.push(match key {
+            "gid" | "media_type" | "sender_id" | "faith_status" | "created_at" => {
+                Sql::Integer(number(val)?)
+            }
+            "msg_type" if val.is_null() => Sql::Integer(321),
+            "msg_type" => Sql::Integer(number(val)?),
+            "saved_at" => Sql::Integer(now),
+            "recall_mids" if val.is_null() => Sql::Text("[]".into()),
+            "template_data" | "attitude_data" | "annotations" if val.is_null() => {
+                Sql::Text("{}".into())
+            }
+            _ => Sql::Text(text(val)),
+        });
+    }
+    Ok(values)
+}
 
 pub struct Archive(Connection);
 impl Archive {
@@ -182,38 +204,40 @@ impl Archive {
         Ok(Self(conn))
     }
     pub fn save(&self, msg: &Value, now: i64) -> Result<bool> {
+        self.save_with(msg, now, false)
+    }
+    /// `history=true`：仅「获取全部历史消息」补录（history_only=1，不计入本机未读）。
+    pub fn save_with(&self, msg: &Value, now: i64, history: bool) -> Result<bool> {
         if !present(&msg["mid"]) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        let mut values = vec![];
-        for key in FIELDS.split(',') {
-            let val = &msg[key];
-            values.push(match key {
-                "gid" | "media_type" | "sender_id" | "faith_status" | "created_at" => {
-                    Sql::Integer(number(val)?)
-                }
-                "msg_type" if val.is_null() => Sql::Integer(321),
-                "msg_type" => Sql::Integer(number(val)?),
-                "saved_at" => Sql::Integer(now),
-                "recall_mids" if val.is_null() => Sql::Text("[]".into()),
-                "template_data" | "attitude_data" | "annotations" if val.is_null() => {
-                    Sql::Text("{}".into())
-                }
-                _ => Sql::Text(text(val)),
-            });
-        }
-        let sql = format!(
-            "INSERT OR IGNORE INTO messages ({FIELDS}) VALUES ({})",
-            crate::history::marks(values.len())
-        );
+        let values = field_values(msg, now)?;
+        let sql = if history {
+            format!(
+                "INSERT OR IGNORE INTO messages ({FIELDS},history_only) VALUES ({},1)",
+                crate::history::marks(values.len())
+            )
+        } else {
+            format!(
+                "INSERT OR IGNORE INTO messages ({FIELDS}) VALUES ({})",
+                crate::history::marks(values.len())
+            )
+        };
         let changed = self
             .0
             .prepare_cached(&sql)?
             .execute(params_from_iter(values))?;
         if changed == 0 {
+            if !history {
+                // 实时/增量再次收到同一条：这条消息属于正常接收，按原有规则参与未读与提醒。
+                let _ = self.0.execute(
+                    "UPDATE messages SET history_only=0 WHERE mid=? AND history_only=1",
+                    [text(&msg["mid"])],
+                );
+            }
             // 直播推送的文件/媒体消息只有占位文本（「分享文件」等），真实文件名要等历史回填。
             // INSERT OR IGNORE 会让占位文本永久留下，UI 只能显示「未命名文件」。
-            // 这里允许用带扩展名的历史文本升级占位行。
+            // 这里允许用带扩展名的历史文本升级占位行。（仅升级文本，其它字段一律不动。）
             let new_text = text(&msg["text"]);
             if has_ext(&new_text) {
                 self.0.execute(

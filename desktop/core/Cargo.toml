@@ -1,6 +1,6 @@
 [package]
 name = "wcd-core"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 
 [lib]
@@ -24,6 +24,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-core = "0.3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem","Win32_Foundation"] }
 
 [features]
 bridge = ["dep:pyo3"]

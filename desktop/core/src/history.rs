@@ -23,7 +23,7 @@ fn title_periods_include_past_renewals_and_clip_query_by_group_and_day() {
 }
 pub type Record = HashMap<String, Value>;
 pub type Cursor = (i64, i64);
-const COLUMNS:&str="id,mid,gid,msg_type,msg_type_name,media_type,sender_id,sender_name,text,fid,media_orig_url,media_local_path,url_objects,pic_infos,template,template_data,recall_mids,recall_by,attitude_data,created_at,raw_json";
+const COLUMNS:&str="id,mid,gid,msg_type,msg_type_name,media_type,sender_id,sender_name,text,fid,media_orig_url,media_local_path,url_objects,pic_infos,template,template_data,recall_mids,recall_by,attitude_data,created_at,raw_json,COALESCE(history_only,0) AS history_only";
 
 pub(crate) fn marks(n: usize) -> String {
     std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",")
@@ -47,7 +47,7 @@ impl History {
     }
     pub fn counts(&self, watermarks: HashMap<i64, i64>) -> Result<HashMap<i64, i64>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT COUNT(*) FROM messages{} WHERE gid=? AND created_at>?",
+            "SELECT COUNT(*) FROM messages{} WHERE gid=? AND created_at>? AND COALESCE(history_only,0)=0",
             self.index(&[1])?
         ))?;
         watermarks
@@ -110,6 +110,35 @@ impl History {
             (Some((ts, id)), false) => self.ids(
                 gids,
                 "AND (created_at,id)<(?,?)",
+                &[ts, if id == 0 { 1 << 62 } else { id }],
+                false,
+                limit,
+            ),
+        }
+    }
+    /// 同 `page`，但 `visible_only=true` 时排除历史补录行（`history_only=1`）——首条未读等
+    /// 「未读资格」查询专用；普通翻页 / 搜索仍用 `page`（包含历史补录行）。
+    pub fn page_visible(
+        &self,
+        gids: &[i64],
+        cursor: Option<Cursor>,
+        newer: bool,
+        limit: i64,
+        visible_only: bool,
+    ) -> Result<Vec<i64>> {
+        if !visible_only {
+            return self.page(gids, cursor, newer, limit);
+        }
+        let vis = " AND COALESCE(history_only,0)=0";
+        match (cursor, newer) {
+            (None, _) => self.ids(gids, vis, &[], newer, limit),
+            (Some((ts, 0)), true) => self.ids(gids, &format!("AND created_at>=?{vis}"), &[ts], true, limit),
+            (Some((ts, id)), true) => {
+                self.ids(gids, &format!("AND (created_at,id)>(?,?){vis}"), &[ts, id], true, limit)
+            }
+            (Some((ts, id)), false) => self.ids(
+                gids,
+                &format!("AND (created_at,id)<(?,?){vis}"),
                 &[ts, if id == 0 { 1 << 62 } else { id }],
                 false,
                 limit,
@@ -234,11 +263,19 @@ impl History {
             [],
             |r| r.get::<_, bool>(0),
         )?;
-        let cols = if has_attitude {
+        let mut cols = if has_attitude {
             COLUMNS.to_owned()
         } else {
             COLUMNS.replace("attitude_data", "'{}' AS attitude_data")
         };
+        let has_history_only = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='history_only')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        if !has_history_only {
+            cols = cols.replace("COALESCE(history_only,0) AS history_only", "0 AS history_only");
+        }
         let mut stmt = self
             .0
             .prepare(&format!("SELECT {cols} FROM messages WHERE {condition}"))?;

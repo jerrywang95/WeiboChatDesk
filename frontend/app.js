@@ -328,6 +328,8 @@
     sysSince: false,        // 单群：自上一段以来是否插过系统胶囊（续段不重复头像）
     renderedFirstEl: null,
     hasMore: true,
+    remotePage: false,        // 后端支持按需上翻（bootstrap.history_page）
+    remoteAtEnd: false,       // 本次会话里服务器已确认没有更早的消息
     hasMoreDown: true,      // 上下文模式：下方（更晚方向）是否还有消息可加载
     loadingNewer: false,    // 触底续载进行中（与 S.loading 独立，便于底部提示）
     loading: false,
@@ -2106,6 +2108,7 @@
     wrap.dataset.mid = m.mid;
     wrap.dataset.gid = String(m.gid || 0);   // 表态更新按群校验，避免串栏/串群覆盖
     wrap.dataset.ts = String(m.ts || 0);   // 双栏折叠汇总条定位需要
+    if (m.history_only) wrap.dataset.hist = "1";   // 历史补录：不算未读 / 不参与胶囊与定位
     // 悬浮头像用：连发消息只有第一条有头像 → 记住是否组首、发件人信息
     wrap.dataset.gfirst = groupFirst === undefined ? "0" : (groupFirst ? "1" : "0");
     wrap.dataset.sname = m.sender_name || "";
@@ -3892,8 +3895,8 @@
       ? `<div class="empty-state chat-empty" data-empty="${kind}">这个群的消息都被黑名单隐藏了` +
         `<span>在群名右侧「黑名单」里可以调整名单或显示方式。</span></div>`
       : `<div class="empty-state chat-empty" data-empty="${kind}">这个群还没有本地消息` +
-        `<span>首次启动会自动回补最近约 1000 条；也可以点右上角 ⟳ 立即同步。` +
-        `更早的历史运行 backfill.py --hours N（见 README）。</span></div>`;
+        `<span>首次启动每群只取最近 100 条；往上翻会按需再取，也可以在「设置 → 聊天记录」获取全部历史。` +
+        `也可以点右上角 ⟳ 立即同步。</span></div>`;
   }
   // 空状态只在「列表里一条可见消息都没有」时出现。有消息就清掉：
   // 首次回填的推送不经过整表渲染，空状态会一直挂在那里（用户报的「消息来了提示还在」）。
@@ -3959,6 +3962,7 @@
     S.items = rest;
     S.mids = new Set(next.index.keys());
     S.hasMore = true;
+    if (S.merge) mgUpReset(true);
     timeline = next;
     // 当前视图在切走时会重新保存，避免缓存继续持有整份旧数组。
     const key = S.merge ? "merge" : S.current;
@@ -5185,7 +5189,7 @@
         ? `<div class="empty-state chat-empty">这些群的消息都被黑名单隐藏了` +
           `<span>在群名右侧「黑名单」里可以调整名单或显示方式。</span></div>`
         : `<div class="empty-state chat-empty">这两个群还没有本地消息` +
-          `<span>首次启动会自动回补最近约 1000 条；也可以点右上角 ⟳ 立即同步。</span></div>`;
+          `<span>首次启动每群只取最近 100 条；往上翻会按需再取，也可以在「设置 → 聊天记录」获取全部历史。</span></div>`;
       return;
     }
     S.mgSinceOther = {};                 // 每个群"自上次发言以来有没有被别的群插话"
@@ -6867,7 +6871,7 @@
   function seenBoundaryMsg() {
     if (!seenRead) return null;
     for (const m of S.items || []) {
-      if (isOwnMsg(m)) continue;
+      if (isOwnMsg(m) || m.history_only) continue;   // 历史补录不算未读 / 分隔线
       const gid = Number(m.gid) || Number(S.current) || 0;
       const mark = Number(seenRead[gid]) || 0;
       if (mark > 0 && Number(m.ts) > mark) return m;
@@ -6881,7 +6885,7 @@
     const v = currentWindow();
     if (v && (v.before.get(g) || 0) > mark) return null;
     for (const m of (v ? v.rows : S.items) || []) {
-      if (Number(m.gid) !== g || Number(m.ts) <= mark || isOwnMsg(m)) continue;
+      if (Number(m.gid) !== g || Number(m.ts) <= mark || isOwnMsg(m) || m.history_only) continue;
       const n = listEl.querySelector(
         `.msg[data-mid="${CSS.escape(String(m.mid))}"], .msg-system[data-mid="${CSS.escape(String(m.mid))}"]`);
       if (n && n.getClientRects().length) return n;
@@ -7258,7 +7262,7 @@
     for (const m of items || []) {
       const g = Number(m.gid) || Number(S.current) || 0;
       if (!scope.includes(g)) continue;
-      if (isOwnMsg(m)) continue;
+      if (isOwnMsg(m) || m.history_only) continue;
       if (Number(m.ts) > (Number(read[g]) || 0)) list.push(m);
     }
     const badges = scope.reduce((s, gid) => s + (Number((groupById(gid) || {}).unread) || 0), 0);
@@ -7276,7 +7280,9 @@
   // 一条消息「算不算未读」：只看它是否晚于该群的**本地已读水位**（和「上次看到这里」
   // 分割线同一口径）。补抓/重连补齐的历史消息时间早于水位 → 不算，否则胶囊会一路涨。
   function unreadSince(m, read, fallbackGid) {
-    if (!m || isOwnMsg(m)) return false;
+    // 历史补录（history_only）：不算未读——角标 / 胶囊 / 分隔线 / 点击定位都不算它；
+    // 普通翻页与搜索照常显示（后端只在未读资格查询里过滤）。
+    if (!m || isOwnMsg(m) || m.history_only) return false;
     const gid = Number(m.gid) || Number(fallbackGid) || 0;
     const ts = Number(m.ts) || 0;
     return ts > (Number((read || {})[gid]) || 0);
@@ -7458,7 +7464,8 @@
       if (ts <= 0) continue;          // 没有已读水位：整群未读，不当作可定位的起点
       jobs.push((async () => {
         try {
-          const d = await api(`/api/newer?gid=${gid}&after_ts=${ts + 1}&limit=1`);
+          // skip_history=1：首条未读定位不算历史补录行（角标 / 胶囊 / 分隔线同一口径）
+          const d = await api(`/api/newer?gid=${gid}&after_ts=${ts + 1}&limit=1&skip_history=1`);
           const m = (d.items || [])[0];
           return m ? { mid: String(m.mid), ts: Number(m.ts) || 0 } : null;
         } catch (e) { return null; }
@@ -7488,6 +7495,8 @@
     S.items = a.items;
     S.mids = new Set(a.items.map((m) => String(m.mid)));
     S.hasMore = true;
+    S.remoteAtEnd = false;      // 新窗口（日历/引用跳转）：重新允许向服务器上翻
+    if (S.merge) mgUpReset(true);
     S.hasMoreDown = true;
     S.mode = "context";
     S.ctxRestore = true;
@@ -7498,20 +7507,116 @@
     return hit;
   }
 
+  // ── 合并时间线按群独立上翻 ────────────────────────────────────
+  // S.mgMore[gid]：该群还有更早的消息可翻（false=已耗尽，跳过不再请求）；
+  // S.mgEnd[gid]：服务器上也没有更早的了（本会话记住，成功请求确认后才置位）。
+  function mgUpReset(hasMore) {
+    const gids = (S.mergeGids || []).map(Number);
+    S.mgMore = {}; S.mgEnd = {};
+    gids.forEach((g) => { S.mgMore[g] = hasMore !== false; });
+  }
+  function mgAnyMore() {
+    return (S.mergeGids || []).some((g) => S.mgMore && S.mgMore[Number(g)] !== false);
+  }
+  // 每群用自己的游标（本群当前最早一条）查本地，不足 60 条就向服务器按需取一页；各自记录
+  // 「还有更早 / 已到头 / 请求失败」，取回后统一归并。不能拿「全局最早一条」当所有群的游标：
+  // 活跃度悬殊时（B 只有 1 条很旧的，A 有 100 条较新），A 剩下的旧消息会被永远跳过。
+  async function mgLoadOlder(scope0, gen0) {
+    const gids = (S.mergeGids || []).map(Number);
+    if (!S.mgMore) mgUpReset(true);
+    const got = [];
+    let remoteFailed = false, errMsg = "";
+    for (const g of gids) {
+      if (S.mgMore[g] === false) continue;
+      let cur = null;
+      for (const m of S.items) {
+        if (Number(m.gid) !== g) continue;
+        if (!cur || Number(m.ts) < Number(cur.ts) || (Number(m.ts) === Number(cur.ts) && (Number(m.id) || 0) < (Number(cur.id) || 0))) cur = m;
+      }
+      if (!cur) cur = S.items[0];      // 该群窗口里还没有消息：从窗口最早一条之前找它
+      let d;
+      try {
+        d = await api(`/api/messages?gid=${g}&before_ts=${cur.ts}&before_id=${cur.id}&limit=60`);
+      } catch (e) {
+        remoteFailed = true; if (!errMsg) errMsg = String((e && e.message) || "");
+        S.mgMore[g] = true;            // 失败：保留可重试
+        continue;
+      }
+      if (scopeQS() !== scope0 || gen0 !== viewGen) return null;
+      let groupFailed = false;
+      if (d.items.length < 60 && S.remotePage && !(S.mgEnd && S.mgEnd[g])) {
+        try {
+          const r = await api("/api/history/page", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gid: g }) });
+          if (scopeQS() !== scope0 || gen0 !== viewGen) return null;
+          const added = Number(r.added || 0);
+          if (r.at_end || added === 0) { S.mgEnd = S.mgEnd || {}; S.mgEnd[g] = true; }
+          if (added > 0) {
+            d = await api(`/api/messages?gid=${g}&before_ts=${cur.ts}&before_id=${cur.id}&limit=60`);
+            if (scopeQS() !== scope0 || gen0 !== viewGen) return null;
+          }
+        } catch (e) {
+          groupFailed = true; remoteFailed = true;
+          if (!errMsg) errMsg = String((e && e.message) || "");
+        }
+      }
+      // 失败时保留「还有更早」让用户能重试；只有成功取到或确认服务器也没有了才置 false
+      S.mgMore[g] = d.items.length >= 60 || groupFailed || (!!S.remotePage && !(S.mgEnd && S.mgEnd[g]));
+      for (const m of d.items) if (!S.mids.has(String(m.mid))) got.push(m);
+    }
+    if (remoteFailed) toast("获取更早的消息失败" + (errMsg ? "：" + errMsg : "，请稍后重试"), 3600);
+    S.hasMore = mgAnyMore();
+    got.sort((a, b) => (Number(a.ts) - Number(b.ts)) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+    return got;
+  }
+
   async function loadOlder() {
     if (S.loading || !S.hasMore || !S.current || !S.items.length) return;
     const scope0 = scopeQS();          // 请求发起时的视图（单群 gid / 合并 gids）
     const gen0 = viewGen;              // 期间跳转/切群 → 这一页不再属于当前视图
     S.loading = true;
     $("btn-load-top").textContent = "加载中…";
-    const first = S.items[0];
+    const mergeUp = !!(S.merge && (S.mergeGids || []).length > 1);
     try {
-      const d = await api(`/api/messages?${scope0}&before_ts=${first.ts}&before_id=${first.id}&limit=60`);
-      // 迟到的响应：期间切了群 / 进了上下文 / 进出合并视图 → 这一页不属于当前
-      // 视图，整页丢弃（否则 A 群的「更早消息」会被追加到 B 群的列表里）。
-      if (scopeQS() !== scope0 || gen0 !== viewGen) return;
-      if (d.items.length < 60) { S.hasMore = false; }
-      const items = d.items.filter((m) => !S.mids.has(String(m.mid)));
+      let raw = null;
+      if (mergeUp) {
+        raw = await mgLoadOlder(scope0, gen0);
+        if (raw === null) return;          // 视图已切换：整批丢弃
+      } else {
+        const first = S.items[0];
+        let d = await api(`/api/messages?${scope0}&before_ts=${first.ts}&before_id=${first.id}&limit=60`);
+        // 迟到的响应：期间切了群 / 进了上下文 / 进出合并视图 → 这一页不属于当前
+        // 视图，整页丢弃（否则 A 群的「更早消息」会被追加到 B 群的列表里）。
+        if (scopeQS() !== scope0 || gen0 !== viewGen) return;
+        // 本地已经翻到底（这一页不足 60）：后端支持按需上翻时，向服务器再要一页，
+        // 入库后重新查本地——「新开箱」默认只取最近 100 条。
+        let remoteFailed = false;
+        if (d.items.length < 60 && S.remotePage && !S.remoteAtEnd) {
+          const gids = [Number(S.current)];
+          let added = 0, atEndAll = true, failed = false, errMsg = "";
+          for (const g of gids) {
+            try {
+              const r = await api("/api/history/page", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ gid: g }) });
+              if (scopeQS() !== scope0 || gen0 !== viewGen) return;
+              added += Number(r.added || 0);
+              if (!r.at_end) atEndAll = false;
+            } catch (e) { failed = true; if (!errMsg) errMsg = String((e && e.message) || ""); }
+          }
+          // 请求失败时绝不能把「服务器上也没有更早的了」记死（否则这一步之后永远不再取）：
+          // 宁可保留 hasMore 让用户再点/再滚一次重试。
+          if (!failed && atEndAll) S.remoteAtEnd = true;   // 服务器上也没有更早的了（本会话记住）
+          if (failed && added === 0) remoteFailed = true;
+          if (added > 0) {
+            d = await api(`/api/messages?${scope0}&before_ts=${first.ts}&before_id=${first.id}&limit=60`);
+            if (scopeQS() !== scope0 || gen0 !== viewGen) return;
+          } else if (!failed && !atEndAll) {
+            S.remoteAtEnd = true;               // 服务器给了页但没有新内容：不死循环
+          }
+          if (remoteFailed) toast("获取更早的消息失败" + (errMsg ? "：" + errMsg : "，请稍后重试"), 3600);
+        }
+        if (d.items.length < 60 && !remoteFailed && !(S.remotePage && !S.remoteAtEnd)) { S.hasMore = false; }
+        raw = d.items;
+      }
+      const items = (raw || []).filter((m) => !S.mids.has(String(m.mid)));
       if (items.length) {
         await preloadImageDims(items);       // 预取宽高后再插入，避免插入后图片加载又撑一次
         const prevH = sc.scrollHeight, prevTop = sc.scrollTop;
@@ -7520,6 +7625,11 @@
         items.forEach((m) => S.mids.add(String(m.mid)));
         const anchor = windowAnchor();
         S.items = items.concat(S.items);
+        if (mergeUp) {
+          // 合并视图上翻：各群游标不同，新取回的页可能是「中间段」——底层列表也按 (ts,id) 升序归并，
+          // 保持与渲染排序一致（否则底层顺序错乱会影响锚点与虚拟窗口计算）。
+          S.items.sort((a, b) => (Number(a.ts) - Number(b.ts)) || ((Number(a.id) || 0) - (Number(b.id) || 0)));
+        }
         if (!SHARE.on && S.items.length > WINDOW_LIMIT) {
           const v = windowData(S.items);
           drawWindow(v,(anchor && v.index.get(anchor.mid)) ?? items.length,anchor);
@@ -7929,7 +8039,7 @@
       if (hold) {
         for (let i=v.end; i<v.items.length; i++) {
           const m=v.items[i], mid=String(m.mid), gid=Number(m.gid);
-          if (hold.passed.has(mid) || !gids.has(gid) || !(Number(m.ts) > (Number(hold.wmarks[gid])||0)) || blkDropped(m)) continue;
+          if (hold.passed.has(mid) || !gids.has(gid) || m.history_only || !(Number(m.ts) > (Number(hold.wmarks[gid])||0)) || blkDropped(m)) continue;
           hold.passed.add(mid);
           if (hold.remaining>0) hold.remaining--;
         }
@@ -7947,6 +8057,7 @@
         if (hold.passed.has(mid)) continue;
         const gid = Number(node.dataset.gid || 0);
         if (gids.size && !gids.has(gid)) continue;
+        if (node.dataset.hist === "1") continue;     // 历史补录节点不算未读胶囊 / 不参与定位
         if (!(Number(node.dataset.ts) > (Number(hold.wmarks[gid]) || 0))) continue;
       } else {
         if (!pillPending.has(mid) || pillNodes.has(mid)) continue;
@@ -9541,6 +9652,7 @@
       S.items = cache.items;
       S.mids = cache.mids;
       S.hasMore = cache.hasMore;
+      S.mgMore = null;
       S.ctxRestore = !!cache.ctxRestore;
       if (S.ctxRestore) {
         S.mode = "context";          // 上次停在历史窗口里：继续按历史视图恢复
@@ -9635,6 +9747,7 @@
       if (loadGen !== viewGen) return;
       S.items = merged;
       merged.forEach((m) => S.mids.add(String(m.mid)));
+      S.remoteAtEnd = false;
       S.hasMore = d.items.length >= 80;
       renderAll(merged);
       updateLoadTop();
@@ -9808,6 +9921,8 @@
       S.items = cache.items;
       S.mids = cache.mids;
       S.hasMore = cache.hasMore;
+      mgUpReset(S.hasMore);
+      S.remoteAtEnd = false;
       // 上次停在历史窗口（ctxRestore）：合并视图要像单群一样恢复 context 模式、
       // 分页进度和后台续载，否则切回来是 live 模式，滚到底也不再加载。
       S.ctxRestore = !!cache.ctxRestore;
@@ -9864,7 +9979,8 @@
     try {
       S.items = []; S.mids = new Set(); S.hasMore = true;
       S.loadBuf = { gen, items: [] };
-      const d = await api(`/api/messages?gids=${S.mergeGids.join(",")}&limit=80`);
+      // per=1：每群各最多 80 条（否则消息多的群把另一群整个挤出首屏）
+      const d = await api(`/api/messages?gids=${S.mergeGids.join(",")}&limit=80&per=1`);
       if (gen !== viewGen) return;     // 期间切群 / 改了合并设置：旧集合的结果不能上屏
       let merged = takeLoadBuf(d.items, gen);
       for (let pass = 0; pass < 2; pass++) {
@@ -9878,7 +9994,12 @@
       if (gen !== viewGen) return;
       S.items = merged;
       merged.forEach((m) => S.mids.add(String(m.mid)));
-      S.hasMore = d.items.length >= 80;
+      S.remoteAtEnd = false;
+      S.mgEnd = {}; S.mgMore = {};
+      d.items.forEach((m) => { if (m && m.gid != null) { const k = Number(m.gid); S.mgMore[k] = (S.mgMore[k] || 0) + 1; } });
+      // 每群独立：本群首屏取满 80 条，或后端支持按需上翻（本地不足 60 时会向服务器要）→ 还能继续翻
+      (S.mergeGids || []).map(Number).forEach((g) => { S.mgMore[g] = (S.mgMore[g] || 0) >= 80 || !!S.remotePage; });
+      S.hasMore = mgAnyMore();
       renderAll(merged);
       updateLoadTop();
       scrollToBottom(false, true);
@@ -10326,6 +10447,12 @@
       refreshAfterSync(ev.gid, ev.new);
       return;
     }
+    if (ev.type === "history_task") {
+      HIST.tasksSig = "";
+      const d = $("settings-dialog");
+      if (histCap() && d && d.open && S.stTab === "history") histLoadTasks();
+      return;
+    }
     if (ev.type === "file_ready") {
       const waiting = m => m.file && !m.file.local && String(m.mid) === ev.mid;
       if (S.items.some(waiting) || Object.values(S.groupCache).some(c => c?.items?.some(waiting))) {
@@ -10704,6 +10831,8 @@
       d.items.forEach((m) => { if (String(m.mid) === String(mid)) m._target = true; });
       S.items = d.items; S.mids = new Set(d.items.map((m) => String(m.mid)));
       S.hasMore = true;
+      S.remoteAtEnd = false;      // 日历跳转：新窗口重新允许向服务器上翻
+      if (S.merge) mgUpReset(true);
       S.hasMoreDown = true;
       renderAll(d.items);
       updateLoadTop();
@@ -11069,6 +11198,7 @@
     S.items = items;
     S.mids = mids;
     S.hasMore = j.hasMore !== false;
+    if (S.merge) mgUpReset(S.hasMore); else S.mgMore = null;
     S.hasMoreDown = j.hasMoreDown !== false;
     S.userAwayBottom = !j.atBottom;
     S.restoring = false;
@@ -11699,6 +11829,7 @@
         // 翻出更早的记录，和「这一天没有消息」同时出现。
         S.items = []; S.mids = new Set();
         S.hasMore = false; S.hasMoreDown = false;
+        if (S.merge) mgUpReset(false);
         S.ctxRestore = false; S.mode = "context";
         renderAll([]);
         updateLoadTop();
@@ -11708,6 +11839,8 @@
       }
       S.items = d.items; S.mids = new Set(d.items.map((m) => String(m.mid)));
       S.hasMore = true;
+      S.remoteAtEnd = false;      // 日历跳转：新窗口重新允许向服务器上翻
+      if (S.merge) mgUpReset(true);
       S.hasMoreDown = true;
       renderAll(d.items);
       updateLoadTop();
@@ -15141,7 +15274,14 @@
     if (ar) ar.hidden = !(window.__WCD_DESKTOP__ && typeof window.__wcdDeskSwitchAccount === "function");
   }
   function stSwitchTab(tab) {
-    S.stTab = tab || "appearance";
+    S.stTab = (tab === "space" && !S.storageUsage) || (tab === "history" && !S.historyCap) ? "about" : (tab || "appearance");
+    if ($("space-confirm")) $("space-confirm").hidden = true;
+    if (S.stTab === "space") loadSpace();
+    if (HIST.timer) { clearInterval(HIST.timer); HIST.timer = 0; }
+    if (S.stTab === "history") {
+      histRefreshPane();
+      HIST.timer = setInterval(() => { const d = $("settings-dialog"); if (d && d.open && S.stTab === "history") histLoadTasks(); }, 2000);
+    }
     document.querySelectorAll("#st-nav [data-st-tab]").forEach((b) => {
       const on = b.dataset.stTab === S.stTab;
       b.classList.toggle("is-active", on);
@@ -15831,8 +15971,402 @@
       limit.disabled = !S.fileSettings?.auto;
     }
   }
+  const SPACE = { busy: false, cred: "", generation: 0, planId: "" };
+  function applySpace(boot) {
+    S.storageUsage = !!boot.storage_usage;
+    S.storagePlan = !!boot.storage_plan;
+    S.historyCap = !!(boot.history && boot.history.enabled);
+    S.remotePage = !!boot.history_page;
+    S.remoteAtEnd = false;
+    if ($("st-space-tab")) $("st-space-tab").hidden = !S.storageUsage;
+    if ($("st-history-tab")) $("st-history-tab").hidden = !S.historyCap;
+    if ($("btn-history")) $("btn-history").hidden = !S.historyCap;
+    try { if (typeof layoutTools === "function") layoutTools(); } catch (e) {}
+    const cred = String(boot.send?.cred || "");
+    if (cred !== SPACE.cred || !S.storageUsage) {
+      SPACE.generation++;
+      SPACE.busy = false;
+      SPACE.cred = cred;
+      SPACE.planId = "";
+      if ($("space-data")) $("space-data").hidden = true;
+      if ($("space-confirm")) $("space-confirm").hidden = true;
+      if ($("space-status")) $("space-status").textContent = "";
+    }
+  }
+  // 新版存储页（storage_plan）：分类 + 计划 + 确认。
+  function renderSpacePlan(data, sess, size) {
+    const c = data.categories || {};
+    SPACE.planId = String(data.plan_id || "");
+    S.lastSpaceUsage = data;
+    const rowsDef = [
+      ["program", "桌面程序", "#9573cb"], ["database", "消息数据库", "#538ad8"],
+      ["images", "图片与表情", "#219983"], ["video", "视频与动态照片", "#1f7e6b"],
+      ["voice", "语音", "#4aa3c0"], ["files", "文件", "#538ad8"],
+      ["favorites", "收藏及其他", "#7a8ff0"],
+      ["other", "其他本地数据（界面缓存等）", "#b0aab8"],
+      ["unknown", "待确认数据", "#df9c3a"],
+      ["cache", "可再生缓存", "#88949f"],
+    ];
+    let total = 0;
+    for (const [k] of rowsDef) total += Number(c[k] || 0);
+    $("space-total").textContent = size(total);
+    const rows = $("space-rows"), bar = $("space-bar");
+    rows.replaceChildren(); bar.replaceChildren();
+    for (const [k, label, color] of rowsDef) {
+      const v = Number(c[k] || 0);
+      const segment = el("span"), dot = el("i"), row = el("div", "st-row");
+      segment.style.backgroundColor = dot.style.backgroundColor = color;
+      segment.style.width = (total ? v / total * 100 : 0) + "%";
+      bar.append(segment);
+      const title = el("span", "st-row-main");
+      title.textContent = label;
+      row.append(dot, title, size(v));
+      rows.append(row);
+    }
+    $("space-shared").textContent = "共享文件已避免重复计入 " + size(data.shared) + "。大小按文件内容估算，可能与系统显示略有差异。";
+    $("space-reclaim").textContent = "可清理 " + size(data.reclaim) + "（" + (data.plan_items || 0) + " 个文件）";
+    $("space-reclaim-desc").textContent = data.reclaim
+      ? "只清理本机可以重新生成的副本和无用临时文件，保留聊天记录、图片、视频、语音、文件及收藏。"
+      : "暂无可安全清理的内容（可清理 0 B）。";
+    $("space-confirm-text").textContent = "预计释放 " + size(data.reclaim) +
+      "。只清理本机可以重新生成的副本和无用临时文件，保留聊天记录、图片、视频、语音、文件及收藏。";
+    $("space-data").hidden = false;
+    const can = Number(data.reclaim || 0) > 0 && !!SPACE.planId && !!sess && sess === SPACE.cred;
+    $("space-clear").disabled = !can;
+    $("space-clear").title = can ? "" : (data.reclaim ? "请先重新统计" : "没有可安全清理的缓存");
+  }
+  async function loadSpace(doClean = false) {
+    if (!S.storageUsage || SPACE.busy) return;
+    const sess = String(S.send?.cred || "");
+    if (doClean && (!sess || sess !== SPACE.cred || $("space-confirm").hidden)) return;
+    const generation = SPACE.generation;
+    const status = $("space-status"), button = $("space-clear");
+    const size = n => fmtBytes(n) || "0 B";
+    SPACE.busy = true;
+    $("space-confirm").hidden = true;
+    button.disabled = $("space-refresh").disabled = true;
+    status.textContent = doClean ? "正在清理…" : "正在统计…";
+    let note = "";
+    try {
+      if (S.storagePlan) {
+        if (doClean) {
+          const res = await api("/api/storage/clean", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ confirm: true, sess, plan_id: SPACE.planId || "" }),
+          });
+          if (generation !== SPACE.generation) return;
+          note = "已清理 " + res.removed + " 个文件，释放 " + size(res.freed) +
+            (res.skipped ? "，跳过 " + res.skipped + " 个" : "") +
+            (res.failed ? "，失败 " + res.failed + " 个" : "") + "。";
+        }
+        const data = await api("/api/storage/usage");
+        if (generation !== SPACE.generation) return;
+        renderSpacePlan(data, sess, size);
+        status.textContent = note;
+      } else {
+        const data = doClean ? await api("/api/storage/clear-cache", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm: true, sess })
+        }) : await api("/api/storage/usage");
+        if (generation !== SPACE.generation) return;
+        const groups = [
+          ["media", "已归档图片与附件", "#219983"], ["database", "聊天数据库", "#538ad8"],
+          ["cache", "缓存", "#df9c3a"], ["program", "桌面程序", "#9573cb"], ["other", "其他本地数据", "#88949f"]
+        ];
+        const total = groups.reduce((sum, [k]) => sum + data[k], 0);
+        $("space-total").textContent = size(total);
+        const rows = $("space-rows"), bar = $("space-bar");
+        rows.replaceChildren(); bar.replaceChildren();
+        for (const [k, label, color] of groups) {
+          const segment = el("span"), dot = el("i"), row = el("div", "st-row");
+          segment.style.backgroundColor = dot.style.backgroundColor = color;
+          segment.style.width = (data[k] / (total || 1) * 100) + "%";
+          bar.append(segment);
+          const title = el("span", "st-row-main");
+          title.textContent = label;
+          row.append(dot, title, size(data[k])); rows.append(row);
+        }
+        $("space-shared").textContent = "共享文件已避免重复计入 " + size(data.shared) + "。大小按文件内容估算，可能与系统显示略有差异。";
+        $("space-reclaim").textContent = "预计可释放 " + size(data.reclaim);
+        $("space-data").hidden = false;
+        button.disabled = !data.reclaim || !sess || sess !== SPACE.cred;
+        status.textContent = (doClean ? "已清理 " + data.removed + " 个文件，预计释放 " + size(data.freed) + "。" : "") +
+          (data.skipped ? "已跳过 " + data.skipped + " 个正在使用或无法访问的文件。" : "");
+      }
+    } catch (e) {
+      if (generation === SPACE.generation) {
+        status.textContent = (doClean ? "清理失败：" : "统计失败，") + (e && e.message ? e.message : "请重新统计。");
+      }
+    } finally {
+      if (generation === SPACE.generation) {
+        SPACE.busy = false;
+        $("space-refresh").disabled = false;
+      }
+    }
+  }
+  // ── 聊天记录：获取全部历史消息（任务中心）────────────────────
+  const HIST = { sel: new Set(), est: null, tasks: [], tasksSig: "", dialogGids: [], timer: 0, busy: false };
+  const HIST_STATE = {
+    queued: "排队中", running: "正在获取历史消息", paused: "已暂停", stopped: "已停止",
+    waiting_net: "等待网络", waiting_rate: "等待限流", waiting_login: "等待登录",
+    no_space: "磁盘空间不足", error: "异常待处理",
+    done: "已到可确认边界（连续两次空页 · 待复查）",
+  };
+  function histCap() { return !!S.historyCap; }
+  function histDt(ts) {
+    if (!ts) return "—";
+    const d = new Date(Number(ts));
+    return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+  function histEstLabel(item) {
+    if (!item) return "—";
+    return histDt(item.expected_from) + (item.basis === "joined" ? "（按入群时间）" : "（按近两年估算，入群时间未知）");
+  }
+  // 按北京时间取 YYYY-MM-DD（截止日期用；本地时区不同也不会偏一天）
+  function histCstDate(ms) {
+    const d = new Date(Number(ms) + 8 * 3600 * 1000);
+    return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate());
+  }
+  function histScopeDefaults() {
+    const u = $("hist-until"), dy = $("hist-days"), mx = $("hist-max");
+    if (u && !u.value) u.value = histCstDate(Date.now() - 30 * 86400 * 1000);
+    if (dy && !dy.value) dy.value = "30";
+    if (mx && !mx.value) mx.value = "500";
+  }
+  // 读取「获取范围」→ { body: {until_ts|max_msgs}, text }（非法输入抛错，不静默按全部提交）
+  function histScopeBody() {
+    const scope = (document.querySelector('input[name="hist-scope"]:checked') || {}).value || "all";
+    if (scope === "until") {
+      const v = String(($("hist-until") && $("hist-until").value) || "").trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new Error("请选择截止日期（如 2026-12-20）");
+      const t = Date.parse(v + "T00:00:00+08:00");
+      if (!isFinite(t)) throw new Error("截止日期无效");
+      if (t > Date.now()) throw new Error("截止日期不能晚于现在");
+      return { body: { until_ts: t }, text: "只取到 " + v + "（含当天）" };
+    }
+    if (scope === "days") {
+      const n = parseInt(String(($("hist-days") && $("hist-days").value) || ""), 10);
+      if (!(n >= 1 && n <= 3650)) throw new Error("「最近多少天」请填 1–3650");
+      return { body: { until_ts: Date.now() - n * 86400 * 1000 }, text: "最近 " + n + " 天" };
+    }
+    if (scope === "max") {
+      const n = parseInt(String(($("hist-max") && $("hist-max").value) || ""), 10);
+      if (!(n >= 1 && n <= 1000000)) throw new Error("「每群最多条数」请填 1–1000000");
+      return { body: { max_msgs: n }, text: "每群最多 " + n + " 条" };
+    }
+    return { body: {}, text: "全部可访问历史" };
+  }
+  function histError(code) {
+    return ({
+      interrupted: "上次运行中断，可点继续", network: "网络异常，稍后自动重试",
+      rate_limited: "请求过快被服务端限流，稍后自动重试",
+      no_space: "磁盘剩余空间不足（仅同步消息仍可继续），清理空间后会自动重试",
+      rejected: "服务端拒绝，稍后重试或点继续", login: "登录已过期，请重新登录后点继续",
+      no_progress: "分页没有前进，已暂停重试", bad_message: "返回的数据无法解析",
+      foreign_message: "返回了不属于该群的消息", conflict: "消息编号与其它群冲突",
+      missing_cursor: "返回缺少可分页的消息编号",
+      reached_until: "已到设定的截止日期，任务完成（更早的消息未获取）",
+      reached_max: "已达到设定的条数上限，任务完成",
+    })[code] || code;
+  }
+  function histSyncAll() {
+    const all = $("hist-all");
+    if (!all) return;
+    const gids = S.groups.map(g => Number(g.gid));
+    all.checked = gids.length > 0 && gids.every(g => HIST.sel.has(g));
+    all.indeterminate = !all.checked && gids.some(g => HIST.sel.has(g));
+  }
+  async function histLoadGroups() {
+    const box = $("hist-groups");
+    if (!box || !histCap()) return;
+    const gids = S.groups.map(g => Number(g.gid)).join(",");
+    try {
+      HIST.est = await api("/api/history/estimate?gids=" + encodeURIComponent(gids));
+    } catch (e) { HIST.est = { items: [] }; }
+    const items = new Map((HIST.est.items || []).map(i => [Number(i.gid), i]));
+    box.replaceChildren();
+    for (const g of S.groups) {
+      const gid = Number(g.gid);
+      const it = items.get(gid) || {};
+      const row = el("div", "st-row hist-group-row");
+      const label = el("label", "hist-group-main");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.value = String(gid);
+      cb.checked = HIST.sel.has(gid);
+      cb.addEventListener("change", () => { if (cb.checked) HIST.sel.add(gid); else HIST.sel.delete(gid); histSyncAll(); });
+      const name = el("span", "st-row-main");
+      name.textContent = g.name || ("群 " + gid);
+      label.append(cb, name);
+      const desc = el("span", "st-row-desc hist-group-desc");
+      desc.textContent = "预计可追溯到 " + histEstLabel(it) + " · 本地 " + (it.local_count || 0) + " 条" +
+        (it.local_earliest ? "（最早 " + histDt(it.local_earliest) + "）" : "");
+      row.append(label, desc);
+      box.append(row);
+    }
+    histSyncAll();
+  }
+  async function histLoadTasks() {
+    if (!histCap()) return;
+    let data;
+    try { data = await api("/api/history/tasks"); } catch (e) { return; }
+    const sig = JSON.stringify(data.items || []);
+    if (sig === HIST.tasksSig) return;
+    HIST.tasksSig = sig;
+    HIST.tasks = data.items || [];
+    histRenderTasks();
+  }
+  function histRenderTasks() {
+    const box = $("hist-tasks");
+    if (!box) return;
+    box.replaceChildren();
+    if (!HIST.tasks.length) {
+      const p = el("p", "st-sec-note");
+      p.textContent = "还没有历史任务。";
+      box.append(p);
+      return;
+    }
+    for (const t of HIST.tasks) {
+      const card = el("div", "hist-task");
+      const head = el("div", "hist-task-head");
+      const name = el("strong", "hist-task-name");
+      const scopeDone = t.state === "done" && (t.error === "reached_until" || t.error === "reached_max");
+      const stateLabel = scopeDone
+        ? (t.error === "reached_until" ? "已到设定日期（完成）" : "已达设定条数（完成）")
+        : (HIST_STATE[t.state] || t.state);
+      name.textContent = (t.name || ("群 " + t.gid)) + " · " + stateLabel;
+      head.append(name);
+      const btns = el("div", "hist-task-btns");
+      const st = String(t.state || "");
+      const addBtn = (label, action) => {
+        const b = el("button", "mini-btn");
+        b.type = "button";
+        b.textContent = label;
+        b.addEventListener("click", () => histAct(t.id, action));
+        btns.append(b);
+      };
+      if (st === "queued" || st === "running" || st === "waiting_net" || st === "waiting_rate" || st === "no_space") { addBtn("暂停", "pause"); addBtn("停止", "stop"); }
+      if (st === "paused" || st === "error" || st === "waiting_login") { addBtn("继续", "resume"); addBtn("停止", "stop"); }
+      if (st === "stopped") addBtn("继续", "resume");
+      if (st === "done") addBtn("重新检查缺口", "rescan");
+      if (Number(t.media_pending || 0) > 0 && st !== "running" && st !== "queued") addBtn("补齐媒体", "media");
+      head.append(btns);
+      card.append(head);
+      const lines = [];
+      if (t.oldest_ts && t.newest_ts) lines.push("已从 " + histDt(t.newest_ts) + " 翻到 " + histDt(t.oldest_ts));
+      lines.push("预计可追溯到 " + histDt(t.expected_from));
+      const scopeBits = [];
+      if (Number(t.until_ts) > 0) scopeBits.push("只取到 " + histCstDate(t.until_ts) + "（含当天）");
+      if (Number(t.max_msgs) > 0) scopeBits.push("每群最多 " + t.max_msgs + " 条");
+      if (scopeBits.length) lines.push("范围：" + scopeBits.join("；"));
+      if (t.state === "done" && !t.error) lines.push("连续两次空页确认到这里；不能确认平台是否还有更早的（可点「重新检查缺口」复查）");
+      lines.push("已提交 " + (t.pages || 0) + " 页 · 已核对 " + (t.seen || 0) + " 条 · 新增 " + (t.added || 0) + " 条 · 已有 " + (t.existing || 0) + " 条");
+      lines.push("媒体已保存 " + (t.media_saved || 0) + " 项 · 待处理 " + (t.media_pending || 0) + " 项");
+      if (t.error) lines.push("原因：" + histError(t.error));
+      if (t.retry_at && Number(t.retry_at) > Date.now()) lines.push("下次重试约 " + histDt(t.retry_at));
+      lines.push("最后保存 " + fmtTimeSec(t.updated_at || t.created_at || 0));
+      for (const ln of lines) {
+        const p = el("div", "hist-task-line");
+        p.textContent = ln;
+        card.append(p);
+      }
+      box.append(card);
+    }
+  }
+  async function histAct(id, action) {
+    const sess = String(S.send?.cred || "");
+    if (!sess || HIST.busy) return;
+    HIST.busy = true;
+    try {
+      const res = await api("/api/history/task", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ sess, id, action }) });
+      if (action === "media") toast("已重新排队 " + ((res && res.requeued) || 0) + " 项媒体");
+      await histLoadTasks();
+    } catch (e) { toast("操作失败：" + (e.message || "")); }
+    finally { HIST.busy = false; }
+  }
+  async function histOpenDialog(gids) {
+    if (!histCap()) return;
+    const dlg = $("hist-dialog");
+    if (!dlg) return;
+    HIST.dialogGids = Array.from(new Set(gids.map(Number))).filter(n => S.groups.some(g => Number(g.gid) === n));
+    if (!HIST.dialogGids.length) { toast("请先选择要获取历史消息的群"); return; }
+    const body = $("hist-confirm-body"), st = $("hist-dialog-status");
+    if (st) st.textContent = "";
+    body.replaceChildren();
+    const line = (cls, text) => { const d = el("div", "hist-confirm-line" + (cls ? " " + cls : "")); d.textContent = text; body.append(d); return d; };
+    histScopeDefaults();
+    // 每次打开都回到「全部可访问历史」，避免上次选的日期/条数被无意沿用
+    const allScope = document.querySelector('input[name="hist-scope"][value="all"]');
+    if (allScope) allScope.checked = true;
+    line("", "账号：" + (S.send?.own_name || "—"));
+    line("", "目标群：" + HIST.dialogGids.map(g => (groupById(g)?.name || ("群 " + g))).join("、"));
+    try { line("", "范围：" + histScopeBody().text + "（可在下方修改）"); } catch (e) { /* 输入未填好时忽略 */ }
+    if ($("hist-sub")) $("hist-sub").textContent = "确认前不会读取任何历史消息。";
+    try {
+      const est = await api("/api/history/estimate?gids=" + encodeURIComponent(HIST.dialogGids.join(",")));
+      for (const it of est.items || []) {
+        line("hist-confirm-g", (it.name || ("群 " + it.gid)) + "：预计可追溯到 " + histEstLabel(it) +
+          " · 本地 " + (it.local_count || 0) + " 条" + (it.local_earliest ? "（最早 " + histDt(it.local_earliest) + "）" : ""));
+      }
+    } catch (e) { /* 估算失败不阻断确认 */ }
+    if (S.lastSpaceUsage && typeof S.lastSpaceUsage.reclaim === "number") {
+      line("", "存储：可清理 " + (fmtBytes(S.lastSpaceUsage.reclaim) || "0 B") + "（历史消息只新增，不会自动清理任何归档）");
+    }
+    try { if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", ""); } catch (e) {}
+  }
+  async function histConfirmStart() {
+    const sess = String(S.send?.cred || "");
+    if (!sess || HIST.busy) return;
+    const dlg = $("hist-dialog"), st = $("hist-dialog-status");
+    const mode = (document.querySelector('input[name="hist-mode"]:checked') || {}).value || "default";
+    let scope;
+    try { scope = histScopeBody(); } catch (e) { if (st) st.textContent = e.message; return; }
+    HIST.busy = true;
+    if (st) st.textContent = "正在创建任务…";
+    try {
+      const payload = Object.assign({ sess, gids: HIST.dialogGids, mode }, scope.body);
+      await api("/api/history/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      HIST.busy = false;
+      try { if (dlg && dlg.close) dlg.close(); else if (dlg) dlg.removeAttribute("open"); } catch (e) {}
+      toast("已开始获取历史消息，可在「设置 → 聊天记录」查看进度");
+      S.stTab = "history";
+      openSettingsDialog();
+      histRefreshPane();
+    } catch (e) {
+      HIST.busy = false;
+      if (st) st.textContent = "无法开始：" + (e.message || "请稍后重试");
+    }
+  }
+  function histRefreshPane() {
+    if (!histCap()) return;
+    histLoadGroups().then(histLoadTasks).catch(() => {});
+  }
+  function histBindUi() {
+    // 绑定不依赖能力位（bindSettingsDialog 在 bootstrap 之前就跑）：入口按钮的显隐由 applySpace 控制
+    $("hist-refresh")?.addEventListener("click", histRefreshPane);
+    $("hist-all")?.addEventListener("change", (e) => {
+      HIST.sel.clear();
+      if (e.target.checked) S.groups.forEach(g => HIST.sel.add(Number(g.gid)));
+      $("hist-groups")?.querySelectorAll('input[type="checkbox"]').forEach((cb) => { cb.checked = !!e.target.checked; });
+    });
+    $("hist-start")?.addEventListener("click", () => {
+      const gids = Array.from(HIST.sel);
+      if (!gids.length) { toast("请先勾选要获取历史消息的群"); return; }
+      histOpenDialog(gids);
+    });
+    $("btn-history")?.addEventListener("click", () => histOpenDialog([Number(S.current)]));
+    const close = () => { const d = $("hist-dialog"); try { if (d && d.close) d.close(); else if (d) d.removeAttribute("open"); } catch (e) {} };
+    $("hist-cancel")?.addEventListener("click", close);
+    $("hist-x")?.addEventListener("click", close);
+    $("hist-go")?.addEventListener("click", histConfirmStart);
+  }
   function bindSettingsDialog() {
+    $("space-refresh")?.addEventListener("click", () => loadSpace());
+    $("space-clear")?.addEventListener("click", () => { $("space-confirm").hidden = false; $("space-cancel").focus(); });
+    $("space-cancel")?.addEventListener("click", () => { $("space-confirm").hidden = true; $("space-clear").focus(); });
+    $("space-yes")?.addEventListener("click", () => loadSpace(true));
     $("st-files")?.addEventListener("change", saveFileSettings);
+    histBindUi();
     const openBtn = $("btn-open-settings");
     if (openBtn) openBtn.addEventListener("click", openSettingsDialog);
     const dlg = $("settings-dialog");
@@ -17570,7 +18104,8 @@
   try { toolsCollapsed = localStorage.getItem(TOOLS_LS) === "1"; } catch (e) {}
 
   function toolBtns() {
-    return Array.from(document.querySelectorAll(".chat-actions .tool-btn:not(.tools-ctrl)"));
+    return Array.from(document.querySelectorAll(".chat-actions .tool-btn:not(.tools-ctrl)"))
+      .filter((b) => b.id !== "btn-history" || S.historyCap);
   }
 
   function closeToolsMenu() {
@@ -20295,6 +20830,7 @@
     S.instance = boot.instance || S.instance || "";
     const prevGids = S.groups.map((g) => Number(g.gid)).join(",");
     applyFileSettings(boot.file_settings);
+    applySpace(boot);
     S.groups = boot.groups;
     S.read = boot.read || S.read || {};
     S.owners = boot.owners || S.owners || {};
@@ -20388,6 +20924,7 @@
     try { boot = await api("/api/bootstrap"); }
     catch (e) { document.body.innerHTML = '<div class="empty-state">后端未启动或数据库不可用</div>'; return; }
     applyFileSettings(boot.file_settings);
+    applySpace(boot);
     S.groups = boot.groups || [];
     S.read = boot.read || {};
     S.owners = boot.owners || {};

@@ -5,7 +5,10 @@ use reqwest::{blocking::Client, redirect::Policy, Url};
 use std::{io::Read, time::Duration};
 
 fn client() -> Result<Client> {
-    Ok(Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(17)).user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36").build()?)
+    client_for(17)
+}
+fn client_for(secs: u64) -> Result<Client> {
+    Ok(Client::builder().redirect(Policy::none()).timeout(Duration::from_secs(secs)).user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36").build()?)
 }
 fn get(a: &account::Account, url: &str) -> Result<Value> {
     Ok(serde_json::from_slice(
@@ -13,11 +16,28 @@ fn get(a: &account::Account, url: &str) -> Result<Value> {
     )?)
 }
 pub(super) fn video(oid: &str) -> Result<Value> {
+    video_t(oid, 17)
+}
+/// 画质菜单合并用：本地已有可播版本时短暂尝试远端的短超时查询（断网时 2 秒内放弃，不拖住菜单）。
+pub(super) fn video_quick(oid: &str) -> Result<Value> {
+    video_t(oid, 2)
+}
+fn video_t(oid: &str, secs: u64) -> Result<Value> {
+    // 测试桩：离线/元信息刷新路径的确定性模拟（仅测试构建生效，正常构建不存在这段）
+    #[cfg(test)]
+    if oid == "1034:123456789" {
+        return Err("mock offline metadata request".into());
+    }
+    // 测试桩：未缓存视频联网取元信息的成功路径（仅测试构建生效）
+    #[cfg(test)]
+    if oid == "1034:000000002" {
+        return Ok(json!({"ok":true,"oid":oid,"urls":{"720p":"https://offline.invalid/hd.mp4","1080p":"https://offline.invalid/fhd.mp4"},"qualities":["720p","1080p"],"default":"720p","duration":15.0,"cache":true,"title":"远端标题","cover":"https://offline.invalid/c.jpg"}));
+    }
     if !Regex::new(r"^[0-9]{1,6}:[0-9]{6,25}$")?.is_match(oid) {
         return Err("oid".into());
     }
     let query = json!({"Component_Play_Playinfo":{"oid":oid}});
-    let res = client()?
+    let res = client_for(secs)?
         .get("https://h5.video.weibo.com/api/component")
         .header("Referer", "https://h5.video.weibo.com/")
         .query(&[

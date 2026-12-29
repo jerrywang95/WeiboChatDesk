@@ -320,6 +320,75 @@ mod tests {
         ChatService::enter(home,json!({"action":"enter","uid":uid.to_string(),"name":"甲","cookie":"private-fake-ticket","picked":[{"id":"101","name":"一群","owner":uid}],"joined":[{"id":"101","name":"一群"},{"id":"102","name":"二群"}]}),tokio::sync::broadcast::channel(32).0).unwrap()
     }
     #[test]
+    fn shared_download_and_storage_cleanup() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        for order in 0..3 {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = session(tmp.path(), 77);
+            let a = d.account.as_ref().unwrap();
+            let row=json!({"id":"69","gid":101,"time":1700011113,"media_type":1,"fids":["1234567"],"content":"pic"});
+            a.ingest(101,&[row]).unwrap();
+            let url="https://upload.api.weibo.com/2/mss/msget?fid=1234567&source=209678993&imageType=origin";
+            let params=Params::from([("u".into(),url.to_owned())]);
+            let n=Arc::new(AtomicUsize::new(0));
+            let counter=n.clone();
+            let mut pic=std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2,2).write_to(&mut pic,image::ImageFormat::Png).unwrap();
+            let bytes=pic.into_inner();
+            let payload=bytes.clone();
+            assert!(a.flights.mock.set(Box::new(move |u|{
+                assert_eq!(u,url);
+                counter.fetch_add(1,Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                Ok((payload.clone(),"image/png".into()))
+            })).is_ok());
+            let show=||assert_eq!(d.media("proxy",&params,"").unwrap().status(),200);
+            let download=||assert!(a.download_one().unwrap());
+            match order {
+                0=>{show();download()},
+                1=>{download();show()},
+                _=>std::thread::scope(|s|{
+                    s.spawn(download);
+                    for _ in 0..6{s.spawn(show);}
+                }),
+            }
+            assert_eq!(n.load(Ordering::SeqCst),1,"order {order}");
+            let raw:String=Connection::open(&d.db).unwrap().query_row("SELECT media_local_path FROM messages WHERE mid='69'",[],|r|r.get(0)).unwrap();
+            let media=a.root.join("media").join(raw);
+            assert_eq!(fs::read(&media).unwrap(),bytes);
+            let cache=a.root.join("cache/native");
+            // 与归档原件同内容的缓存副本（可清理）；无归档原件的未知文件（待确认，保留）
+            let disposable=cache.join("a".repeat(64));
+            let keep=cache.join("private.txt");
+            media::save(&disposable,&bytes).unwrap();
+            media::save(&keep,b"keep").unwrap();
+            let info=d.api("storage/usage",Params::new(),Value::Null).unwrap();
+            assert!(info["reclaim"].as_u64().unwrap()>=bytes.len() as u64);
+            if order==0 {assert_eq!(info["shared"],bytes.len() as u64);}
+            let plan_id=info["plan_id"].as_str().unwrap().to_string();
+            let clean=|sess:&str,plan:&str|d.api("storage/clean",Params::new(),json!({"confirm":true,"sess":sess,"plan_id":plan}));
+            assert!(clean("wrong",&plan_id).is_err());
+            assert!(disposable.exists());
+            let in_use=a.flights.get(&"a".repeat(64));
+            let guard=in_use.lock().unwrap();
+            let busy=clean(&a.cred,&plan_id).unwrap();
+            assert!(busy["skipped"].as_u64().unwrap()>=1);
+            assert!(disposable.exists());
+            drop(guard);
+            // 清理计划确认即失效：重新统计后再确认
+            assert!(clean(&a.cred,&plan_id).is_err());
+            let info=d.api("storage/usage",Params::new(),Value::Null).unwrap();
+            let plan_id=info["plan_id"].as_str().unwrap().to_string();
+            let result=clean(&a.cred,&plan_id).unwrap();
+            assert!(result["freed"].as_u64().unwrap()>=bytes.len() as u64);
+            assert!(!disposable.exists());
+            assert!(keep.exists());
+            assert_eq!(fs::read(&media).unwrap(),bytes);
+            show();
+            assert_eq!(n.load(Ordering::SeqCst),1);
+        }
+    }
+    #[test]
     fn account_history_reopen_and_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let d = session(tmp.path(), 77);

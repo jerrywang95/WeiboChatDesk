@@ -190,8 +190,8 @@ async fn api(
     let ai_route = route == "ai/settings";
     let write = matches!(
         route.as_str(),
-        "read" | "quote_resolve" | "sync" | "ws_kick" | "files/open" | "files/settings" | "view_state"
-            | "profile-ai/update"
+        "read" | "quote_resolve" | "sync" | "ws_kick" | "files/open" | "files/settings" | "storage/clean" | "storage/clear-cache" | "view_state"
+            | "profile-ai/update" | "history/start" | "history/task" | "history/page"
     ) || route == "groups/settings" && method == Method::POST;
     if storage_route || ai_route {
         if method != Method::GET && method != Method::POST {
@@ -221,7 +221,7 @@ async fn api(
             Json(value).into_response()
         }
         Ok(Err(err)) => {
-            let message = if matches!(route_msg.as_str(), "files/open" | "storage" | "storage/pick" | "ai/settings" | "profile-ai/update") {
+            let message = if matches!(route_msg.as_str(), "files/open" | "storage" | "storage/pick" | "storage/clean" | "storage/usage" | "ai/settings" | "profile-ai/update" | "history/start" | "history/task" | "history/tasks" | "history/page") {
                 err.to_string()
             } else {
                 "请求不可用或参数有误".to_string()
