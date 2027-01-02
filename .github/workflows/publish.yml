@@ -1,0 +1,28 @@
+name: Publish WeiboChatDesk 0.6.5
+on:
+  push:
+    branches: [codex/publish-065]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'jerrywang95/WeiboChatDesk'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Verify release commit and publish verified artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/$GITHUB_REPOSITORY/commits/v0.6.5 --jq .sha)" = 'd748a27e0469513a9b293120dd0017599af2a93b'
+          sha256sum --check SHA256SUMS.txt
+          gh release create v0.6.5 --verify-tag --draft --title 'WeiboChatDesk 0.6.5' --notes-file notes.md WeiboChatDesk-0.6.5-Native-Offline-x64.exe WeiboChatDesk-share-0.6.5-Python.zip SHA256SUMS.txt
+          mkdir verify
+          gh release download v0.6.5 --dir verify
+          cmp SHA256SUMS.txt verify/SHA256SUMS.txt
+          (cd verify && sha256sum -c SHA256SUMS.txt)
+          gh release edit v0.6.5 --draft=false --latest

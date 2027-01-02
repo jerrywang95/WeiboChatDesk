@@ -1,0 +1,2 @@
+59789e944708132899d343cebcdb5ff16adac0f27fcdb1fa32b7d01af268900e  WeiboChatDesk-0.6.5-Native-Offline-x64.exe
+2b0b9158f054353db9c8e9e1ed66189172b14a9c196554c7d95e83af5f6473de  WeiboChatDesk-share-0.6.5-Python.zip
