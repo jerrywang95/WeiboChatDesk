@@ -1,10 +1,10 @@
 # 更新日志
 
-[当前功能](FEATURES.md) · [安装与升级](0.6.4.md) · [文档目录](README.md)
+[当前功能](FEATURES.md) · [安装与升级](0.6.5.md) · [文档目录](README.md)
 
 以下按版本或日期记录变化。早期条目中的入口、命令和限制仅适用于当时的版本。
 
-## 未发布
+## v0.6.5 · 2027-01-02
 
 - 灯箱「100%」改为真正的 1:1：1 个图片像素 = 1 个屏幕物理像素（按 devicePixelRatio 折算；系统 150% 缩放时 100% 不再比本地看图器大 1.5 倍），长图与普通图统一；适应窗口 / 双击 1:1 / 上限都按这个口径。
 - 微博卡片附图的实况照片（Live Photo）：离线读 `status.live_photo_video_data[pid].usid`（优先 usid_hd），缩略图加「◉ 实况」角标，点开灯箱直接播实况短视频（`video.weibo.com/media/play?livephoto=…` → `livephoto.us.sinaimg.cn/<usid>.mov`，`/api/video` 白名单放行）；普通配图不变。

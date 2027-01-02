@@ -4,9 +4,9 @@
 
 在电脑上收发微博群消息，把聊天记录保存在本地，随时查找原来的对话。
 
-**[下载 Windows 桌面版](https://github.com/jerrywang95/WeiboChatDesk/releases/download/v0.6.4/WeiboChatDesk-0.6.4-Native-Offline-x64.exe)**　 · 　**[下载 Python 网页版](https://github.com/jerrywang95/WeiboChatDesk/releases/download/v0.6.4/WeiboChatDesk-share-0.6.4-Python.zip)**
+**[下载 Windows 桌面版](https://github.com/jerrywang95/WeiboChatDesk/releases/download/v0.6.5/WeiboChatDesk-0.6.5-Native-Offline-x64.exe)**　 · 　**[下载 Python 网页版](https://github.com/jerrywang95/WeiboChatDesk/releases/download/v0.6.5/WeiboChatDesk-share-0.6.5-Python.zip)**
 
-<sub>v0.6.4　·　桌面版支持 Windows x64，网页版支持 Windows 和 macOS</sub>
+<sub>v0.6.5　·　桌面版支持 Windows x64，网页版支持 Windows 和 macOS</sub>
 
 </div>
 
@@ -34,7 +34,7 @@
 
 **Python 网页版**　安装 Python 3.10 或更高版本，解压后运行 Windows 的 `setup.bat` 或 macOS 的 `setup.command`。[网页版指南](docs/WEB.md)
 
-**从旧版升级**　先备份数据，再按[升级说明](docs/0.6.4.md#安装与升级)操作。桌面版和网页版使用独立的数据目录。
+**从旧版升级**　桌面版从托盘退出后覆盖安装。网页版请按[升级说明](docs/0.6.5.md#安装与升级)操作。桌面版和网页版使用独立的数据目录。
 
 ---
 

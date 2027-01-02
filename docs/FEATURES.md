@@ -153,4 +153,4 @@ AI 功能可选。使用时，相关对话或档案素材会发送给你配置�
 - **桌面版数据目录**　安装时可单独选择聊天记录、媒体和登录资料的存放目录。清除已保存账号的登录状态会保留本地聊天记录。
 - **版本与更新**　在「关于与更新」查看当前版本并检查更新。桌面版和网页版使用独立的数据目录，升级前请先备份。
 
-[返回首页](../README.md) · [桌面版指南](https://github.com/jerrywang95/WeiboChatDesk/blob/main/desktop/README.md) · [网页版指南](WEB.md) · [安装与升级](0.6.4.md)
+[返回首页](../README.md) · [桌面版指南](https://github.com/jerrywang95/WeiboChatDesk/blob/main/desktop/README.md) · [网页版指南](WEB.md) · [安装与升级](0.6.5.md)
