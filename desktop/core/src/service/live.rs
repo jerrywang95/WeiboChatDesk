@@ -274,10 +274,20 @@ impl Account {
     /// - 空库的群：只取最近 100 条（2 页）建立边界，之后只做增量；
     /// - 已有数据的群：按独立边界/游标补齐断线缺口（20 页一轮，翻不完返回 partial 续补）。
     /// 更早的历史由用户上翻按需取（`history/page`）或「获取全部历史消息」显式同步。
+    // 快照供启动中途接入的页面使用；空群即使没有新消息也要结束加载提示。
+    fn publish_pending(&self, gids: &[i64]) {
+        let mut status = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        status["sync_pending"] = json!(gids);
+        self.notify(json!({"type":"sync_pending","gids":gids}));
+    }
     fn sync_results(&self) -> Value {
         let reader = Reader::new();
         let before_counts: std::collections::HashMap<i64, i64> =
             self.ids().map(|g| (g, self.count(g))).collect();
+        let mut pending: Vec<_> = self.ids().filter(|g| before_counts.get(g) == Some(&0)).collect();
+        if !pending.is_empty() {
+            self.publish_pending(&pending);
+        }
         let prefetched = match &reader {
             Ok(r) if self.status()["state"] != "expired" && self.ids().count() > 1 => {
                 self.prefetch_newest(r)
@@ -316,6 +326,10 @@ impl Account {
             if count > 0 {
                 // 与 Python 版同口径：补抓写库后广播 sync 事件，页面据此校准窗口
                 self.notify(json!({"type":"sync","gid":gid,"new":count,"status":status,"auto":true}));
+            }
+            if fresh {
+                pending.retain(|g| *g != gid);
+                self.publish_pending(&pending);
             }
             results.push(json!({"gid":gid,"new":count,"status":status,"partial":partial,"error":err}));
         }

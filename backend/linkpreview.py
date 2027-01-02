@@ -23,6 +23,9 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 _WB_BID = (
     re.compile(r"weibo\.(?:com|cn)/(?:status/|detail/)?\d+/([A-Za-z0-9]{5,12})(?![A-Za-z0-9])"),
     re.compile(r"weibo\.(?:com|cn)/(?:status|detail)/([A-Za-z0-9]{5,12})(?![A-Za-z0-9])"),
+    # 博文链接卡片的 url_long 有时是「页」链接 weibo.com/p/<page_id>：
+    # page_id = 100000<uid>_<bid>，下划线后面那段才是博文 bid（如 …_Ryw6Jwfd6）
+    re.compile(r"weibo\.(?:com|cn)/p/\d+_([A-Za-z0-9]{5,12})(?![A-Za-z0-9])"),
 )
 
 # 微博「个人主页」链接（必须是单个数字 uid；/uid/<bid> 这种是博文，不算）
@@ -177,7 +180,7 @@ def _weibo_ajax(bid: str, headers: dict) -> dict:
             if thumb or large:
                 pics.append({"thumb": thumb or large, "large": large or thumb})
     uid = str(user.get("id") or user.get("idstr") or "").strip()
-    from .store import weibo_page_video, inline_links      # 懒导入：避免循环依赖
+    from .store import status_video, inline_links      # 懒导入：避免循环依赖
     return {
         "ok": True, "kind": "weibo", "v": 2,
         "author": str(user.get("screen_name") or ""),
@@ -186,7 +189,7 @@ def _weibo_ajax(bid: str, headers: dict) -> dict:
         "text": _clean_html(raw),
         "links": inline_links(raw),
         "pics": pics,
-        "video": weibo_page_video(d.get("page_info")),
+        "video": status_video(d),
         "created": str(d.get("created_at") or ""),
         "truncated": 'class="expand"' in raw or bool(d.get("isLongText")) and "..." in raw,
     }

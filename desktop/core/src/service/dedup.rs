@@ -227,6 +227,9 @@ fn share(root: &Path, src: &Path, dst: &Path) -> io::Result<bool> {
         }
         remaining -= n as u64;
     }
+    // Release comparison handles before replacing a link. Revalidate both
+    // paths under the commit lock below, including their file identities.
+    drop((a, b));
     // Stage on the destination volume. Unsupported filesystems and sharing
     // violations leave both originals untouched. Never unlink the destination.
     let dir = tempfile::Builder::new()

@@ -1,4 +1,4 @@
-// 微博卡片正文 4 行截断溢出 → 「展开全文 / 收起」按钮（离线 headless Chromium）
+// 微博卡片正文 4 行截断溢出 → 「展开更多 / 收起」按钮（离线 headless Chromium）
 // 运行：node tests/card_desc_more.browser.test.js [--dump]
 "use strict";
 const fs = require("fs");
@@ -81,16 +81,16 @@ function parseResult(dom) {
     assert(!(r.errors && r.errors.length), "页面内 JS 错误：" + (r.errors || []).join(" | "));
     const d = r.data;
 
-    // 默认：长正文 4 行截断 + 「展开全文」按钮；短正文没有按钮；转发原博长正文也有按钮
+    // 默认：长正文 4 行截断 + 「展开更多」按钮；短正文没有按钮；转发原博长正文也有按钮
     assert.strictEqual(d.before.m1.has, true, "应渲染卡片正文");
     assert(d.before.m1.sh > d.before.m1.h + 2, "长正文默认应被 4 行截断：" + JSON.stringify(d.before.m1));
     assert.strictEqual(d.before.m1.open, false, "默认不应是展开态");
-    assert.strictEqual(d.before.m1.hasBtn, true, "溢出时应有「展开全文」按钮");
-    assert.strictEqual(d.before.m1.btn, "展开全文", "按钮文案应为「展开全文」：" + d.before.m1.btn);
+    assert.strictEqual(d.before.m1.hasBtn, true, "溢出时应有「展开更多」按钮");
+    assert.strictEqual(d.before.m1.btn, "展开更多", "按钮文案应为「展开更多」：" + d.before.m1.btn);
     assert.strictEqual(d.before.m2.hasBtn, false, "短正文不该出现按钮：" + JSON.stringify(d.before.m2));
     assert.strictEqual(d.before.m3.has, true, "应渲染转发原博正文");
-    assert.strictEqual(d.before.m3.hasBtn, true, "转发原博长正文也应有「展开全文」按钮");
-    assert.strictEqual(d.before.m3.btn, "展开全文", "转发原博按钮文案不对：" + d.before.m3.btn);
+    assert.strictEqual(d.before.m3.hasBtn, true, "转发原博长正文也应有「展开更多」按钮");
+    assert.strictEqual(d.before.m3.btn, "展开更多", "转发原博按钮文案不对：" + d.before.m3.btn);
 
     // 点展开：正文全显、按钮变「收起」、点击不触发打开原文
     assert.strictEqual(d.afterOpen.m1.open, true, "点击后应展开");
@@ -102,7 +102,7 @@ function parseResult(dom) {
     // 再点收起：回到 4 行截断
     assert.strictEqual(d.afterClose.m1.open, false, "再点应收起");
     assert.strictEqual(d.afterClose.m1.h, d.before.m1.h, "收起后高度应回到 4 行截断高度");
-    assert.strictEqual(d.afterClose.m1.btn, "展开全文", "收起后按钮应恢复「展开全文」");
+    assert.strictEqual(d.afterClose.m1.btn, "展开更多", "收起后按钮应恢复「展开更多」");
 
     // 重新渲染（切群再切回，整表重建）：展开态仍在
     if (process.env.CDM_DEBUG) console.log("afterReload=" + JSON.stringify(d.afterReload));

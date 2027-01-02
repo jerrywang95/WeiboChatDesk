@@ -133,6 +133,96 @@ class LinkPlatformTest(unittest.TestCase):
         self.assertEqual(card["video"]["cover"], "https://wx3.sinaimg.cn/or360/cover.jpg")
         self.assertEqual(card["video"]["title"], "《巫师 4》预告片")
 
+    def test_weibo_card_video_from_extend_info_when_page_info_missing(self):
+        """离线 status 常常没有 page_info，但 extend_info.video_summary.video_oid 就是视频 oid。"""
+        m = self.enrich(
+            media_type=14, text="",
+            url_objects=uo({
+                "url_ori": "http://t.cn/AX8pUjCm",
+                "info": {"url_long": "http://weibo.com/p/1000002070213285_Ryw6Jwfd6"},
+                "status": {
+                    "mid": "5382265777684968",
+                    "user": {"id": 2070213285, "screen_name": "天空菌"},
+                    "text": "“这种画风太对中国人的胃口了，国漫不火谁火！太惊艳了！”",
+                    "biz_ids": [230444],
+                    "extend_info": {"video_summary": {"video_oid": "1034:5382265249923157"}},
+                },
+            }),
+        )
+        card = m["cards"][0]
+        self.assertTrue(card["has_video"])
+        self.assertEqual(card["video"]["oid"], "1034:5382265249923157")
+        self.assertEqual(card["video"]["play"], "/api/video?oid=1034:5382265249923157")
+        self.assertEqual(card["video"]["cover"], "")
+        self.assertEqual(card["video"]["href"], "https://video.weibo.com/show?fid=1034:5382265249923157")
+
+    def test_weibo_page_link_bid_and_preview_video(self):
+        """weibo.com/p/<uid>_<bid> 这种 page 链接：下划线后面那段才是博文 bid。"""
+        from unittest import mock
+        from backend import linkpreview
+
+        self.assertEqual(
+            linkpreview._weibo_bid("https://weibo.com/p/1000002070213285_Ryw6Jwfd6"), "Ryw6Jwfd6")
+        self.assertEqual(
+            linkpreview._weibo_bid("https://weibo.com/2070213285/Ryw6Jwfd6"), "Ryw6Jwfd6")
+        self.assertEqual(linkpreview._weibo_bid("https://weibo.com/p/2327026000217157230"), "")
+
+        class Resp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "text": "正文", "user": {"screen_name": "天空菌"},
+                    "created_at": "Thu Dec 31 19:13:42 +0800 2026",
+                    "biz_ids": [230444],
+                    "extend_info": {"video_summary": {"video_oid": "1034:5382265249923157"}},
+                }
+
+        with mock.patch.object(linkpreview.requests, "get", return_value=Resp()):
+            d = linkpreview._weibo_ajax("Ryw6Jwfd6", {})
+        self.assertEqual(d["video"]["oid"], "1034:5382265249923157")
+        self.assertEqual(d["video"]["play"], "/api/video?oid=1034:5382265249923157")
+
+    def test_status_pics_carry_live_photo(self):
+        """博文配图的实况（Live Photo）：live_photo_video_data[pid].usid → /api/video 实况短视频。"""
+        from urllib.parse import quote, unquote
+        pid = "c58e1435ly1ikkh43yiafj20u01hcduv"
+        usid = "002VqCppjx08DzZzJYmY0h041100bPLu0k01"
+
+        def play_url(u):
+            return "https://video.weibo.com/media/play?livephoto=" + quote(
+                "https://us.sinaimg.cn/%s.mov" % u, safe="")
+
+        # 只有 usid
+        pics = store._status_pics({"pic_ids": [pid],
+                                   "live_photo_video_data": {pid: {"usid": usid}}})
+        self.assertEqual(pics[0]["thumb"], "https://wx1.sinaimg.cn/thumbnail/%s.jpg" % pid)
+        v = pics[0]["live"]["video"]
+        self.assertTrue(v.startswith("/api/video?u="), v)
+        self.assertEqual(unquote(v[len("/api/video?u="):]), play_url(usid))
+        # 有 usid_hd 时优先 hd
+        pics = store._status_pics({"pic_ids": [pid],
+                                   "live_photo_video_data": {pid: {"usid": usid, "usid_hd": "000ghM21jx08CGLLT6kD0h0411004msL0k01"}}})
+        self.assertEqual(unquote(pics[0]["live"]["video"][len("/api/video?u="):]),
+                         play_url("000ghM21jx08CGLLT6kD0h0411004msL0k01"))
+        # 普通图（没有 live_photo_video_data）不带 live
+        self.assertNotIn("live", store._status_pics({"pic_ids": [pid]})[0])
+
+    def test_video_url_allowed_weibo_livephoto(self):
+        """video.weibo.com/media/play?livephoto=<sinaimg .mov> 放行；其它 livephoto 目标不放。"""
+        from urllib.parse import quote
+        from backend import main
+        ok = ("https://video.weibo.com/media/play?livephoto="
+              + quote("https://us.sinaimg.cn/002VqCppjx08DzZzJYmY0h041100bPLu0k01.mov", safe=""))
+        self.assertTrue(main._video_url_allowed(ok))
+        bad_host = ("https://video.weibo.com/media/play?livephoto="
+                    + quote("https://evil.example/x.mov", safe=""))
+        self.assertFalse(main._video_url_allowed(bad_host))
+        bad_ext = ("https://video.weibo.com/media/play?livephoto="
+                   + quote("https://us.sinaimg.cn/x.jpg", safe=""))
+        self.assertFalse(main._video_url_allowed(bad_ext))
+        self.assertFalse(main._video_url_allowed("https://video.weibo.com/media/play?livephoto="))
+
     def test_weibo_ajax_preview_has_video(self):
         """联网预览：page_info 视频要进 preview.video（前端据此补可播卡片）。"""
         from unittest import mock

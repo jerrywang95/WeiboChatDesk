@@ -2573,11 +2573,19 @@
   }
 
   // 博文配图缩略图：经本地代理按需加载（浏览到才加载，不预存/不落媒体库），点击开大图灯箱
+  // 卡片配图的实况视频地址（后端给的是 {video: "/api/video?u=…"}；也兼容直接给字符串）
+  function picLiveUrl(p) {
+    const lv = p && p.live;
+    return (lv && (typeof lv === "string" ? lv : lv.video)) || "";
+  }
   function picsHTML(list) {
     if (!list || !list.length) return "";
-    return `<div class="c-pics">` + list.map((p) =>
-      `<img class="c-thumb" src="${esc(proxyPic(p.thumb))}" data-large="${esc(proxyPic(p.large || p.thumb))}" loading="lazy" decoding="async" alt="[图片]">`
-    ).join("") + `</div>`;
+    return `<div class="c-pics">` + list.map((p) => {
+      const lv = picLiveUrl(p);
+      const img = `<img class="c-thumb" src="${esc(proxyPic(p.thumb))}" data-large="${esc(proxyPic(p.large || p.thumb))}"${lv ? ` data-live="${esc(lv)}"` : ""} loading="lazy" decoding="async" alt="[图片]">`;
+      // 实况照片（Live Photo）：缩略图左下角挂「◉ 实况」小标，点开灯箱直接播实况视频
+      return lv ? `<span class="c-live-pic">${img}<i class="c-live-tag">◉ 实况</i></span>` : img;
+    }).join("") + `</div>`;
   }
 
   // 微博用户名 → 个人主页链接（优先后端给的 author_url/author_uid，缺省用微博昵称路由 /n/<name>）
@@ -3016,7 +3024,7 @@
           }, { once: true });
           link.replaceWith(img);
           bindThumbs(desc);
-          syncCardMores(desc);   // 正文变矮/变高后重算要不要「展开全文」
+          syncCardMores(desc);   // 正文变矮/变高后重算要不要「展开更多」
           img.src = url;
         });
       }
@@ -3029,7 +3037,7 @@
       img.addEventListener("click", (e) => {
         e.preventDefault();
         e.stopPropagation();
-        openImageWithLoader(img.dataset.large || img.src, null, img);
+        openImageWithLoader(img.dataset.large || img.src, img.dataset.live || null, img);
       });
       img.addEventListener("mouseenter", () => {
         const pre = new Image();   // 悬停预取大图，点击秒开
@@ -3065,7 +3073,7 @@
   }
 
   // 链接卡片正文（.c-desc = 博文正文 / .c-rt-desc = 转发原博正文）默认 4 行截断。
-  // 量出溢出就在正文下方补一个「展开全文 / 收起」小按钮：默认高度不变（不占额外空间），
+  // 量出溢出就在正文下方补一个「展开更多 / 收起」小按钮：默认高度不变（不占额外空间），
   // 想看全的卡片点一下展开完整正文；展开态记在 S.presentOpen（key=fc:<mid>:<正文序号>），重渲染不丢。
   function syncCardMore(desc) {
     if (!desc || !desc.closest || !desc.closest("#msg-list")) return;
@@ -3089,7 +3097,7 @@
         const k = btn.dataset.fcKey || "";
         const isOpen = desc.classList.toggle("c-open");
         if (k && S.presentOpen) { if (isOpen) S.presentOpen.add(k); else S.presentOpen.delete(k); }
-        btn.textContent = isOpen ? "收起" : "展开全文";
+        btn.textContent = isOpen ? "收起" : "展开更多";
         btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
         if (S.merge && listEl.classList.contains("merged-cols")) scheduleMgSettle(40); else scheduleSticky(50);
         requestAnimationFrame(anchorCapture);
@@ -3098,7 +3106,7 @@
     }
     btn.dataset.fcKey = key;
     btn.hidden = false;
-    btn.textContent = open ? "收起" : "展开全文";
+    btn.textContent = open ? "收起" : "展开更多";
     btn.setAttribute("aria-expanded", open ? "true" : "false");
   }
   function syncCardMores(root) {
@@ -3332,7 +3340,7 @@
         cardEl = unlinkCard(cardEl);
         decorateWeiboLinks(cardEl);
       }
-      syncCardMores(cardEl);   // 联网补到的正文可能也超 4 行 → 补「展开全文」
+      syncCardMores(cardEl);   // 联网补到的正文可能也超 4 行 → 补「展开更多」
       cardEl.classList.add("enhanced");
     });
   }
@@ -3957,7 +3965,7 @@
     next.measured = v.measured;
     for (let i=next.start-1;i>=0 && next.before.size<(S.merge?S.mergeGids.length:1);i--) {
       const m = rest[i], gid = Number(m.gid || S.current);
-      if (!next.before.has(gid)) next.before.set(gid,Number(m.ts)||0);
+      if (!m.history_only && !next.before.has(gid)) next.before.set(gid,Number(m.ts)||0);
     }
     S.items = rest;
     S.mids = new Set(next.index.keys());
@@ -4102,7 +4110,7 @@
       const groups = S.merge ? S.mergeGids.length : 1;
       for (let i=v.start-1; i>=0 && v.before.size<groups; i--) {
         const m=items[i], gid=Number(m.gid)||Number(S.current);
-        if (!v.before.has(gid)) v.before.set(gid,Number(m.ts)||0);
+        if (!m.history_only && !v.before.has(gid)) v.before.set(gid,Number(m.ts)||0);
       }
       v.rows = items.slice(v.start, v.end);
       singleAnch = null;
@@ -4332,8 +4340,8 @@
 
   // 视口锚点：要么「在底部」，要么钉住「视口顶部第一条可见消息 + 它的屏幕坐标」。
   // 折叠/防诈隐藏的节点 rect 全 0，不参与锚点。
-  function captureViewAnchor() {
-    const atBottom = nearBottom();
+  function captureViewAnchor(exactBottom = false) {
+    const atBottom = exactBottom ? sc.scrollHeight - sc.scrollTop - sc.clientHeight < 3 : nearBottom();
     let anchor = null;
     if (!atBottom) {
       const box = sc.getBoundingClientRect();
@@ -4361,8 +4369,8 @@
   }
 
   // 整表重建但保住用户正在看的位置（补抓/历史插入走这里；同任务里改 scrollTop 才不会先画错一帧）。
-  function renderKeepPosition() {
-    const a = captureViewAnchor();
+  function renderKeepPosition(exactBottom = false) {
+    const a = captureViewAnchor(exactBottom);
     renderAll(S.items);
     restoreViewAnchor(a);
   }
@@ -5204,7 +5212,7 @@
       const grp = groupById(g);
       return `<div class="mg-h" style="--mgc:${mgColor(g)}"><span class="dot"></span>` +
              `<span class="nm">${esc(grp ? grp.name : String(g))}</span>` +
-             `<span class="cnt" data-g="${g}"></span></div>`;
+             `<span class="cnt" data-g="${g}"></span><span class="mg-wait-label" role="status">加载中</span></div>`;
     }).join("");
     listEl.appendChild(head);
     const body = el("div", "mg-body");
@@ -5291,6 +5299,7 @@
       if (cntEl) cntEl.textContent = P.cnt + " 条";
     });
 
+    mgPaintLoading();
     // 3) 全局顺序定位（跨栏时间对齐）——先应用隐藏类（防诈等），再测量定位
     // 普通独立消息已经按正确的组头创建，无需二次读布局并重写头像。
     if (drawingWindow && all.every(s => s.isSep || (s.node.matches(".msg:not(.grouped)")
@@ -5315,7 +5324,7 @@
     // 空栏占位：补录进来的是本栏第一条消息时，占位必须先移除。
     // 否则它留在栏首把整栏顶下去一个占位高（实测 68px），跨栏处就会和对面那条压在一起。
     const ph = col.querySelector(":scope > .mg-empty");
-    if (ph) ph.remove();
+    if (ph) { ph.remove(); mgPaintLoading(); }
     const ord = S.mergeGids.findIndex((x) => Number(x) === g);
     // 本栏内的前后邻居按 mgCmp：同秒也要按「栏序 + 入库顺序」，只比时间戳会把顺序排反
     let prevS = null, nextS = null;
@@ -5443,7 +5452,7 @@
       // 空栏占位：本栏第一条消息落地时必须移除，否则整栏被占位高度顶下去（实测 68px），
       // 与对栏的消息在时间轴上压在一起，而且沉降也不会自己消失。
       const ph = c.querySelector(":scope > .mg-empty");
-      if (ph) ph.remove();
+      if (ph) { ph.remove(); mgPaintLoading(); }
       let dayBox = (c.lastElementChild && c.lastElementChild.classList.contains("mg-day"))
         ? c.lastElementChild : null;
       let curRun = dayBox ? lastRunEl(dayBox) : null;
@@ -6164,7 +6173,7 @@
     });
     // 统一「消息呈现」：其它小类的五档、黑名单五档，以及群主橙色气泡增强
     applyPresentation();
-    syncCardMores(listEl);   // 卡片正文超 4 行的补「展开全文 / 收起」按钮（含双栏）
+    syncCardMores(listEl);   // 卡片正文超 4 行的补「展开更多 / 收起」按钮（含双栏）
     // 所有可见性变化都落定后，统一把头像/昵称挂到组内第一条可见消息
     syncRunHeads();
     // 双栏：折叠开合改变布局 → 触发重排（汇总条会并入定位序列）
@@ -7510,6 +7519,45 @@
   // ── 合并时间线按群独立上翻 ────────────────────────────────────
   // S.mgMore[gid]：该群还有更早的消息可翻（false=已耗尽，跳过不再请求）；
   // S.mgEnd[gid]：服务器上也没有更早的了（本会话记住，成功请求确认后才置位）。
+  // 以请求为单位跟踪，避免重叠请求、切群或虚拟列表重绘留下旧的加载提示。
+  const mgRequests = new Set();
+  let mgPendingSync = new Set();
+  function mgPaintLoading() {
+    if (!S.merge || !listEl) return;
+    for (const count of listEl.querySelectorAll(".mg-head .cnt[data-g]")) {
+      const gid = Number(count.dataset.g);
+      const col = listEl.querySelector('.mg-col[data-gid="' + gid + '"]');
+      if (!col) continue;
+      const empty = col.querySelector(":scope > .mg-empty");
+      const busy = (!!empty && mgPendingSync.has(gid)) || [...mgRequests].some(r =>
+        r.visible && r.gen === viewGen && r.gids.has(gid) && (!r.emptyOnly || empty));
+      const header = count.parentElement;
+      header.classList.toggle("mg-wait", busy);
+      if (busy) col.setAttribute("aria-busy", "true");
+      else col.removeAttribute("aria-busy");
+      if (empty) {
+        const label = busy ? "正在加载消息…" : "这一段没有消息";
+        if (empty.textContent !== label) empty.textContent = label;
+      }
+    }
+  }
+  function mgTrackLoading(gids, emptyOnly = false) {
+    if (!S.merge) return () => {};
+    const targets = gids instanceof Set ? gids : new Set(gids.map(Number));
+    if (!targets.size) return () => {};
+    const r = { gen: viewGen, gids: targets, emptyOnly, visible: false };
+    mgRequests.add(r);
+    const timer = setTimeout(() => {
+      if (r.gen !== viewGen) return;
+      r.visible = true;
+      mgPaintLoading();
+    }, 150);
+    return () => {
+      clearTimeout(timer);
+      mgRequests.delete(r);
+      if (r.visible) mgPaintLoading();
+    };
+  }
   function mgUpReset(hasMore) {
     const gids = (S.mergeGids || []).map(Number);
     S.mgMore = {}; S.mgEnd = {};
@@ -7521,7 +7569,7 @@
   // 每群用自己的游标（本群当前最早一条）查本地，不足 60 条就向服务器按需取一页；各自记录
   // 「还有更早 / 已到头 / 请求失败」，取回后统一归并。不能拿「全局最早一条」当所有群的游标：
   // 活跃度悬殊时（B 只有 1 条很旧的，A 有 100 条较新），A 剩下的旧消息会被永远跳过。
-  async function mgLoadOlder(scope0, gen0) {
+  async function mgLoadOlder(scope0, gen0, pending) {
     const gids = (S.mergeGids || []).map(Number);
     if (!S.mgMore) mgUpReset(true);
     const got = [];
@@ -7539,6 +7587,9 @@
         d = await api(`/api/messages?gid=${g}&before_ts=${cur.ts}&before_id=${cur.id}&limit=60`);
       } catch (e) {
         remoteFailed = true; if (!errMsg) errMsg = String((e && e.message) || "");
+        if (scopeQS() !== scope0 || gen0 !== viewGen) return null;
+        pending.delete(g);
+        mgPaintLoading();
         S.mgMore[g] = true;            // 失败：保留可重试
         continue;
       }
@@ -7562,6 +7613,11 @@
       // 失败时保留「还有更早」让用户能重试；只有成功取到或确认服务器也没有了才置 false
       S.mgMore[g] = d.items.length >= 60 || groupFailed || (!!S.remotePage && !(S.mgEnd && S.mgEnd[g]));
       for (const m of d.items) if (!S.mids.has(String(m.mid))) got.push(m);
+      // 两栏一起插入。空栏有内容待插入时保留提示，避免短暂显示「没有消息」。
+      if (!d.items.length || !listEl.querySelector('.mg-col[data-gid="' + g + '"] > .mg-empty')) {
+        pending.delete(g);
+        mgPaintLoading();
+      }
     }
     if (remoteFailed) toast("获取更早的消息失败" + (errMsg ? "：" + errMsg : "，请稍后重试"), 3600);
     S.hasMore = mgAnyMore();
@@ -7576,10 +7632,12 @@
     S.loading = true;
     $("btn-load-top").textContent = "加载中…";
     const mergeUp = !!(S.merge && (S.mergeGids || []).length > 1);
+    const pending = new Set(mergeUp ? S.mergeGids.map(Number).filter(g => S.mgMore?.[g] !== false) : []);
+    const endLoading = mgTrackLoading(pending);
     try {
       let raw = null;
       if (mergeUp) {
-        raw = await mgLoadOlder(scope0, gen0);
+        raw = await mgLoadOlder(scope0, gen0, pending);
         if (raw === null) return;          // 视图已切换：整批丢弃
       } else {
         const first = S.items[0];
@@ -7653,6 +7711,7 @@
       }
     } catch (e) { toast("加载失败：" + e.message); }
     finally {
+      endLoading();
       S.loading = false;
       $("btn-load-top").textContent = "加载更早的消息";
       updateLoadTop();
@@ -7714,6 +7773,7 @@
     const scope0 = scopeQS();
     const gen0 = viewGen;              // 期间跳转/切群 → 这一页不能再往新窗口里塞
     S.loadingNewer = true;
+    const endLoading = mgTrackLoading(S.mergeGids, S.ctxRestore);
     updateLoadBottom();
     const last = S.items[S.items.length - 1];
     try {
@@ -7746,6 +7806,7 @@
       }
     }
     finally {
+      endLoading();
       S.loadingNewer = false;
       updateLoadBottom();
     }
@@ -8396,6 +8457,7 @@
         if (atBottom || rect.bottom <= box.bottom + 0.5) lo = i+1;
         else hi = i;
       }
+      while (lo && col[lo-1].dataset.hist === "1") lo--;
       const ts = lo && Number(col[lo-1].dataset.ts);
       if (ts > 0) result.set(gid, ts);
     }
@@ -8407,6 +8469,7 @@
     const out = new Map(v ? v.before : []);
     if (!items.length) return out;
     const bump = (m) => {
+      if (m.history_only) return;
       const g = Number(m.gid) || Number(S.current) || 0;
       if (!g) return;
       const ts = Number(m.ts) || 0;
@@ -8951,10 +9014,18 @@
     if (info.source === "dev") return "源码 / 开发版（不参与升级比较）";
     return info.tag ? "正式包 · 发布标签 " + info.tag : "正式包";
   }
+  // 兼容旧版桌面服务的字符串版本、顶层说明和毫秒时间。
+  function updatePayload(data) {
+    if (typeof data?.latest !== "string") return data;
+    return { ...data, latest: { version: data.latest.replace(/^v/, ""),
+      notes: data.note || "", page_url: data.release_url } };
+  }
   function upTimestamp(ms) {
     if (!ms) return "";
     try {
-      const d = new Date(Number(ms) * 1000);
+      const stamp = Number(ms);
+      const d = new Date(stamp < 1e12 ? stamp * 1000 : stamp);
+      if (!Number.isFinite(d.getTime())) return "";
       return d.toLocaleString("zh-CN", { hour12: false });
     } catch (e) { return ""; }
   }
@@ -9021,8 +9092,8 @@
   }
   function upApply(data) {
     if (!data || typeof data !== "object") return;
-    UP.data = data;
-    S.updateInfo = data;
+    UP.data = updatePayload(data);
+    S.updateInfo = UP.data;
     upRender();
   }
   async function upCheck(force) {
@@ -9032,7 +9103,7 @@
     if (btn) { btn.disabled = true; btn.textContent = "正在检查…"; }
     upSetStatus("正在访问 GitHub Releases…", "");
     try {
-      const res = await api("/api/update/check" + (force ? "?force=1" : ""));
+      const res = updatePayload(await api("/api/update/check" + (force ? "?force=1" : "")));
       if (!res || res.ok === false) {
         upSetStatus((res && res.error) || "检查更新失败；本地功能不受影响。", "err");
         if (res) upApply(Object.assign({}, res, { update_available: false }));
@@ -10117,6 +10188,10 @@
   // ── 实时 WebSocket ─────────────────────────────────────
   function setLive(stateInfo) {
     S.live = stateInfo || S.live;
+    if (Array.isArray(stateInfo?.sync_pending)) {
+      mgPendingSync = new Set(stateInfo.sync_pending.map(Number));
+      mgPaintLoading();
+    }
     const badge = $("live-badge"), dot = $("live-dot"), txt = $("live-text");
     const st = S.live || {};
     // 登录身份可能是稍后才就绪的（首屏 send.own_uid=0）：实时连接报上来后
@@ -10181,7 +10256,7 @@
       let ev; try { ev = JSON.parse(e.data); } catch (err) { return; }
       handleEvent(ev);
     };
-    ws.onclose = () => { clearInterval(S.pingTimer); setLive({ ...(S.live || {}), connected: false, state: "reconnecting" }); retryWS(); };
+    ws.onclose = () => { clearInterval(S.pingTimer); setLive({ ...(S.live || {}), connected: false, state: "reconnecting", sync_pending: [] }); retryWS(); };
     ws.onerror = () => { try { ws.close(); } catch (e) {} };
   }
   function retryWS() {
@@ -10202,6 +10277,7 @@
     const PAGE = 300, MAX_PAGES = 20;  // 积压超过单次上限时继续补载（最多 6000 条）
     const items = [];
     const seen = new Set();
+    const endLoading = mgTrackLoading(S.mergeGids, true);
     try {
       for (let i = 0; i < MAX_PAGES; i++) {
         const d = await api(`/api/newer?${scope0}&after_ts=${afterTs}` +
@@ -10221,6 +10297,7 @@
         afterTs = nt; afterId = ni;
       }
     } catch (e) { return; }             // 静默失败，下次重连再试
+    finally { endLoading(); }
     if (!items.length) return;
     // 采集期间实时通道可能已经把同一批里的消息推上屏（S.mids 变了）。
     // 合并前必须按**当前** S.mids 再过滤一次，否则同一条会进列表两次。
@@ -10270,6 +10347,7 @@
     if (S.mode !== "live" || !S.current || S.items.length < 2 || windowResyncing) return 0;
     const scope0 = scopeQS();
     windowResyncing = true;
+    const endLoading = mgTrackLoading(S.mergeGids, true);
     try {
       // 范围按「窗口最早一条的位置」定，而不是「列表条数」：
       // 用条数去拉最新 N 条，一旦有人在窗口开头补进了消息，窗口整体上移，
@@ -10312,7 +10390,7 @@
       renderKeepPosition();
       return fresh.length;
     } catch (e) { return 0; }
-    finally { windowResyncing = false; }
+    finally { endLoading(); windowResyncing = false; }
   }
 
   // 补抓（启动/重连/手动同步）只写库，不经过实时推送 → 主动把当前视图补上。
@@ -10414,6 +10492,11 @@
     return fresh.length;
   }
   function handleEvent(ev) {
+    if (ev.type === "sync_pending" || ev.type === "hello") {
+      mgPendingSync = new Set((ev.gids || ev.status?.sync_pending || []).map(Number));
+      mgPaintLoading();
+      if (ev.type === "sync_pending") return;
+    }
     if (ev.type === "hello") {
       setLive(ev.status);
       if (ev.instance) {
@@ -10448,6 +10531,7 @@
       return;
     }
     if (ev.type === "history_task") {
+      queueHistoryPage(ev.task);
       HIST.tasksSig = "";
       const d = $("settings-dialog");
       if (histCap() && d && d.open && S.stTab === "history") histLoadTasks();
@@ -16169,6 +16253,129 @@
       reached_max: "已达到设定的条数上限，任务完成",
     })[code] || code;
   }
+  // 只合并已经打开的时间窗口。窗口之前的记录仍留在数据库，由上翻按页加载。
+  const historyPages = new Map();
+  let historyPageTimer = 0, historyRunning = false, historyQuoteTimer = 0;
+  function queueHistoryPage(task) {
+    const gid = Number(task?.gid);
+    if (!gid || !Array.isArray(task.inserted) || !task.inserted.length) return;
+    // 大批补录时只重查未命中的引用，避免每页都重查全部可见卡片。
+    if (!historyQuoteTimer && (Q_RES_CACHE.size || Q_RES_PROMISES.size)) {
+      historyQuoteTimer = setTimeout(() => {
+        historyQuoteTimer = 0;
+        for (const [key, entry] of Q_RES_CACHE) if (!entry.v) Q_RES_CACHE.delete(key);
+        Q_RES_PROMISES.clear();
+        qResEpoch++;
+        scheduleQuoteResolve();
+      }, 2500);
+    }
+    let page = historyPages.get(gid);
+    if (!page) historyPages.set(gid, page = new Map());
+    for (const row of task.inserted) page.set(String(row.mid), Number(row.ts));
+    if (!historyPageTimer && !historyRunning) historyPageTimer = setTimeout(flushHistoryPages, 550);
+  }
+  function historyViews(gid) {
+    const merged = S.mergeGids.some(g => Number(g) === gid);
+    const views = [];
+    if (S.merge ? merged : Number(S.current) === gid) views.push(S);
+    if (S.merge || Number(S.current) !== gid) views.push(S.groupCache[gid]);
+    if (!S.merge && merged) views.push(S.groupCache.merge);
+    return views.filter(v => Array.isArray(v?.items));
+  }
+  function historyFits(view, ts) {
+    const rows = view.items;
+    if (!rows.length) return true;
+    if (ts < Number(rows[0].ts)) return false;
+    const context = view === S ? S.mode === "context" : view.ctxRestore;
+    return !context || ts <= Number(rows[rows.length - 1].ts);
+  }
+  function historyBusy() {
+    return S.loading || S.loadingNewer || S.restoring || SHARE.on || bootPin ||
+      [...listEl.querySelectorAll("video")].some(v => !v.paused);
+  }
+  async function flushHistoryPages() {
+    historyPageTimer = 0;
+    if (historyRunning || !historyPages.size) return;
+    const pages = new Map(historyPages);
+    historyPages.clear();
+    historyRunning = true;
+    const cred = S.send?.cred, instance = S.instance;
+    const sameAccount = () => cred === S.send?.cred && instance === S.instance;
+    const retry = (gid, page) => {
+      if (!sameAccount()) return;
+      const pending = historyPages.get(gid) || new Map();
+      for (const [mid, ts] of page) pending.set(mid, ts);
+      historyPages.set(gid, pending);
+    };
+    const updates = [];
+    const gen = viewGen;
+    let redraw = false;
+    try {
+      for (const [gid, page] of pages) {
+        if (!sameAccount()) break;
+        const views = historyViews(gid);
+        if (!views.length) continue;
+        if (S.loading && views.includes(S)) { retry(gid, page); continue; }
+        const needed = [];
+        for (const [mid, ts] of page) {
+          if (views.some(v => !v.mids.has(mid) && historyFits(v, ts))) needed.push(mid);
+        }
+        for (const v of views) {
+          if (!v.items.length || [...page.values()].some(ts => ts < Number(v.items[0].ts))) {
+            v.hasMore = true;
+            if (v === S && S.merge) {
+              if (!S.mgMore) mgUpReset(true);
+              S.mgMore[gid] = true;
+            }
+            if (v === S) updateLoadTop();
+          }
+        }
+        if (!needed.length) continue;
+        if (views.includes(S) && historyBusy()) { retry(gid, page); continue; }
+        const fresh = [];
+        // bymids 每次最多返回 30 条。首个空窗口只取最近一屏。
+        if (views.every(v => !v.items.length)) {
+          needed.sort((a,b) => page.get(b) - page.get(a));
+          needed.splice(80);
+        }
+        try {
+          for (let i = 0; i < needed.length; i += 30) {
+            const mids = encodeURIComponent(needed.slice(i, i + 30).join(","));
+            const data = await api("/api/bymids?gid=" + gid + "&mids=" + mids);
+            fresh.push(...(data.items || []).filter(m => Number(m.gid) === gid && m.history_only));
+            if (viewGen !== gen || !sameAccount()) break;
+          }
+        } catch (_) {
+          // 临时网络错误最多重试两次，避免服务不可达时无限请求。
+          if ((page.retries || 0) < 2 && sameAccount()) {
+            retry(gid, page);
+            historyPages.get(gid).retries = (page.retries || 0) + 1;
+          }
+          continue;
+        }
+        updates.push({gid, page, fresh});
+      }
+      // 请求全部返回后一次性更新，期间切换视图则按新窗口重算。
+      for (const {gid, page, fresh} of updates) {
+        const views = historyViews(gid);
+        if (gen !== viewGen || !sameAccount() || (views.includes(S) && historyBusy())) {
+          retry(gid, page); continue;
+        }
+        for (const v of views) {
+          const add = fresh.filter(m => !v.mids.has(String(m.mid)) && historyFits(v, Number(m.ts)));
+          if (!add.length) continue;
+          v.items = v.items.concat(add).sort(cmpTsId);
+          v.mids = new Set(v.items.map(m => String(m.mid)));
+          if (v === S) redraw = true;
+        }
+      }
+    } finally {
+      historyRunning = false;
+      if (historyPages.size) historyPageTimer = setTimeout(flushHistoryPages, 900);
+      if (sameAccount() && redraw) renderKeepPosition(true);
+    }
+  }
+
   function histSyncAll() {
     const all = $("hist-all");
     if (!all) return;
@@ -16708,7 +16915,7 @@
         if (thumbs && presentOpt("linkCards")==="enhanced") {
           for (const card of m.cards.slice(0,8)) {
             for (let c=card; c; c=c.rt) for (const p of c.pics || []) {
-              if (p?.thumb) entries.push({mid,url:proxyPic(p.large||p.thumb),live:null});
+              if (p?.thumb) entries.push({mid,url:proxyPic(p.large||p.thumb),live: picLiveUrl(p) || null});
             }
           }
         } else if (!thumbs && media!=="raw") {
@@ -17426,14 +17633,18 @@
   // ── 灯箱缩放 / 平移 ─────────────────────────────────────
   // 交互按业界常规：滚轮以光标为中心缩放、放大后拖动平移、双击切换 1:1、
   // 右下角 − / % / + 按钮，键盘 +/-、0、方向键（放大时平移，未放大时翻页）。
-  // 缩放口径：lbz.s = 原图像素比（1 = 100%，即 1 个原图像素对 1 个 CSS 像素）。
-  // 打开时 s = lbz.fit（"适应窗口"的比例）——长图这里会是个位百分比，这才是实话：
-  // 旧实现把"适应窗口"当 100%，一张 1179×14288 的长截图显示 66px 宽也写 100%，
-  // 且放大上限按 fit 算 8 倍 → 最大 526px，永远到不了原图像素（用户报"点开是小图"）。
-  const LBZ_MAX_ABS = 4;       // 普通图最大放到原图 400%
+  // 缩放口径：lbz.s = 布局放大倍率（图像像素 / CSS 像素，transform 直接用它）。
+  // 「百分比」= 图像像素 / 屏幕物理像素 = s × devicePixelRatio（lbzPct）：100% 表示
+  // 1 个原图像素正好对应 1 个屏幕物理像素 —— 和本地看图器的 1:1 是同一回事。
+  // 系统缩放 150% 时 1 CSS px = 1.5 物理 px，所以 100% 的 s 是 1/1.5（lbz.one），
+  // 不能再用 s=1 当 100%（那样在 150% 屏上实际是 1.5 倍物理像素，比本地看图器大 50%）。
+  // 打开时 s = lbz.fit（"适应窗口"的比例，上限同样是 1:1 物理像素 lbz.one）——
+  // 长图这里会是个位百分比，这才是实话：旧实现把"适应窗口"当 100%，一张 1179×14288
+  // 的长截图显示 66px 宽也写 100%，且放大上限按 fit 算 8 倍 → 永远到不了原图像素。
+  const LBZ_MAX_ABS = 4;       // 普通图最大放到原图 400%（屏幕物理像素口径）
   const LBZ_MAX_FIT = 8;       // 但要保证相对"适应窗口"至少能放 8 倍（小图放得更大）
   const LB_LONG_RATIO = 2.5;   // 高/宽 ≥ 2.5 且高过一屏 → 当长图：适应宽度 + 原生滚动
-  const lbz = { s: 1, fit: 1, zoomMax: 8, long: false, tx: 0, ty: 0,
+  const lbz = { s: 1, fit: 1, zoomMax: 8, one: 1, long: false, tx: 0, ty: 0,
                 baseW: 0, baseH: 0, natW: 0, natH: 0, drag: null, moved: 0, movedAtEnd: 0 };
   const lbzImg = $("lightbox-img");
   let lbCloseTimer = 0;   // 单击关闭延迟（用于区分双击）
@@ -17699,6 +17910,11 @@
       && !$("lightbox").classList.contains("hidden")
       && !lbClosing;   // 退出动画期间不再响应缩放/拖动，别把回缩的 transform 抢走
   }
+  // 屏幕物理像素比（Windows 150% 缩放 / 浏览器缩放都体现在这里）
+  function lbzDpr() { return window.devicePixelRatio || 1; }
+  // 「100%」对应的 s：1 个原图像素 = 1 个屏幕物理像素（本地看图器的 1:1 口径）
+  function lbzOne() { return 1 / lbzDpr(); }
+  function lbzPct() { return Math.round(lbz.s / (lbz.one || 1) * 100); }
   function lbzSyncBase() {
     if (!lbzImg) return;
     lbz.natW = lbzImg.naturalWidth || 0;
@@ -17708,20 +17924,21 @@
     // Chromium 只会把那块小位图拉伸（raster scale 还有 4 倍上限），所以 100% 也发虚。
     lbz.baseW = lbz.natW;
     lbz.baseH = lbz.natH;
+    lbz.one = lbzOne();
     lbz.fit = lbzFitRatio();
-    lbz.zoomMax = lbz.long ? 2 : Math.max(LBZ_MAX_ABS, LBZ_MAX_FIT * lbz.fit);
+    lbz.zoomMax = lbz.long ? 2 * lbz.one : Math.max(LBZ_MAX_ABS * lbz.one, LBZ_MAX_FIT * lbz.fit);
   }
-  // “适应窗口”比例：92vw × 88vh 里能放下多大（小图不放大）
+  // “适应窗口”比例：92vw × 88vh 里能放下多大（小图不放大；上限是 1:1 物理像素）
   function lbzFitRatio() {
-    if (!lbz.natW || !lbz.natH) return 1;
-    return Math.min(1, (window.innerWidth * 0.92) / lbz.natW,
+    if (!lbz.natW || !lbz.natH) return lbz.one || 1;
+    return Math.min(lbz.one || 1, (window.innerWidth * 0.92) / lbz.natW,
                     (window.innerHeight * 0.88) / lbz.natH);
   }
   // 长图的 fit：舞台宽度（扣掉左右留白）能放下多宽，最多到原图像素
   function lbzLongFit() {
     const st = $("lb-stage");
     const w = Math.max(120, (st ? st.clientWidth : window.innerWidth) - 24);
-    return lbz.natW ? Math.min(1, w / lbz.natW) : 1;
+    return lbz.natW ? Math.min(lbz.one || 1, w / lbz.natW) : (lbz.one || 1);
   }
   // 长图不走 transform：直接把宽度写成"原图像素 × s"，剩下的交给浏览器原生滚动
   function lbzLongApply() {
@@ -17729,7 +17946,7 @@
     const st = $("lb-stage");
     const keep = st && st.scrollHeight > st.clientHeight
       ? st.scrollTop / (st.scrollHeight - st.clientHeight) : 0;
-    lbzImg.style.width = Math.max(1, Math.round(lbz.natW * lbz.s)) + "px";
+    lbzImg.style.width = Math.max(1, Math.round(lbz.natW * lbz.s * 100) / 100) + "px";
     lbzImg.style.maxWidth = "none";
     if (st) {
       const max = st.scrollHeight - st.clientHeight;
@@ -17767,14 +17984,14 @@
     const out = $("lb-zoom-out"), inn = $("lb-zoom-in"), lab = $("lb-zoom-reset");
     if (out) out.disabled = lbz.s <= (lbz.fit || 1) + 0.0001;
     if (inn) inn.disabled = lbz.s >= (lbz.zoomMax || 1) - 0.0001;
-    if (lab) lab.textContent = Math.round(lbz.s * 100) + "%";
+    if (lab) lab.textContent = lbzPct() + "%";
   }
   function lbzHint() {
     const h = $("lb-hint");
     if (!h) return;
     h.textContent = lbz.long
-      ? "长图 " + lbz.natW + "×" + lbz.natH + " · 滚轮滚动 · Ctrl+滚轮缩放 · 双击放大/还原 · 单击关闭"
-      : "滚轮缩放 · 拖动平移 · 双击 1:1";
+      ? "长图 " + lbz.natW + "×" + lbz.natH + " · 滚轮滚动 · Ctrl+滚轮缩放 · 双击 1:1（屏幕像素）/ 2× · 单击关闭"
+      : "滚轮缩放 · 拖动平移 · 双击 1:1（1 图片像素 = 1 屏幕像素）";
   }
   function lbzReset(anim) {
     lbz.s = lbz.fit || 1; lbz.tx = 0; lbz.ty = 0;
@@ -17837,15 +18054,16 @@
       && lbz.natH > window.innerHeight * 1.1;
     if (lbz.long) {
       lb.classList.add("lb-long");
+      lbz.one = lbzOne();
       lbz.fit = lbzLongFit();
-      lbz.zoomMax = 2;              // 原生宽度已满时双击放大到 2 倍（与普通小图一致）
+      lbz.zoomMax = 2 * lbz.one;    // 原生宽度已满时双击放大到 2 倍（与普通小图一致）
       lbz.s = lbz.fit; lbz.tx = 0; lbz.ty = 0;
       lbzLongApply();
       if (st) st.scrollTop = 0;
       lbzPaint(false);
     } else {
-      // 布局盒按原图像素铺开，缩放交给 transform：s=1 时正好 1:1，Chromium 按原图重新
-      // 栅格化，不会再把“适应窗口”那块小位图拉大（这正是之前放大发虚的根因）。
+      // 布局盒按原图像素铺开，缩放交给 transform：s=lbz.one 时正好 1:1（物理像素），
+      // Chromium 按原图重新栅格化，不会再把“适应窗口”那块小位图拉大（放大发虚的根因）。
       if (lbz.natW) {
         lbzImg.style.width = lbz.natW + "px";
         lbzImg.style.maxWidth = "none";
@@ -17859,16 +18077,18 @@
   }
   function lbzToggle100() {
     if (!lbzActive()) return;
-    // 长图：在「适应宽度 / 原图像素 / 2 倍」之间切；与普通小图一致，fit 已满时双击给 2 倍
+    // 「1:1」= 1 图片像素对 1 屏幕物理像素（s = lbz.one），与本地看图器一致。
+    const one = lbz.one || 1;
+    // 长图：在「适应宽度 / 1:1 / 2 倍」之间切；fit 已经贴到 1:1 时双击给 2 倍
     if (lbz.long) {
       const target = lbz.s > lbz.fit + 0.0001 ? lbz.fit
-        : (lbz.fit >= 0.99 ? 2 : 1);
+        : (lbz.fit >= one * 0.99 ? 2 * one : one);
       lbzZoomTo(target, window.innerWidth / 2, window.innerHeight / 2, true);
       return;
     }
     if (lbz.s > lbz.fit * 1.005) { lbzReset(true); return; }
-    // 已经贴在原图像素上（小图）时给 2 倍，保持"点一下就看细节"的手感
-    const target = lbz.fit >= 0.99 ? Math.min(lbz.zoomMax, 2) : 1;
+    // 已经贴在 1:1 上（小图）时给 2 倍，保持"点一下就看细节"的手感
+    const target = lbz.fit >= one * 0.99 ? Math.min(lbz.zoomMax, 2 * one) : one;
     lbzZoomTo(target, window.innerWidth / 2, window.innerHeight / 2, true);
   }
   function lbzShow(on) {
@@ -17906,6 +18126,8 @@
     if (!lbzActive()) return;
     if (lbz.long) {
       const wasFit = Math.abs(lbz.s - lbz.fit) < 0.0015;   // 原本就是"适应宽度"→ 跟着窗口重算
+      lbz.one = lbzOne();                                  // 拖到别的缩放比例的显示器时 dpr 会变
+      lbz.zoomMax = 2 * lbz.one;
       lbz.fit = lbzLongFit();
       lbz.s = wasFit ? lbz.fit : Math.min(lbz.zoomMax, Math.max(lbz.fit, lbz.s));
       lbzLongApply(); lbzPaint(false); lbzHint();
@@ -17951,7 +18173,8 @@
       clearTimeout(lbCloseTimer);   // 双击＝缩放，取消"单击关闭"
       if (lbz.long) { lbzToggle100(); return; }
       if (lbz.s > lbz.fit * 1.005) { lbzReset(true); return; }
-      const target = lbz.fit >= 0.99 ? 2 : 1;   // 小图放大 2 倍，普通大图给 1:1
+      const one = lbz.one || 1;
+      const target = lbz.fit >= one * 0.99 ? 2 * one : one;   // 小图放大 2 倍，普通大图给 1:1
       lbzZoomTo(target, e.clientX, e.clientY, true);
     });
   }
@@ -20843,6 +21066,8 @@
     const nextCred = String((boot.send || {}).cred || "");
     const accountChanged = !!(prevCred && nextCred && prevCred !== nextCred);
     if (accountChanged) {
+      historyPages.clear();
+      clearTimeout(historyQuoteTimer); historyQuoteTimer = 0;
       CP.identityPending = true;
       cpDraftSaveTo(cpTargetGid(), prevCred);
       CP.skipSaveOnce = true;
@@ -20934,7 +21159,7 @@
     S.send = boot.send || null;
     S.instance = boot.instance || "";
     S.versionInfo = boot.version || null;
-    UP.data = boot.update || null;
+    UP.data = updatePayload(boot.update) || null;
     S.live = boot.live;
     // 服务端阅读位置（数据目录 view_state.json）与 localStorage 合并：同一 key 取 ts 较新的。
     // 当前视图（wcd.gid）也以服务端 last_ts 较新者为准：桌面版被强杀时 localStorage 可能没落盘。

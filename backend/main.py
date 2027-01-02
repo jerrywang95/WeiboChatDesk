@@ -290,7 +290,7 @@ async def _broadcaster():
                 log.info("push %d new msg(s) gid=%s", len(items), ev["gid"])
                 await _send_all({"type": "messages", "gid": ev["gid"], "items": items,
                                  "live": True})
-        elif typ in ("messages", "status", "read", "sync", "notice", "attitude", "file_ready"):
+        elif typ in ("messages", "status", "read", "sync_pending", "sync", "notice", "attitude", "file_ready"):
             await _send_all(ev)
 
 
@@ -405,6 +405,7 @@ async def _coverage_ticker():
 # 必须在本进程开始写实时消息之前拍下来，否则「启动补抓」会拿刚推来的消息
 # 当成库内最新（误判成「重启太快、没有缺口」），把真正的停机缺口永久跳过。
 STARTUP_SNAP: dict = {}
+_STARTUP_PENDING: set[int] = set()
 
 
 def _snapshot_startup() -> dict:
@@ -501,6 +502,18 @@ async def _startup_catchup():
             todo.append(int(gid))
         except Exception as e:
             log.warning("startup catch-up gid=%s: %s", gid, e)
+    if not todo:
+        return
+    _STARTUP_PENDING.update(todo)
+    _put_event({"type": "sync_pending", "gids": sorted(_STARTUP_PENDING)})
+    try:
+        await _fill_startup_groups(todo)
+    finally:
+        _STARTUP_PENDING.clear()
+        _emit_threadsafe({"type": "sync_pending", "gids": []})
+
+
+async def _fill_startup_groups(todo: list[int]):
     # 多群：先把每个群最新一页都入库/推送（`on_new` 会广播 messages），
     # 再逐群翻旧历史；否则合并视图的第 2 个群最新消息要等第 1 个群翻完才出现。
     prefetched: dict[int, int] = {}
@@ -537,6 +550,10 @@ async def _startup_catchup():
                                   "auto": True, "boot": True})
         except Exception as e:
             log.warning("startup catch-up gid=%s: %s", gid, e)
+        finally:
+            _STARTUP_PENDING.discard(gid)
+            if _STARTUP_PENDING:
+                _emit_threadsafe({"type": "sync_pending", "gids": sorted(_STARTUP_PENDING)})
 
 
 @asynccontextmanager
@@ -3232,6 +3249,15 @@ def _video_url_allowed(u: str) -> bool:
         p = urlparse(u)
     except Exception:
         return False
+    # 微博实况照片（博文配图）：video.weibo.com/media/play?livephoto=<us.sinaimg.cn/…mov>
+    # 免登录，302 到 livephoto.us.sinaimg.cn/<usid>.mov（sinaimg 白名单已覆盖这一跳）。
+    if (p.scheme == "https" and (p.hostname or "").lower() == "video.weibo.com"
+            and p.path.rstrip("/") == "/media/play"):
+        lp = (parse_qs(p.query or "").get("livephoto") or [""])[0]
+        lp2 = urlparse(lp)
+        return (lp2.scheme == "https"
+                and _host_match(lp2.hostname or "", ("sinaimg.cn",))
+                and lp2.path.lower().endswith(".mov"))
     # 微博视频 CDN：常态是 f.video.weibocdn.com；地区受限的视频会换到
     # locallimit.us.sinaimg.cn 这类 sinaimg 主机（实测同样是 206 video/mp4）。
     return (p.scheme in ("http", "https")
@@ -4655,6 +4681,7 @@ async def ws_endpoint(ws: WebSocket):
     try:
         await ws.send_text(json.dumps({
             "type": "hello",
+            "gids": sorted(_STARTUP_PENDING),
             "status": LIVE.snapshot() if LIVE else None,
             "server_time": int(time.time() * 1000),
             "instance": INSTANCE_ID,

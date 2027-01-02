@@ -435,6 +435,19 @@ pub(super) fn save(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     let _guard = super::dedup::commit_guard();
+    // Windows may briefly deny an atomic replacement while another handle
+    // closes. Keep the same staged file and write order. Never unlink first.
+    #[cfg(windows)]
+    for ms in [4, 12, 24] {
+        match tmp.persist(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if matches!(e.error.raw_os_error(), Some(5 | 32 | 33)) => {
+                tmp = e.file;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     tmp.persist(path)?;
     Ok(())
 }
@@ -881,6 +894,21 @@ impl ChatService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    fn locked_destination_preserves_original() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original");
+        save(&path, b"initial").unwrap();
+        let handle = fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        assert!(save(&path, b"replacement").is_err());
+        drop(handle);
+        assert_eq!(fs::read(&path).unwrap(), b"initial");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        save(&path, b"replacement").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+    }
     #[test]
     fn cookie_scope() {
         for (s, expected) in [

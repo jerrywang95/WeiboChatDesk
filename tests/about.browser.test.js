@@ -90,6 +90,12 @@ async function scenario(port, name, profileRoot) {
   const profileRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wcd-about-"));
   try {
     // 发现新版：侧栏版本号、当前版本、下载链接、更新说明展开
+    const desktop = await scenario(port, "legacyRust", profileRoot);
+    assert.strictEqual(desktop.opened.latestVersion, "v0.6.4");
+    assert.ok(desktop.opened.status.includes("v0.6.4"));
+    assert.ok(desktop.opened.checked.includes("2027"), desktop.opened.checked);
+    assert.strictEqual(desktop.notes.notes, "桌面更新");
+    assert.ok(desktop.opened.download.endsWith("/releases/tag/v0.6.4"));
     const up = await scenario(port, "update", profileRoot);
     assert.strictEqual(up.before.sideVersion, "v0.2.0");
     assert.strictEqual(up.before.current, "v0.2.0");

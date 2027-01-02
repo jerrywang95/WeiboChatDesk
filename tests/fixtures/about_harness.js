@@ -52,6 +52,11 @@
           cached: true, checked_at: null,
         }));
       }
+      if (SC === "legacyRust") {
+        return Promise.resolve(jsonResp({ ok:true, current:"0.2.0", latest:"0.6.4",
+          update_available:true, note:"桌面更新", checked_at:1800000000000,
+          release_url: "https://github.com/jerrywang95/WeiboChatDesk/releases/tag/v0.6.4" }));
+      }
       if (SC === "noupdate") {
         return Promise.resolve(jsonResp(Object.assign({}, RELEASE, {
           update_available: false,
@@ -163,6 +168,7 @@
              calls: updateCalls() };
   };
 
+  SCEN.legacyRust = SCEN.update;
   SCEN.noupdate = async function () {
     await bootReady();
     $("btn-about").click();

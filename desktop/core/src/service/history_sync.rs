@@ -524,6 +524,7 @@ pub(crate) fn step(ctx: &Ctx, fetcher: &dyn Fetcher, task_id: &str) -> Result<Va
     };
     let files_auto = super::file_media::file_auto_enabled(&tx);
     let mut added = 0i64;
+    let mut inserted_refs = Vec::new();
     let mut existing = 0i64;
     let mut seen_new = 0i64;
     for msg in &msgs {
@@ -564,6 +565,7 @@ pub(crate) fn step(ctx: &Ctx, fetcher: &dyn Fetcher, task_id: &str) -> Result<Va
                 let inserted = tx.execute(&sql, rusqlite::params_from_iter(values))?;
                 if inserted > 0 {
                     added += 1;
+                    inserted_refs.push(json!({"mid":mid,"ts":msg["created_at"]}));
                 } else {
                     existing += 1
                 }
@@ -637,6 +639,10 @@ pub(crate) fn step(ctx: &Ctx, fetcher: &dyn Fetcher, task_id: &str) -> Result<Va
         if !save_running(&conn, &t, gen0)? {
             return load_task(&conn, task_id)?.ok_or("history task not found".into());
         }
+    }
+    // 仅通知本页已提交的新行。正文仍按需通过 bymids 从当前账号读取。
+    if !inserted_refs.is_empty() {
+        t["inserted"] = Value::Array(inserted_refs);
     }
     Ok(t)
 }

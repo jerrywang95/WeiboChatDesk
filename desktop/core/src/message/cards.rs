@@ -101,6 +101,24 @@ fn page_video(p: &Value) -> Option<Value> {
         json!({"oid":oid,"play":format!("/api/video?oid={oid}"),"cover":pic,"duration":duration(if truth(&m["duration"]){&m["duration"]}else{&p["duration"]}),"orientation":first(&[&m["video_orientation"],&p["video_orientation"]]),"title":cut(title.trim(),160),"href":href}),
     )
 }
+/// status.extend_info.video_summary.video_oid：视频博文离线也能拿到的 oid。
+/// 微博博文链接（media_type=14）的 status 常常不带 page_info（只有 PC statuses/show 才有），
+/// 但 biz_ids=[230444] 且 extend_info.video_summary.video_oid 就写着视频 oid（1034:...）。
+/// 有 oid 就能播（/api/video?oid= 现签），封面 / 时长 / 标题缺省。
+fn summary_video(st: &Value) -> Option<Value> {
+    let oid = s(&st["extend_info"]["video_summary"]["video_oid"])
+        .trim()
+        .to_string();
+    if !OID.is_match(&oid) {
+        return None;
+    }
+    Some(json!({
+        "oid": oid,
+        "play": format!("/api/video?oid={oid}"),
+        "cover": "", "duration": 0.0, "orientation": "", "title": "",
+        "href": format!("https://video.weibo.com/show?fid={oid}")
+    }))
+}
 fn has_video(v: &Value, depth: u8) -> bool {
     depth <= 8 && (v["object_type"] == "video" || children(v).any(|c| has_video(c, depth + 1)))
 }
@@ -348,6 +366,23 @@ fn status_url(st: &Value) -> String {
     }
     format!("https://m.weibo.cn/status/{mid}")
 }
+/// 微博实况照片（博文配图）：usid → /api/video 的 livephoto 播放地址。
+/// video.weibo.com/media/play?livephoto=<us.sinaimg.cn/…mov> 免登录，302 到
+/// livephoto.us.sinaimg.cn/<usid>.mov（签名 302 时现给）；内容实测 video/mp4（H.264），
+/// 浏览器可直接播。usid = status.live_photo_video_data[pid].usid（= 在线 pic_infos[pid].fid）。
+fn livephoto_play(usid: &str) -> String {
+    let usid = usid.trim();
+    if usid.len() < 10 || usid.len() > 80 || !usid.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return String::new();
+    }
+    format!(
+        "/api/video?u={}",
+        escape(&format!(
+            "https://video.weibo.com/media/play?livephoto={}",
+            escape(&format!("https://us.sinaimg.cn/{usid}.mov"))
+        ))
+    )
+}
 pub(crate) fn brief(st: &Value) -> Option<Value> {
     brief_depth(st, 0)
 }
@@ -367,7 +402,14 @@ fn brief_depth(st: &Value, depth: u8) -> Option<Value> {
         let pid = string(pid);
         let pid = pid.trim();
         if !pid.is_empty() {
-            pics.push(json!({"thumb":format!("https://wx1.sinaimg.cn/thumbnail/{pid}.jpg"),"large":format!("https://wx1.sinaimg.cn/large/{pid}.jpg")}))
+            let mut pic = json!({"thumb":format!("https://wx1.sinaimg.cn/thumbnail/{pid}.jpg"),"large":format!("https://wx1.sinaimg.cn/large/{pid}.jpg")});
+            // 实况照片（Live Photo）：live_photo_video_data[pid].usid → /api/video 实况短视频
+            let lp = &st["live_photo_video_data"][pid];
+            let play = livephoto_play(first(&[&lp["usid_hd"], &lp["usid"]]));
+            if !play.is_empty() {
+                pic["live"] = json!({"video": play});
+            }
+            pics.push(pic)
         }
     }
     if pics.is_empty() {
@@ -378,7 +420,7 @@ fn brief_depth(st: &Value, depth: u8) -> Option<Value> {
             }
         }
     }
-    let video = page_video(&st["page_info"]);
+    let video = page_video(&st["page_info"]).or_else(|| summary_video(st));
     let has = video.is_some()
         || int(&st["page_type"]) == 96
         || st["biz_ids"]
@@ -890,5 +932,68 @@ mod tests {
         let mut o2 = o.clone();
         o2["object"]["object"]["summary"] = serde_json::json!("文章摘要正文");
         assert_eq!(s(&card(&o2).unwrap()["desc"]), "文章摘要正文");
+    }
+
+    #[test]
+    fn weibo_post_card_gets_video_from_extend_info_when_page_info_missing() {
+        // 群分享的博文链接（media_type=14）：离线 status 没有 page_info，但
+        // extend_info.video_summary.video_oid 写着视频 oid（biz_ids 230444 佐证）。
+        let mut st = serde_json::json!({
+            "user": {"id": 2070213285, "screen_name": "天空菌"},
+            "text": "“这种画风太对中国人的胃口了，国漫不火谁火！太惊艳了！”",
+            "mid": "5382265777684968",
+            "created_at": "Thu Dec 31 19:13:42 +0800 2026",
+            "biz_ids": [230444],
+            "extend_info": {"video_summary": {"video_oid": "1034:5382265249923157"}}
+        });
+        let b = brief(&st).expect("brief");
+        assert_eq!(s(&b["video"]["oid"]), "1034:5382265249923157");
+        assert_eq!(s(&b["video"]["play"]), "/api/video?oid=1034:5382265249923157");
+        assert_eq!(s(&b["video"]["href"]), "https://video.weibo.com/show?fid=1034:5382265249923157");
+        assert_eq!(b["has_video"], json!(true));
+        // 有 page_info 时仍以 page_info 为准（封面 / 时长 / 标题都来自它）。
+        st["page_info"] = json!({
+            "object_type": "video", "object_id": "1034:5374853092671503",
+            "media_info": {"duration": 12},
+            "page_pic": "https://wx1.sinaimg.cn/a.jpg"
+        });
+        let b2 = brief(&st).expect("brief2");
+        assert_eq!(s(&b2["video"]["oid"]), "1034:5374853092671503");
+        assert_eq!(s(&b2["video"]["cover"]), "https://wx1.sinaimg.cn/a.jpg");
+        // 没有 video_oid 的普通博文不该凭空出视频。
+        let plain = json!({"user": {"id": 1, "screen_name": "x"}, "text": "普通博文", "mid": "1"});
+        let b3 = brief(&plain).expect("brief3");
+        assert!(b3["video"].is_null());
+        assert_eq!(b3["has_video"], json!(false));
+    }
+
+    #[test]
+    fn weibo_pic_gets_live_photo_video() {
+        // 博文配图实况（Live Photo）：status.live_photo_video_data[pid].usid →
+        // /api/video?u=https%3A%2F%2Fvideo.weibo.com%2Fmedia%2Fplay%3Flivephoto%3D…mov
+        let usid = "002VqCppjx08DzZzJYmY0h041100bPLu0k01";
+        let pid = "c58e1435ly1ikkh43yiafj20u01hcduv";
+        let st = json!({
+            "user": {"id": "3314422837", "screen_name": "首都一橘"},
+            "text": "公主礼薇薇酱🥰🥰",
+            "mid": "5382329583274800",
+            "pic_ids": [pid],
+            "live_photo_video_data": {pid: {"usid": usid}}
+        });
+        let b = brief(&st).expect("brief");
+        let p = &b["pics"][0];
+        assert_eq!(s(&p["thumb"]), format!("https://wx1.sinaimg.cn/thumbnail/{pid}.jpg"));
+        let v = s(&p["live"]["video"]);
+        assert!(v.starts_with("/api/video?u=https%3A%2F%2Fvideo.weibo.com%2Fmedia%2Fplay%3Flivephoto%3Dhttps%253A%252F%252Fus.sinaimg.cn%252F"), "got: {v}");
+        assert!(v.ends_with(&format!("{usid}.mov")), "got: {v}");
+        // usid_hd 优先
+        let st2 = json!({
+            "user": {"id": 1, "screen_name": "x"}, "text": "t", "mid": "1", "pic_ids": [pid],
+            "live_photo_video_data": {pid: {"usid": usid, "usid_hd": "000ghM21jx08CGLLT6kD0h0411004msL0k01"}}
+        });
+        assert!(s(&brief(&st2).unwrap()["pics"][0]["live"]["video"]).contains("000ghM21jx08CGLLT6kD0h0411004msL0k01.mov"));
+        // 普通图不带 live
+        let plain = json!({"user": {"id": 1, "screen_name": "x"}, "text": "t", "mid": "1", "pic_ids": [pid]});
+        assert!(brief(&plain).unwrap()["pics"][0]["live"].is_null());
     }
 }

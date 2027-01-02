@@ -482,6 +482,21 @@ fn repost_photo(html: &str) -> Option<Url> {
     photo_source(&url).then_some(url)
 }
 
+/// weibo.com 链接里的博文 bid（路径最后一段）：
+/// - weibo.com/<uid>/<bid>、weibo.com/status/<bid>、m.weibo.cn/detail/<数字 mid>
+/// - weibo.com/p/<page_id>（page_id = 100000<uid>_<bid>，下划线后面那段才是博文 bid，
+///   博文链接卡片（media_type=14）的 info.url_long 常是这个形态，如 …_Ryw6Jwfd6）
+fn weibo_bid_path(url: &Url) -> Option<&str> {
+    let last = url.path_segments().and_then(|mut it| it.next_back())?;
+    if url.path().starts_with("/p/") {
+        if let Some((_, b)) = last.rsplit_once('_') {
+            if (5..=12).contains(&b.len()) && b.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                return Some(b);
+            }
+        }
+    }
+    Some(last)
+}
 fn preview(a: &account::Account, source: &str, video_only: bool, photo_only: bool) -> Result<Value> {
     let mut url = Url::parse(source)?;
     for _ in 0..5 {
@@ -513,10 +528,7 @@ fn preview(a: &account::Account, source: &str, video_only: bool, photo_only: boo
             }
         }
         if matches!(host.as_str(), "weibo.com" | "www.weibo.com" | "m.weibo.cn") {
-            let raw = url
-                .path_segments()
-                .and_then(|mut it| it.next_back())
-                .ok_or("bid")?;
+            let raw = weibo_bid_path(&url).ok_or("bid")?;
             if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_alphanumeric()) {
                 return Err("bid".into());
             }
@@ -763,6 +775,24 @@ fn with_emoji_extra(mut payload: Value) -> Value {
     payload
 }
 
+// 与网页版共用更新面板。checked_at 使用 Unix 秒，桌面端只链接到正式发布页。
+fn release_info(doc: &Value, current: &str, checked_ms: i64) -> Result<Value> {
+    fn version(raw: &str) -> Result<[u32; 3]> {
+        let parts = raw.split('.').map(str::parse::<u32>).collect::<std::result::Result<Vec<_>, _>>()?;
+        parts.try_into().map_err(|_| "invalid release tag".into())
+    }
+    let tag = doc["tag_name"].as_str().ok_or("tag")?;
+    let latest = tag.strip_prefix('v').unwrap_or(tag);
+    let available = version(latest)? > version(current)?;
+    let page = format!("https://github.com/jerrywang95/WeiboChatDesk/releases/tag/{tag}");
+    Ok(json!({
+        "ok":true, "current":current, "update_available":available,
+        "release_url":page, "checked_at":checked_ms / 1000,
+        "latest":{"version":latest, "tag":tag, "name":doc["name"], "page_url":page,
+                  "notes":doc["body"].as_str().unwrap_or_default(), "published_at":doc["published_at"]}
+    }))
+}
+
 pub(super) fn remote(a: &account::Account, route: &str, p: &Params) -> Result<Value> {
     let arg = |k: &str| p.get(k).map(String::as_str).unwrap_or_default();
     match route {
@@ -789,20 +819,7 @@ pub(super) fn remote(a: &account::Account, route: &str, p: &Params) -> Result<Va
                 .send()?
                 .error_for_status()?;
             let doc: Value = serde_json::from_reader(res.take(1024 * 1024))?;
-            let current = env!("CARGO_PKG_VERSION");
-            let latest = doc["tag_name"]
-                .as_str()
-                .ok_or("tag")?
-                .trim_start_matches('v');
-            let version = |s: &str| {
-                s.split('.')
-                    .take(3)
-                    .filter_map(|v| v.parse::<u32>().ok())
-                    .collect::<Vec<_>>()
-            };
-            Ok(
-                json!({"ok":true,"current":current,"latest":latest,"update_available":version(latest)>version(current),"release_url":doc["html_url"],"note":doc["body"],"checked_at":now()}),
-            )
+            release_info(&doc, env!("CARGO_PKG_VERSION"), now())
         }
         "attitudes" => {
             let path = a.root.join("cache/attitudes.json");
@@ -895,6 +912,20 @@ pub(super) fn remote(a: &account::Account, route: &str, p: &Params) -> Result<Va
 #[cfg(test)]
 mod tests {
     use super::decode_body;
+
+    #[test]
+    fn update_panel_contract() {
+        let doc = serde_json::json!({"tag_name":"v0.6.10","body":"更新说明","published_at":"2027-01-01T00:00:00Z"});
+        let r = super::release_info(&doc, "0.6.4", 1_800_000_000_999).unwrap();
+        assert_eq!(r["checked_at"], 1_800_000_000);
+        assert_eq!(r["update_available"], true);
+        assert_eq!(r["latest"]["version"], "0.6.10");
+        assert_eq!(r["latest"]["notes"], "更新说明");
+        assert_eq!(r["latest"]["published_at"], doc["published_at"]);
+        assert_eq!(r["latest"]["page_url"], r["release_url"]);
+        assert_eq!(super::release_info(&doc, "0.6.10", 0).unwrap()["update_available"], false);
+        assert!(super::release_info(&serde_json::json!({"tag_name":"v0.6.10-rc"}), "0.6.4", 0).is_err());
+    }
     use reqwest::Url;
     use std::io::Write;
 
@@ -972,6 +1003,20 @@ mod tests {
         assert_eq!(v["image"], "https://i1.hdslb.com/a.jpg");
         assert_eq!(v["url"], "https://www.bilibili.com/video/BV1xfUfzmENR");
         assert!(bilibili_json(&serde_json::json!({"code":-404})).is_none());
+    }
+    #[test]
+    fn weibo_bid_path_handles_page_links() {
+        use super::weibo_bid_path;
+        let u = |s: &str| Url::parse(s).unwrap();
+        // 常见形态
+        assert_eq!(weibo_bid_path(&u("https://weibo.com/1134796120/R6MCXgkag")), Some("R6MCXgkag"));
+        assert_eq!(weibo_bid_path(&u("https://weibo.com/status/R6MCXgkag")), Some("R6MCXgkag"));
+        assert_eq!(weibo_bid_path(&u("https://m.weibo.cn/detail/5382265777684968")), Some("5382265777684968"));
+        // 博文链接卡片的 url_long：weibo.com/p/<page_id>（page_id = 100000<uid>_<bid>）
+        assert_eq!(weibo_bid_path(&u("https://weibo.com/p/1000002070213285_Ryw6Jwfd6")), Some("Ryw6Jwfd6"));
+        // 其它 /p/ 页（不是博文：无下划线 bid）保持原样，由后面的字符检查拒绝
+        assert_eq!(weibo_bid_path(&u("https://weibo.com/p/2327026000217157230")), Some("2327026000217157230"));
+        assert_eq!(weibo_bid_path(&u("https://weibo.com/p/1000002070213285_x")), Some("1000002070213285_x"));
     }
     #[test]
     fn decode_body_restores_gzip_and_passes_through_plain() {

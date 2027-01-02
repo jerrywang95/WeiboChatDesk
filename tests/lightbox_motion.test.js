@@ -201,9 +201,10 @@ const near = (a, b, eps) => Math.abs(a - b) <= (eps === undefined ? 1e-6 : eps);
     window: { innerWidth: 1200, innerHeight: 800 },
     lbzZoomTo: function (s1) { calls.push(s1); },
     lbzActive: () => true,
-    lbz: { long: true, s: 1, fit: 1, zoomMax: 2 },
+    lbz: { long: true, s: 1, fit: 1, zoomMax: 2, one: 1 },
   });
   vm.runInContext(extract("lbzToggle100"), ctx);
+  vm.runInContext(extract("lbzPct"), ctx);
   const toggle = vm.runInContext("lbzToggle100", ctx);
 
   toggle();
@@ -214,6 +215,16 @@ const near = (a, b, eps) => Math.abs(a - b) <= (eps === undefined ? 1e-6 : eps);
   vm.runInContext("lbz.fit = 0.5; lbz.s = 0.5", ctx);
   toggle();
   ok(calls[2] === 1, "长图 fit<1 时双击应放大到原图像素 1:1，实得 " + calls[2]);
+
+  // 150% 系统缩放（dpr=1.5）：100% 的 s 是 lbz.one = 2/3，不是 1（旧实现把 s=1 当 100%，
+  // 在 150% 屏上实际是 150% 物理像素，比本地看图器大 1.5 倍 —— 用户报过）
+  vm.runInContext("lbz.one = 2/3; lbz.zoomMax = 4/3; lbz.fit = 0.5; lbz.s = 0.5", ctx);
+  toggle();
+  ok(Math.abs(calls[3] - 2 / 3) < 1e-9, "dpr=1.5 时长图 fit<1:1 应放大到 one(2/3)，实得 " + calls[3]);
+  vm.runInContext("lbz.s = 2/3", ctx);
+  ok(vm.runInContext("lbzPct()", ctx) === 100, "dpr=1.5 时 s=one 应显示 100%");
+  vm.runInContext("lbz.s = 1", ctx);
+  ok(vm.runInContext("lbzPct()", ctx) === 150, "dpr=1.5 时 s=1 应显示 150%");
 
   // 源码级：长图单击不能直接 return；放大状态也不再拦截单击，单击一律关闭（双击仍只缩放）
   const clickStart = SRC.indexOf('$("lightbox").addEventListener("click"');

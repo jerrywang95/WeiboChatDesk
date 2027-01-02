@@ -173,9 +173,17 @@ fn multi_page_history_counts_once_and_keeps_unread_isolated() {
         ok(page_of(1000, 1019, 101)),
     ]);
     let mut t = Value::Null;
+    let mut inserted = std::collections::HashSet::new();
     for _ in 0..8 {
         t = step(&cx, &mock, &id).unwrap();
+        if let Some(page) = t["inserted"].as_array() {
+            for row in page {
+                assert!(row["ts"].as_i64().unwrap() > 0);
+                assert!(inserted.insert(row["mid"].as_str().unwrap().to_owned()));
+            }
+        }
     }
+    assert_eq!(inserted.len(), 100, "只推送本次新增项，重叠页不重复通知");
     assert_eq!(t["state"], "done");
     assert_eq!(t["pages"], 3);
     assert_eq!(t["seen"], 120);

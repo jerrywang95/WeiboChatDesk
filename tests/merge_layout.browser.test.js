@@ -136,7 +136,7 @@ function yAsc(label, ms, mids) {
                  "ctxBottomUnread", "nearBottomReadTail",
                  "seenMark", "seenMarkAllRead",
                  "seenMarkFold", "seenMarkFoldToggle", "seenMarkAnchor", "seenMarkCont",
-                 "cardVideo", "cardVideoEnhance", "remotePaging", "remotePagingOff", "remotePagingFail", "mergeSkewedCursor"];
+                 "cardVideo", "cardVideoEnhance", "historyAnchor", "historyWindow", "remotePaging", "remotePagingOff", "remotePagingFail", "mergeSkewedCursor"];
   let failed = 0;
   try {
     for (const n of names) {
@@ -164,6 +164,13 @@ function yAsc(label, ms, mids) {
     }
 
     // ── 断言：单空栏 + 新消息 ──────────────────────────────
+    check("单侧加载只提示空栏，空结果或收到消息后结束", () => {
+      const d = R.emptyColNew;
+      assert.strictEqual(d.rightLoading, true);
+      assert.strictEqual(d.leftLoading, false);
+      assert.strictEqual(d.emptyLabel, "这一段没有消息");
+      assert.strictEqual(d.stillBusy, false);
+    });
     check("emptyColNew: 占位在收到首条消息后消失", () => {
       const d = R.emptyColNew; assert(d, "用例未跑");
       assert.strictEqual(d.emptyBefore, true, "右栏本来应当是空栏占位");
@@ -585,8 +592,22 @@ function yAsc(label, ms, mids) {
     try { fs.rmSync(profileRoot, { recursive: true, force: true }); } catch (e) {}
   }
 
+    check("历史批量插入保持阅读位置，不新增已读请求", () => {
+      const d = R.historyAnchor;
+      assert(d && d.count === 35 && d.fetched === 35 && d.read === 0 && Math.abs(d.shift) <= 2, JSON.stringify(d));
+    });
+    check("历史入库后自动补洞、恢复上翻、切群缓存同步且重复事件不重复插入", () => {
+      const d = R.historyWindow;
+      assert(!d.before && d.more && d.singleMore, JSON.stringify(d));
+      assert.deepStrictEqual(d.merge, ["A","B","inserted","C"]);
+      assert(!d.fetchedOld && d.calls === 2, JSON.stringify(d));
+      assert.deepStrictEqual(d.single, ["old","A","inserted","second","C"]);
+      assert.deepStrictEqual(d.cached, ["A","B","inserted","second","C"]);
+      assert.deepStrictEqual(d.loaded, ["older","old","A","B","inserted","second","C"]);
+    });
     check("remotePaging: 合并首屏请求带 per=1，本地到底后按群向服务器上翻一页", () => {
       const d = R.remotePaging; assert(d, "用例未跑");
+      assert(d.s0.onlySecond && d.s0.finished, "慢请求仅标记右栏，完成后清除");
       assert(/per=1/.test(d.s0.url0), "合并首屏要带 per=1：" + d.s0.url0);
       assert.strictEqual(d.s0.n, 160, "两群各 80 条都应上屏");
       assert.strictEqual(d.s0.hasMore, true, "每群都满 80 → 可能还有更早的");

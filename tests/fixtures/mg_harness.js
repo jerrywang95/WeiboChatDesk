@@ -81,6 +81,13 @@
         try { hb = JSON.parse((opts && opts.body) || "{}"); } catch (e) {}
         FIX.histPageCalls = FIX.histPageCalls || [];
         FIX.histPageCalls.push(Number(hb.gid) || 0);
+        if (FIX.holdSecond && Number(hb.gid) === Number(G2)) {
+          FIX.holdSecond = false;
+          return new Promise(resolve => { FIX.releasePage = () => {
+            FIX.histPageCalls.pop();
+            resolve(window.fetch(url, opts));
+          }; });
+        }
         var add = (FIX.remote && FIX.remote[Number(hb.gid)]) || [];
         if (add.length) {
           FIX.items = dedupeById(FIX.items.concat(add));
@@ -88,6 +95,11 @@
           return delay(jsonResp({ ok: true, gid: Number(hb.gid), added: add.length, fetched: add.length, at_end: false }));
         }
         return delay(jsonResp({ ok: true, gid: Number(hb.gid), added: 0, fetched: 0, at_end: true }));
+      }
+      if (FIX.trackImport && u.indexOf("/api/bymids?") === 0) {
+        var ids = new URLSearchParams(u.split("?")[1]).get("mids").split(",");
+        FIX.requested.push(...ids);
+        return delay(jsonResp({items: FIX.items.filter(m => ids.includes(m.mid))}));
       }
       if (u.indexOf("/api/messages") === 0) {
         if (FIX.recordMsgs) { FIX.msgUrls = FIX.msgUrls || []; FIX.msgUrls.push(u); }
@@ -523,8 +535,18 @@
     FIX.items = [msg(G1, 1, "A"), msg(G1, 3, "C")];
     await booted();
     var out = { emptyBefore: emptyIn(G2), dsepBefore: dsepsIn(G2) };
+    window.__wcd.event({type:"sync_pending", gids:[G1, G2]});
+    out.rightLoading = colOf(G2).getAttribute("aria-busy") === "true"
+      && colOf(G2).querySelector(".mg-empty").textContent.includes("加载")
+      && getComputedStyle(listNode().querySelector(".mg-wait .mg-wait-label")).display !== "none";
+    out.leftLoading = colOf(G1).hasAttribute("aria-busy");
+    window.__wcd.event({type:"sync_pending", gids:[]});
+    out.emptyLabel = colOf(G2).querySelector(".mg-empty").textContent;
+    window.__wcd.event({type:"sync_pending", gids:[G2]});
     var D = msg(G2, 5, "D");
     live(G2, [D]);
+    out.stillBusy = colOf(G2).hasAttribute("aria-busy");
+    window.__wcd.event({type:"sync_pending", gids:[]});
     out.now = metrics([FIX.items[0].mid, FIX.items[1].mid, D.mid]);
     out.emptyAfter = emptyIn(G2);
     out.dsepAfter = dsepsIn(G2);
@@ -2139,7 +2161,7 @@
     return res;
   });
 
-  // 卡片正文 4 行截断溢出 → 显示「展开全文」，点开看完整正文（再点收起）；短正文不出按钮；展开态重渲染不丢
+  // 卡片正文 4 行截断溢出 → 显示「展开更多」，点开看完整正文（再点收起）；短正文不出按钮；展开态重渲染不丢
   def("cardDescMore", async function () {
     var longText = "长文测试段落，".repeat(40) + "结尾标记END";
     function wbCard(mid, desc, rt) {
@@ -2783,14 +2805,71 @@
     FIX.items = items; FIX.remote = remote; FIX.limited = true; FIX.recordMsgs = true;
     FIX.bootstrap.history_page = !!cap;
   }
+  def("historyAnchor", async function () {
+    buildPagingFix(false);
+    FIX.trackImport = true; FIX.requested = [];
+    await booted();
+    await wait(4000);
+    scNode().scrollTop = scNode().scrollHeight / 2;
+    await wait(1500);
+    const a = firstVisible().n, top = anchorOff(a);
+    const readN = (FIX.readCalls || []).length;
+    const rows = Array.from({length:35}, (_,i) => msg(G1, 1003.1 + i/100, "gap" + i, {history_only:true}));
+    FIX.items = FIX.items.concat(rows);
+    window.__wcd.event({type:"history_task", task:{gid:G1, inserted:rows.map(m=>({mid:m.mid,ts:m.ts}))}});
+    await wait(1900);
+    const now = listNode().querySelector('.msg[data-mid="' + a.dataset.mid + '"]');
+    return {shift:anchorOff(now)-top, read:(FIX.readCalls || []).length-readN,
+      count:st().items.filter(m=>m.history_only).length, fetched:FIX.requested.length};
+  });
+  def("historyWindow", async function () {
+    FIX.items = [msg(G1, 10, "A"), msg(G2, 15, "B"), msg(G1, 30, "C")];
+    FIX.limited = true; FIX.trackImport = true; FIX.requested = [];
+    await booted();
+    await wait(8300); // 首屏保护期结束后，切群才会保留缓存
+    function add(gid, rows) {
+      rows.forEach(m => { m.history_only = true; });
+      FIX.items = FIX.items.concat(rows);
+      const task = {gid, inserted: rows.map(m => ({mid:m.mid,ts:m.ts}))};
+      window.__wcd.event({type:"history_task",task});
+      window.__wcd.event({type:"history_task",task});
+    }
+    const older = msg(G1, 2, "old");
+    const gap = msg(G1, 20, "inserted");
+    const before = st().hasMore;
+    add(G1, [older, gap]);
+    await wait(1700);
+    const merge = st().items.map(m => m.text);
+    const more = st().hasMore;
+    const fetchedOld = FIX.requested.includes(older.mid);
+    window.__wcd.select(G1);
+    await wait(3200); // 单群落点已稳定
+    const next = msg(G1, 25, "second");
+    const top = msg(G1, 1, "older");
+    add(G1, [next, top]);
+    await wait(1800);
+    const single = st().items.map(m => m.text);
+    const singleMore = st().hasMore;
+    window.__wcd.merge();
+    await wait(1100);
+    const cached = st().items.map(m => m.text);
+    document.getElementById("btn-load-top").click();
+    await wait(1100);
+    return {before, merge, more, fetchedOld, single, singleMore, cached,
+      loaded:st().items.map(m => m.text), calls:FIX.requested.length};
+  });
   def("remotePaging", async function () {
     buildPagingFix(true);
     await booted();
     await wait(3600);
+    FIX.holdSecond = true;
     var s0 = { n: st().items.length, hasMore: st().hasMore, url0: (FIX.msgUrls || [])[0] || "" };
     document.getElementById("btn-load-top").click();
-    await wait(900);
-    await wait(900);
+    await wait(400);
+    s0.onlySecond = !colOf(G1).hasAttribute("aria-busy") && colOf(G2).hasAttribute("aria-busy");
+    FIX.releasePage();
+    await wait(1400);
+    s0.finished = !listNode().querySelector(".mg-wait");
     var cols = {};
     listNode().querySelectorAll(".mg-col").forEach(function (c) {
       var ms = c.querySelectorAll(".msg");
@@ -2828,6 +2907,133 @@
     await wait(700);
     return { before: before, n1: st().items.length, hasMore1: st().hasMore, calls: FIX.histPageCalls || [],
              merge: !!st().merge, gids: (st().mergeGids || []).slice(), cur: st().current };
+  });
+
+  // 群主橙色气泡里的链接卡片：不压平在橙底上，而是一块白底板（卡片内部用默认配色）。
+  def("ownerCardStyle", async function () {
+    FIX.bootstrap.owners = { "111": 11 };
+    var longText = "长文测试段落，".repeat(40) + "结尾END";
+    var m1 = msg(G1, 1, "昨晚看这个熬夜了...", {
+      kind: "card", media_type: 14,
+      cards: [{ url: "https://www.bilibili.com/video/BV1xfUfzmENR", title: "我让8个ai比谁能写出bug最多的代码！", desc: longText,
+        kind: "bilibili", platform: "bilibili", author: "喵了个猫了个咪了个猫",
+        created: "Fri Dec 11 19:32:00 +0800 2026", has_video: false }],
+    });
+    var m2 = msg(G1, 2, "群主的一条纯文本消息", {});
+    FIX.items = [m1, m2];
+    await booted();
+    await wait(400);
+    var node = byMid(m1.mid);
+    var bubble = node ? node.querySelector(".m-bubble") : null;
+    var cardEl = bubble ? bubble.querySelector(":scope > .m-card") : null;
+    var desc = cardEl ? cardEl.querySelector(".c-desc") : null;
+    var title = cardEl ? cardEl.querySelector(".c-title") : null;
+    var badge = cardEl ? cardEl.querySelector(".c-badge") : null;
+    var more = cardEl ? cardEl.querySelector(".c-more") : null;
+    function cs(el, prop) { return el ? getComputedStyle(el)[prop] : ""; }
+    return {
+      owner: !!(node && node.classList.contains("owner")),
+      hasBubble: !!bubble, hasCard: !!cardEl,
+      bubbleBg: cs(bubble, "backgroundColor"),
+      cardBg: cs(cardEl, "backgroundColor"),
+      cardRadius: cs(cardEl, "borderRadius"),
+      cardPadding: cs(cardEl, "paddingLeft"),
+      titleColor: cs(title, "color"),
+      descColor: cs(desc, "color"),
+      descOpacity: cs(desc, "opacity"),
+      badgeBg: cs(badge, "backgroundColor"),
+      badgeColor: cs(badge, "color"),
+      moreText: more ? more.textContent : "",
+      moreColor: cs(more, "color"),
+      moreVisible: !!(more && !more.hidden),
+    };
+  });
+
+  // 灯箱缩放口径：100% = 1 图片像素对 1 屏幕物理像素（s = 1/devicePixelRatio，不是 1）。
+  // 用 --force-device-scale-factor=1.5 启动时，100% 的图片物理宽度应正好等于原图像素。
+  def("lightboxZoom", async function () {
+    function svg(w, h) {
+      return "data:image/svg+xml," + encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '">' +
+        '<rect width="100%" height="100%" fill="#4a5"/></svg>');
+    }
+    var longM = msg(G1, 1, "分享长图", { kind: "image", media_type: 1, images: [svg(3000, 9000)] });
+    var normM = msg(G1, 2, "分享图片", { kind: "image", media_type: 1, images: [svg(1200, 800)] });
+    FIX.items = [longM, normM];
+    await booted();
+    await wait(300);
+    function snap() {
+      var st = window.__wcd.lbz();
+      var im = document.getElementById("lightbox-img");
+      var r = im.getBoundingClientRect();
+      return { s: st.s, fit: st.fit, one: st.one, zoomMax: st.zoomMax, long: st.long,
+               natW: st.natW, natH: st.natH, label: document.getElementById("lb-zoom-reset").textContent,
+               cssW: r.width, cssH: r.height, dpr: window.devicePixelRatio };
+    }
+    function dbl() {
+      document.getElementById("lightbox-img").dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true }));
+    }
+    byMid(longM.mid).querySelector(".m-image").click();
+    await wait(800);
+    var longOpen = snap();
+    dbl(); await wait(450); var long100 = snap();
+    dbl(); await wait(450); var longBack = snap();
+    document.getElementById("lightbox-close").click();
+    await wait(500);
+    byMid(normM.mid).querySelector(".m-image").click();
+    await wait(800);
+    var normOpen = snap();
+    dbl(); await wait(450); var norm2 = snap();
+    return { longOpen: longOpen, long100: long100, longBack: longBack, normOpen: normOpen, norm2: norm2 };
+  });
+
+  // 微博卡片配图的实况（Live Photo）：缩略图带 data-live + 「◉ 实况」角标，点开灯箱直接播视频
+  def("cardLivePhoto", async function () {
+    var LIVE = "/api/video?u=https%3A%2F%2Fvideo.weibo.com%2Fmedia%2Fplay%3Flivephoto%3Dtest.mov";
+    var m = msg(G1, 1, "http://weibo.com/3314422837/RyxLEdJVm", {
+      kind: "card", media_type: 14,
+      cards: [{ url: "https://weibo.com/3314422837/RyxLEdJVm", title: "首都一橘",
+        desc: "公主礼薇薇酱🥰🥰", kind: "weibo", author: "首都一橘", author_uid: "3314422837",
+        created: "Thu Dec 31 23:27:00 +0800 2026",
+        pics: [{ thumb: "https://wx1.sinaimg.cn/thumbnail/c58e1435ly1ikkh43yiafj20u01hcduv.jpg",
+                 large: "https://wx1.sinaimg.cn/large/c58e1435ly1ikkh43yiafj20u01hcduv.jpg",
+                 live: { video: LIVE } }] }],
+    });
+    var m2 = msg(G1, 2, "http://weibo.com/1/Abc", {
+      kind: "card", media_type: 14,
+      cards: [{ url: "https://weibo.com/1/Abc", kind: "weibo", author: "x", desc: "普通图",
+        pics: [{ thumb: "https://wx1.sinaimg.cn/thumbnail/t2.jpg", large: "https://wx1.sinaimg.cn/large/t2.jpg" }] }],
+    });
+    FIX.items = [m, m2];
+    await booted();
+    await wait(400);
+    var node = byMid(m.mid);
+    var wrap = node.querySelector(".c-pics .c-live-pic");
+    var img = wrap ? wrap.querySelector("img.c-thumb") : null;
+    var tag = wrap ? wrap.querySelector(".c-live-tag") : null;
+    var pnode = byMid(m2.mid);
+    var pimg = pnode.querySelector(".c-pics .c-thumb");
+    var out = {
+      hasWrap: !!wrap, liveAttr: img ? (img.dataset.live || "") : "",
+      tag: tag ? tag.textContent : "", tagVisible: !!(tag && tag.getClientRects().length),
+      plainNoLive: !pimg || !pimg.dataset.live,
+      plainWrap: !!pnode.querySelector(".c-live-pic"),
+    };
+    if (img) {
+      img.click();
+      await wait(600);
+      var lb = document.getElementById("lightbox"), lvid = document.getElementById("lightbox-video");
+      var limg = document.getElementById("lightbox-img"), tog = document.getElementById("lb-live-toggle");
+      out.lbOpen = !lb.classList.contains("hidden");
+      out.videoShown = !lvid.classList.contains("hidden");
+      out.videoSrc = lvid.getAttribute("src") || "";
+      out.imgHidden = limg.classList.contains("hidden");
+      out.toggleHidden = !tog || tog.classList.contains("hidden");
+      out.itemLive = (window.__wcd.lbgal().items[window.__wcd.lbgal().idx] || {}).live || "";
+      document.getElementById("lightbox-close").click();
+      await wait(400);
+    }
+    return out;
   });
 
   // ── 运行 ─────────────────────────────────────────────────

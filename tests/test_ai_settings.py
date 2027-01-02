@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import datetime
 import json
 import os
 import sqlite3
@@ -171,7 +172,7 @@ class AISettingsProfileAITest(unittest.TestCase):
         self.assertGreaterEqual(body["max_tokens"], 4096)
         saved = (self.pdir / "12345.md").read_text(encoding="utf-8")
         self.assertTrue(saved.startswith("# 甲（uid=12345）"))
-        self.assertIn("创建于 2026-", saved)
+        self.assertIn("创建于 %d-" % datetime.date.today().year, saved)
         self.assertIn("累计消息：3", saved)
         self.assertIn("## 档案卡", saved)
         # 第二次更新：保留创建日期、备份旧版

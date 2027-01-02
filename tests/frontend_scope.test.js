@@ -108,6 +108,7 @@ function makeCtx(opts) {
     Q_OBJ_BY_QID: new Map(),
     prependItems: (items) => base.prepended.push.apply(base.prepended, items),
     renderMergeCols: () => {},
+    mgTrackLoading: () => () => {},
     updateLoadTop: () => {},
     updateLoadBottom: () => {},
     appendItems: (items) => base.appended.push.apply(base.appended, items),

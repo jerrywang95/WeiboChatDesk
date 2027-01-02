@@ -880,6 +880,39 @@ def weibo_page_video(page_info) -> dict | None:
     }
 
 
+def video_summary_payload(st) -> dict | None:
+    """status.extend_info.video_summary.video_oid：视频博文离线也能拿到的 oid。
+
+    微博博文链接（media_type=14）的 status 通常不带 page_info（只有 PC statuses/show 里才有），
+    但 status 里 biz_ids 含 230444、extend_info.video_summary.video_oid 就是视频 oid
+    （形如 1034:5382265249923157）。有 oid 就能播（/api/video?oid= 现签），
+    封面/时长/标题缺省，由播放器探测或 /api/videoinfo 补。
+    """
+    if not isinstance(st, dict):
+        return None
+    ei = st.get("extend_info")
+    vs = ei.get("video_summary") if isinstance(ei, dict) else None
+    oid = str(vs.get("video_oid") or "").strip() if isinstance(vs, dict) else ""
+    if not re.fullmatch(r"\d{1,6}:\d{6,25}", oid):
+        return None
+    return {
+        "oid": oid,
+        "play": "/api/video?oid=" + _urlquote(oid, safe=":"),
+        "cover": "",
+        "duration": 0.0,
+        "orientation": "",
+        "title": "",
+        "href": "https://video.weibo.com/show?fid=" + oid,
+    }
+
+
+def status_video(st) -> dict | None:
+    """status 里的视频：优先 page_info（带封面 / 时长 / 标题），没有就退回 extend_info.video_summary 的 oid。"""
+    if not isinstance(st, dict):
+        return None
+    return weibo_page_video(st.get("page_info")) or video_summary_payload(st)
+
+
 def _video_link_payload(uo_json: str) -> dict | None:
     """链接分享里的**微博视频**：从 url_objects 离线取 oid / 封面 / 时长。
 
@@ -1038,18 +1071,46 @@ def voice_row(mid: str) -> dict | None:
         conn.close()
 
 
+def _livephoto_play_url(usid) -> str:
+    """微博实况照片（博文配图）的短视频入口：usid → video.weibo.com 的 livephoto 播放地址。
+
+    usid = status.live_photo_video_data[pid].usid（联网时 pic_infos[pid].fid 是同一个值）。
+    该入口免登录，302 到 livephoto.us.sinaimg.cn/<usid>.mov?Expires=…&ssig=…（链接里
+    的签名是 302 时现给的，不需要我们存）；内容实测 video/mp4（H.264 isom/avc1），
+    浏览器可直接播。
+    """
+    usid = str(usid or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9]{10,80}", usid):
+        return ""
+    return ("https://video.weibo.com/media/play?livephoto="
+            + _urlquote("https://us.sinaimg.cn/%s.mov" % usid, safe=""))
+
+
 def _status_pics(st: dict) -> list[dict]:
-    """博文配图：pic_ids → 缩略图/大图 URL（浏览时直连 CDN 惰性加载，不落本地）。"""
+    """博文配图：pic_ids → 缩略图/大图 URL（浏览时直连 CDN 惰性加载，不落本地）。
+
+    status.live_photo_video_data[pid].usid 存在时是 Live Photo（实况照片）：
+    额外带 live.video（/api/video 的实况短视频，点开灯箱直接播）。
+    """
     pics = []
+    live_map = st.get("live_photo_video_data")
+    if not isinstance(live_map, dict):
+        live_map = {}
     pids = st.get("pic_ids")
     if isinstance(pids, list):
         for pid in pids:
             pid = str(pid or "").strip()
             if pid:
-                pics.append({
+                item = {
                     "thumb": "https://wx1.sinaimg.cn/thumbnail/%s.jpg" % pid,
                     "large": "https://wx1.sinaimg.cn/large/%s.jpg" % pid,
-                })
+                }
+                lv = live_map.get(pid)
+                if isinstance(lv, dict):
+                    play = _livephoto_play_url(lv.get("usid_hd") or lv.get("usid"))
+                    if play:
+                        item["live"] = {"video": "/api/video?u=" + _urlquote(play, safe="")}
+                pics.append(item)
     if not pics:
         for p in (st.get("pics") or []):
             if isinstance(p, dict):
@@ -1102,7 +1163,7 @@ def _status_brief(st: dict, depth: int = 0) -> dict:
     user = st.get("user") if isinstance(st.get("user"), dict) else {}
     uid = str(user.get("id") or user.get("idstr") or "").strip()
     author_url = ("https://weibo.com/u/%s" % uid) if uid.isdigit() else ""
-    vid = weibo_page_video(st.get("page_info"))
+    vid = status_video(st)
     try:
         biz_ids = st.get("biz_ids") if isinstance(st.get("biz_ids"), list) else []
         page_type = int(st.get("page_type") or 0)

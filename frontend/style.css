@@ -821,7 +821,7 @@ button { font-family: inherit; }
 .m-card .c-desc { font-size: 12.3px; color: var(--text-2); margin-top: 4px; line-height: 1.45;
   white-space: pre-wrap; word-break: break-word;
   display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
-/* 卡片正文（博文正文 / 转发原博正文）4 行截断后溢出：正文下方补一个「展开全文 / 收起」小按钮（JS 量出溢出才显示） */
+/* 卡片正文（博文正文 / 转发原博正文）4 行截断后溢出：正文下方补一个「展开更多 / 收起」小按钮（JS 量出溢出才显示） */
 .m-card .c-desc.c-open, .m-card .c-rt-desc.c-open {
   display: block; -webkit-line-clamp: unset; overflow: visible;
 }
@@ -954,18 +954,29 @@ button { font-family: inherit; }
 }
 /* 精确时间的左侧留位由气泡层承担，卡片在气泡里不要再缩 */
 #msg-list.show-ptime.show-bubble .msg.grouped .m-bubble > .m-card { margin-right: 0; }
-/* 群主橙气泡里拍平后的卡片：换成白字白线，否则深灰描述文字糊在橙底上 */
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card { border-top-color: rgba(255,255,255,.32); }
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-desc,
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-url,
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-time,
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-byline,
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-stats { color: #fff; }
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-desc,
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-url,
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-time,
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-stats { opacity: .82; }
-#msg-list.show-bubble .msg.owner .m-bubble > .m-card .c-badge { background: rgba(255,255,255,.22); color: #fff; }
+/* 彩色气泡（群主橙 / 嘉宾紫）里的链接卡片：不拍平到气泡底色上，保留一块白底板。
+   橙底白字本身只有 ~2:1 对比，卡片内部又元素多（标题 / 正文 / 徽标 / 数据行 / 展开更多），
+   逐个改成白色既发虚又容易漏（曾漏掉 B 站数据行 .bs-item 与 .c-more）。
+   白底板让卡片回到普通链接卡的原配色，气泡颜色只当外壳。 */
+#msg-list.show-bubble .msg.owner .m-bubble > .m-card,
+#msg-list.show-bubble .msg.owner .m-bubble > .m-share-card,
+#msg-list.show-bubble .msg.guest .m-bubble > .m-card,
+#msg-list.show-bubble .msg.guest .m-bubble > .m-share-card {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+}
+#msg-list.show-bubble .msg.owner .m-bubble > .m-card:first-child,
+#msg-list.show-bubble .msg.owner .m-bubble > .m-share-card:first-child,
+#msg-list.show-bubble .msg.guest .m-bubble > .m-card:first-child,
+#msg-list.show-bubble .msg.guest .m-bubble > .m-share-card:first-child { margin-top: 0; }
+#msg-list.show-bubble .msg.owner .m-bubble > .m-card:hover,
+#msg-list.show-bubble .msg.owner .m-bubble > .m-share-card:hover,
+#msg-list.show-bubble .msg.guest .m-bubble > .m-card:hover,
+#msg-list.show-bubble .msg.guest .m-bubble > .m-share-card:hover { border-color: var(--border-strong); }
 
 /* 精确时间显示时：连发消息（无昵称行）的卡片会顶到行首，为右上角时间预留空间避免边框重叠 */
 #msg-list.show-ptime .msg.grouped .m-card { margin-right: 64px; }
@@ -976,6 +987,14 @@ button { font-family: inherit; }
   background: var(--hover); cursor: zoom-in; transition: opacity .12s;
 }
 .m-card .c-thumb:hover { opacity: .88; }
+/* 实况照片（Live Photo）缩略图：外面包一层定位壳放「◉ 实况」角标；点击在灯箱里直接播实况视频 */
+.m-card .c-live-pic { position: relative; display: block; flex: 0 0 58px; width: 58px; height: 58px; }
+.m-card .c-live-pic .c-thumb { display: block; width: 100%; height: 100%; }
+.m-card .c-live-tag {
+  position: absolute; left: 3px; bottom: 3px; pointer-events: none;
+  padding: 0 4px; border-radius: 4px; background: rgba(0, 0, 0, .58); color: #fff;
+  font-size: 10px; line-height: 1.5; font-style: normal; white-space: nowrap;
+}
 .m-card .c-pic {
   width: 64px; height: 64px; border-radius: 8px; object-fit: cover; flex: 0 0 64px;
   background: var(--hover);
@@ -1045,6 +1064,7 @@ button { font-family: inherit; }
 }
 .m-card .c-rt .c-pics { margin-top: 6px; }
 .m-card .c-rt .c-thumb { width: 48px; height: 48px; }
+.m-card .c-rt .c-live-pic { flex-basis: 48px; width: 48px; height: 48px; }
 
 /* 微博卡片里的视频（status.page_info）：封面 + ▶，点开在原卡片内播放 */
 .m-card .c-video { margin-top: 8px; }
@@ -1296,11 +1316,7 @@ button { font-family: inherit; }
 #msg-list.show-bubble .msg.guest .m-bubble .quote-block .q-jump:hover {
   color: #fff; background: rgba(255,255,255,.16);
 }
-#msg-list.show-bubble .msg.guest .m-bubble > .m-card { border-top-color: rgba(255,255,255,.32); }
-#msg-list.show-bubble .msg.guest .m-bubble > .m-card .c-desc,
-#msg-list.show-bubble .msg.guest .m-bubble > .m-card .c-url,
-#msg-list.show-bubble .msg.guest .m-bubble > .m-card .c-time,
-#msg-list.show-bubble .msg.guest .m-bubble > .m-card .c-byline { color: #fff; }
+/* 嘉宾气泡里的链接卡片走上面「白底板」规则（群主/嘉宾共用），不再单独改白字 */
 
 /* 精确时间（消息右上角，不占纵向空间） */
 .m-ptime { display: none; }
@@ -2015,6 +2031,23 @@ body.pick-mode .m-acts, body:not(.can-send) .m-acts { display: none !important; 
 }
 .mg-dsep::after { content: ""; flex: 1; border-top: 1px dashed var(--border-strong); }
 .mg-empty { color: var(--text-3); font-size: 12px; text-align: center; padding: 26px 0; }
+.mg-wait-label { display: none; }
+.mg-wait .cnt { display: none; }
+.mg-wait .mg-wait-label, .mg-col[aria-busy="true"] > .mg-empty {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  color: var(--text-2); font-weight: 400; font-size: 12px;
+}
+.mg-wait .mg-wait-label { flex: none; white-space: nowrap; }
+.mg-col[aria-busy="true"] > .mg-empty { width: 100%; }
+.mg-wait-label::before, .mg-col[aria-busy="true"] > .mg-empty::before {
+  content: ""; box-sizing: border-box; width: 12px; height: 12px; flex: none;
+  border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: vspin .85s linear infinite;
+}
+.mg-wait-label::before { color: var(--mgc); }
+@media (prefers-reduced-motion: reduce) {
+  .mg-wait-label::before, .mg-col[aria-busy="true"] > .mg-empty::before { animation: none; }
+}
 .mg-col .m-image { max-width: min(300px, 100%); }
 .mg-col .m-images { gap: 6px; }
 
